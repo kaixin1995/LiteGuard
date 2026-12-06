@@ -1,0 +1,1092 @@
+use crate::{SentinelConfig, SentinelError, SentinelResult};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+pub const MAX_REMOTE_BAN_SECONDS: u64 = 86_400;
+pub const ALLOWED_REMOTE_COMMANDS: &[&str] = &[
+    "temp_ban_ip",
+    "contain_ip",
+    "unban_ip",
+    "apply_policy",
+    "run_checks",
+    "remediate_risk",
+    "upgrade_agent",
+];
+pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
+    "fix_ssh_key_permissions",
+    "harden_ssh_root_login",
+    "harden_ssh_password_auth",
+    "ssh_enable_password_auth",
+    "ssh_set_root_login",
+    "isolate_mesh_ports",
+    "unisolate_mesh_ports",
+    "firewall_block_public_port",
+    "firewall_allow_public_port",
+    "firewall_reset_port_guards",
+    "enable_dangerous_cmd_guard",
+    "disable_dangerous_cmd_guard",
+    "fix_path_permission",
+    "fix_all_improper_permissions",
+    "harden_mysql_secure_file_priv",
+    "enable_nginx_access_log",
+];
+pub const MESH_ISOLATE_EXCLUDED_PORTS: &[u16] = &[22, 80, 443, 8858, 10144, 41641];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPolicyBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_window_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_max_failures: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_ban_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_probe_block_threshold: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_exploit_block_threshold: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_interval_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_response_enabled: Option<bool>,
+}
+
+impl ControlPolicyBody {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(v) = self.ssh_window_seconds {
+            if !(60..=3600).contains(&v) {
+                return Err("ssh_window_seconds must stay in 60..=3600".to_string());
+            }
+        }
+        if let Some(v) = self.ssh_max_failures {
+            if !(3..=1000).contains(&v) {
+                return Err("ssh_max_failures must stay in 3..=1000".to_string());
+            }
+        }
+        if let Some(v) = self.ssh_ban_seconds {
+            if !(60..=MAX_REMOTE_BAN_SECONDS).contains(&v) {
+                return Err("ssh_ban_seconds must stay in 60..=86400".to_string());
+            }
+        }
+        if let Some(v) = self.web_probe_block_threshold {
+            if !(3..=500).contains(&v) {
+                return Err("web_probe_block_threshold must stay in 3..=500".to_string());
+            }
+        }
+        if let Some(v) = self.web_exploit_block_threshold {
+            if !(1..=100).contains(&v) {
+                return Err("web_exploit_block_threshold must stay in 1..=100".to_string());
+            }
+        }
+        if let Some(v) = self.heartbeat_seconds {
+            if !(15..=600).contains(&v) {
+                return Err("heartbeat_seconds must stay in 15..=600".to_string());
+            }
+        }
+        if let Some(v) = self.checks_interval_seconds {
+            if !(300..=604_800).contains(&v) {
+                return Err("checks_interval_seconds must stay in 300..=604800".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn canonical_digest(&self) -> String {
+        let val = serde_json::to_value(self).unwrap_or(Value::Null);
+        let canonical = canonical_json_string(&val);
+        sha256_hex(canonical.as_bytes())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectivePolicy {
+    pub ssh_window_seconds: u64,
+    pub ssh_max_failures: usize,
+    pub ssh_ban_seconds: u64,
+    pub web_probe_block_threshold: usize,
+    pub web_exploit_block_threshold: usize,
+    pub heartbeat_seconds: u64,
+    pub checks_interval_seconds: u64,
+    pub active_response_enabled: bool,
+}
+
+impl Default for EffectivePolicy {
+    fn default() -> Self {
+        Self {
+            ssh_window_seconds: 300,
+            ssh_max_failures: 10,
+            ssh_ban_seconds: 900,
+            web_probe_block_threshold: 25,
+            web_exploit_block_threshold: 5,
+            heartbeat_seconds: 60,
+            checks_interval_seconds: 86_400,
+            active_response_enabled: true,
+        }
+    }
+}
+
+impl EffectivePolicy {
+    pub fn from_config(cfg: &SentinelConfig) -> Self {
+        Self {
+            ssh_window_seconds: cfg.ssh.failed_login_window_seconds.clamp(60, 3600),
+            ssh_max_failures: cfg
+                .active_response
+                .ssh_failed_login_block_threshold
+                .clamp(3, 1000),
+            ssh_ban_seconds: cfg
+                .active_response
+                .block_ttl_seconds
+                .clamp(60, MAX_REMOTE_BAN_SECONDS),
+            web_probe_block_threshold: cfg.active_response.web_probe_block_threshold.clamp(3, 500),
+            web_exploit_block_threshold: cfg
+                .active_response
+                .web_exploit_block_threshold
+                .clamp(1, 100),
+            heartbeat_seconds: cfg.panel.push_interval_seconds.clamp(15, 600),
+            checks_interval_seconds: 86_400,
+            active_response_enabled: cfg.active_response.enabled,
+        }
+    }
+
+    pub fn canonical_digest(&self) -> String {
+        let val = serde_json::to_value(self).unwrap_or(Value::Null);
+        sha256_hex(canonical_json_string(&val).as_bytes())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalSafetyFloor {
+    pub min_ssh_ban_seconds: u64,
+    pub max_ssh_ban_seconds: u64,
+    pub min_ssh_max_failures: usize,
+    pub max_ssh_max_failures: usize,
+    pub require_active_response: bool,
+}
+
+impl Default for LocalSafetyFloor {
+    fn default() -> Self {
+        Self {
+            min_ssh_ban_seconds: 60,
+            max_ssh_ban_seconds: MAX_REMOTE_BAN_SECONDS,
+            min_ssh_max_failures: 3,
+            max_ssh_max_failures: 1000,
+            require_active_response: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyFieldDiff {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// Merge global -> group -> node overlays and clamp against the non-overridable local floor.
+pub fn resolve_layered_policy(
+    base: &EffectivePolicy,
+    global: Option<&ControlPolicyBody>,
+    group: Option<&ControlPolicyBody>,
+    node: Option<&ControlPolicyBody>,
+    floor: &LocalSafetyFloor,
+) -> (EffectivePolicy, Vec<String>) {
+    let mut out = base.clone();
+    let mut notes = Vec::new();
+
+    for overlay in [global, group, node].into_iter().flatten() {
+        if let Some(v) = overlay.ssh_window_seconds {
+            out.ssh_window_seconds = v.clamp(60, 3600);
+        }
+        if let Some(v) = overlay.ssh_max_failures {
+            out.ssh_max_failures = v.clamp(3, 1000);
+        }
+        if let Some(v) = overlay.ssh_ban_seconds {
+            out.ssh_ban_seconds = v.clamp(60, MAX_REMOTE_BAN_SECONDS);
+        }
+        if let Some(v) = overlay.web_probe_block_threshold {
+            out.web_probe_block_threshold = v.clamp(3, 500);
+        }
+        if let Some(v) = overlay.web_exploit_block_threshold {
+            out.web_exploit_block_threshold = v.clamp(1, 100);
+        }
+        if let Some(v) = overlay.heartbeat_seconds {
+            out.heartbeat_seconds = v.clamp(15, 600);
+        }
+        if let Some(v) = overlay.checks_interval_seconds {
+            out.checks_interval_seconds = v.clamp(300, 604_800);
+        }
+        if let Some(v) = overlay.active_response_enabled {
+            out.active_response_enabled = v;
+        }
+    }
+
+    let clamped_ban = out.ssh_ban_seconds.clamp(
+        floor.min_ssh_ban_seconds.max(60),
+        floor.max_ssh_ban_seconds.min(MAX_REMOTE_BAN_SECONDS),
+    );
+    if clamped_ban != out.ssh_ban_seconds {
+        notes.push(format!(
+            "ssh_ban_seconds clamped from {} to local floor {clamped_ban}",
+            out.ssh_ban_seconds
+        ));
+        out.ssh_ban_seconds = clamped_ban;
+    }
+
+    let clamped_fail = out.ssh_max_failures.clamp(
+        floor.min_ssh_max_failures.max(3),
+        floor.max_ssh_max_failures.min(1000),
+    );
+    if clamped_fail != out.ssh_max_failures {
+        notes.push(format!(
+            "ssh_max_failures clamped from {} to local floor {clamped_fail}",
+            out.ssh_max_failures
+        ));
+        out.ssh_max_failures = clamped_fail;
+    }
+
+    if floor.require_active_response && !out.active_response_enabled {
+        notes.push("active_response_enabled preserved=true by local safety floor".to_string());
+        out.active_response_enabled = true;
+    }
+
+    (out, notes)
+}
+
+pub fn diff_effective_policies(
+    before: &EffectivePolicy,
+    after: &EffectivePolicy,
+) -> Vec<PolicyFieldDiff> {
+    let pairs = [
+        (
+            "ssh_window_seconds",
+            before.ssh_window_seconds.to_string(),
+            after.ssh_window_seconds.to_string(),
+        ),
+        (
+            "ssh_max_failures",
+            before.ssh_max_failures.to_string(),
+            after.ssh_max_failures.to_string(),
+        ),
+        (
+            "ssh_ban_seconds",
+            before.ssh_ban_seconds.to_string(),
+            after.ssh_ban_seconds.to_string(),
+        ),
+        (
+            "web_probe_block_threshold",
+            before.web_probe_block_threshold.to_string(),
+            after.web_probe_block_threshold.to_string(),
+        ),
+        (
+            "web_exploit_block_threshold",
+            before.web_exploit_block_threshold.to_string(),
+            after.web_exploit_block_threshold.to_string(),
+        ),
+        (
+            "heartbeat_seconds",
+            before.heartbeat_seconds.to_string(),
+            after.heartbeat_seconds.to_string(),
+        ),
+        (
+            "checks_interval_seconds",
+            before.checks_interval_seconds.to_string(),
+            after.checks_interval_seconds.to_string(),
+        ),
+        (
+            "active_response_enabled",
+            before.active_response_enabled.to_string(),
+            after.active_response_enabled.to_string(),
+        ),
+    ];
+    pairs
+        .into_iter()
+        .filter(|(_, a, b)| a != b)
+        .map(|(field, a, b)| PolicyFieldDiff {
+            field: field.to_string(),
+            before: a,
+            after: b,
+        })
+        .collect()
+}
+
+pub fn render_policy_toml_snippet(policy: &EffectivePolicy) -> String {
+    format!(
+        "[ssh]\nbruteforce_window_seconds = {}\n\n[active_response]\nenabled = {}\nblock_ttl_seconds = {}\nssh_failed_login_block_threshold = {}\nweb_probe_block_threshold = {}\nweb_exploit_block_threshold = {}\n\n[panel]\npush_interval_seconds = {}\n",
+        policy.ssh_window_seconds,
+        policy.active_response_enabled,
+        policy.ssh_ban_seconds,
+        policy.ssh_max_failures,
+        policy.web_probe_block_threshold,
+        policy.web_exploit_block_threshold,
+        policy.heartbeat_seconds
+    )
+}
+
+pub fn apply_effective_policy_to_config(
+    cfg: &mut SentinelConfig,
+    overlay: &ControlPolicyBody,
+    floor: &LocalSafetyFloor,
+) -> Result<(EffectivePolicy, Vec<String>), String> {
+    overlay.validate()?;
+    let current = EffectivePolicy::from_config(cfg);
+    let (resolved, notes) = resolve_layered_policy(&current, Some(overlay), None, None, floor);
+    cfg.ssh.failed_login_window_seconds = resolved.ssh_window_seconds;
+    cfg.active_response.enabled = resolved.active_response_enabled;
+    cfg.active_response.block_ttl_seconds = resolved.ssh_ban_seconds;
+    cfg.active_response.ssh_failed_login_block_threshold = resolved.ssh_max_failures;
+    cfg.active_response.web_probe_block_threshold = resolved.web_probe_block_threshold;
+    cfg.active_response.web_exploit_block_threshold = resolved.web_exploit_block_threshold;
+    cfg.panel.push_interval_seconds = resolved.heartbeat_seconds;
+    Ok((resolved, notes))
+}
+
+#[derive(Debug, Clone)]
+pub struct SignedCommandEnvelope<'a> {
+    pub command_id: &'a str,
+    pub node_id: &'a str,
+    pub command_type: &'a str,
+    pub args_canonical_json: &'a str,
+    pub idempotency_key: &'a str,
+    pub expires_at_rfc3339: &'a str,
+}
+
+pub fn command_signing_bytes(env: &SignedCommandEnvelope<'_>) -> Vec<u8> {
+    format!(
+        "liteguard-cmd-v2\n{}\n{}\n{}\n{}\n{}\n{}",
+        env.command_id,
+        env.node_id,
+        env.command_type,
+        env.args_canonical_json,
+        env.idempotency_key,
+        env.expires_at_rfc3339
+    )
+    .into_bytes()
+}
+
+pub fn generate_ed25519_keypair() -> SentinelResult<(Vec<u8>, String)> {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| SentinelError::Config("failed to generate Ed25519 keypair".to_string()))?;
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| SentinelError::Config("invalid generated Ed25519 keypair".to_string()))?;
+    Ok((
+        pkcs8.as_ref().to_vec(),
+        hex_encode(keypair.public_key().as_ref()),
+    ))
+}
+
+pub fn ed25519_public_hex_from_pkcs8(pkcs8: &[u8]) -> SentinelResult<String> {
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8)
+        .map_err(|_| SentinelError::Config("invalid Ed25519 PKCS#8 key".to_string()))?;
+    Ok(hex_encode(keypair.public_key().as_ref()))
+}
+
+#[derive(Debug, Clone)]
+pub struct SignedReleaseEnvelope<'a> {
+    pub os: &'a str,
+    pub arch: &'a str,
+    pub version: &'a str,
+    pub sha256: &'a str,
+    pub size_bytes: u64,
+}
+
+pub fn release_signing_bytes(env: &SignedReleaseEnvelope<'_>) -> Vec<u8> {
+    format!(
+        "liteguard-release-v1\n{}\n{}\n{}\n{}\n{}",
+        env.os.trim().to_ascii_lowercase(),
+        env.arch.trim().to_ascii_lowercase(),
+        env.version.trim(),
+        env.sha256.trim().to_ascii_lowercase(),
+        env.size_bytes
+    )
+    .into_bytes()
+}
+
+fn sign_ed25519_bytes(pkcs8: &[u8], payload: &[u8]) -> SentinelResult<String> {
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8)
+        .map_err(|_| SentinelError::Config("invalid Ed25519 PKCS#8 signing key".to_string()))?;
+    let sig = keypair.sign(payload);
+    Ok(hex_encode(sig.as_ref()))
+}
+
+fn verify_ed25519_bytes(public_key_hex: &str, payload: &[u8], sig_hex: &str) -> bool {
+    let Some(pub_bytes) = hex_decode(public_key_hex.trim()) else {
+        return false;
+    };
+    let Some(sig_bytes) = hex_decode(sig_hex.trim()) else {
+        return false;
+    };
+    let verifier = UnparsedPublicKey::new(&ED25519, &pub_bytes);
+    verifier.verify(payload, &sig_bytes).is_ok()
+}
+
+pub fn sign_command_ed25519(
+    pkcs8: &[u8],
+    env: &SignedCommandEnvelope<'_>,
+) -> SentinelResult<String> {
+    sign_ed25519_bytes(pkcs8, &command_signing_bytes(env))
+}
+
+pub fn verify_command_ed25519(
+    public_key_hex: &str,
+    env: &SignedCommandEnvelope<'_>,
+    sig_hex: &str,
+) -> bool {
+    verify_ed25519_bytes(public_key_hex, &command_signing_bytes(env), sig_hex)
+}
+
+pub fn sign_release_ed25519(
+    pkcs8: &[u8],
+    env: &SignedReleaseEnvelope<'_>,
+) -> SentinelResult<String> {
+    sign_ed25519_bytes(pkcs8, &release_signing_bytes(env))
+}
+
+pub fn verify_release_ed25519(
+    public_key_hex: &str,
+    env: &SignedReleaseEnvelope<'_>,
+    sig_hex: &str,
+) -> bool {
+    verify_ed25519_bytes(public_key_hex, &release_signing_bytes(env), sig_hex)
+}
+
+pub fn canonical_json_string(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut out = String::from("{");
+            for (i, (k, v)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let k_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
+                out.push_str(&k_json);
+                out.push(':');
+                out.push_str(&canonical_json_string(v));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_string(item));
+            }
+            out.push(']');
+            out
+        }
+        _ => serde_json::to_string(val).unwrap_or_else(|_| "null".to_string()),
+    }
+}
+
+pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && !is_cgnat_v4(v4)
+                && v4.octets()[0] != 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_public_unicast_ip(IpAddr::V4(mapped_v4));
+            }
+            let seg = v6.segments();
+            let is_doc_v6 = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            let is_teredo_v6 = seg[0] == 0x2001 && seg[1] == 0x0000;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (seg[0] & 0xfe00) != 0xfc00
+                && (seg[0] & 0xffc0) != 0xfe80
+                && !is_doc_v6
+                && !is_teredo_v6
+        }
+    }
+}
+
+fn is_cgnat_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 100 && (o[1] & 0b1100_0000) == 0b0100_0000
+}
+
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+pub fn ip_matches_cidr_list(ip: IpAddr, patterns: &[String]) -> bool {
+    let norm_ip = canonicalize_ip(ip);
+    patterns.iter().any(|pat| ip_matches_pattern(norm_ip, pat))
+}
+
+fn ip_matches_pattern(ip: IpAddr, pattern: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if let Some((net_s, prefix_s)) = pattern.split_once('/') {
+        let Ok(net_raw) = net_s.parse::<IpAddr>() else {
+            return false;
+        };
+        let net = canonicalize_ip(net_raw);
+        let Ok(prefix) = prefix_s.parse::<u8>() else {
+            return false;
+        };
+        return match (ip, net) {
+            (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                (u32::from(a) & mask) == (u32::from(b) & mask)
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                (u128::from(a) & mask) == (u128::from(b) & mask)
+            }
+            _ => false,
+        };
+    }
+    pattern.parse::<IpAddr>().map(canonicalize_ip) == Ok(ip)
+}
+
+pub fn validate_remote_command(
+    command_type: &str,
+    args: &Value,
+    rescue_cidrs: &[String],
+    max_ban_seconds: u64,
+) -> Result<(), String> {
+    let cmd = command_type.trim();
+    if !ALLOWED_REMOTE_COMMANDS.contains(&cmd) {
+        return Err(format!("unsupported command_type: {cmd}"));
+    }
+    match cmd {
+        "temp_ban_ip" | "contain_ip" => {
+            if args.get("permanent").and_then(Value::as_bool) == Some(true) {
+                return Err("permanent remote bans are strictly forbidden".to_string());
+            }
+            let ip_str = args
+                .get("ip")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("{cmd} requires a single ip string"))?;
+            if ip_str.contains('/') {
+                return Err("CIDR/range bans are forbidden over remote control".to_string());
+            }
+            let ip: IpAddr = ip_str
+                .parse()
+                .map_err(|_| format!("{cmd} invalid IPv4/IPv6 address"))?;
+            let allow_mesh = cmd == "contain_ip"
+                || args.get("allow_mesh").and_then(Value::as_bool) == Some(true);
+            let is_allowed_target =
+                is_public_unicast_ip(ip) || (allow_mesh && is_tailscale_or_mesh_ip(ip));
+            if !is_allowed_target {
+                return Err(format!(
+                    "target IP {ip} is non-public/loopback/protected and cannot be banned"
+                ));
+            }
+            if ip_matches_cidr_list(ip, rescue_cidrs) {
+                return Err(format!(
+                    "target IP {ip} matches local rescue/allowlist veto boundary"
+                ));
+            }
+            let ttl = args
+                .get("ttl_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(900);
+            let effective_cap = max_ban_seconds.clamp(60, MAX_REMOTE_BAN_SECONDS);
+            if ttl < 60 || ttl > effective_cap {
+                return Err(format!(
+                    "ttl_seconds={ttl} violates bounded temporary ban window 60..={effective_cap}"
+                ));
+            }
+            Ok(())
+        }
+        "unban_ip" => {
+            let ip_str = args
+                .get("ip")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "unban_ip requires a single ip string".to_string())?;
+            ip_str
+                .parse::<IpAddr>()
+                .map_err(|_| "unban_ip invalid IPv4/IPv6 address".to_string())?;
+            Ok(())
+        }
+        "apply_policy" => Ok(()),
+        "run_checks" => Ok(()),
+        "remediate_risk" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "remediate_risk requires an allowlisted action".to_string())?;
+            if !ALLOWED_REMEDIATION_ACTIONS.contains(&action) {
+                return Err(format!(
+                    "remediate_risk action '{action}' is not allowlisted"
+                ));
+            }
+            if action == "isolate_mesh_ports" {
+                if let Some(ports_arr) = args.get("ports").and_then(Value::as_array) {
+                    if ports_arr.len() > 32 {
+                        return Err("remediate_risk ports list exceeds max 32 entries".to_string());
+                    }
+                    for p in ports_arr {
+                        let Some(port) = p.as_u64().and_then(|v| u16::try_from(v).ok()) else {
+                            return Err("remediate_risk ports must contain valid u16 port numbers"
+                                .to_string());
+                        };
+                        if port == 0 || MESH_ISOLATE_EXCLUDED_PORTS.contains(&port) {
+                            return Err(format!(
+                                "port {port} is anti-lockout protected and cannot be isolated"
+                            ));
+                        }
+                    }
+                }
+            }
+            if action == "ssh_set_root_login" {
+                let mode = args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !matches!(mode, "prohibit-password" | "no" | "yes") {
+                    return Err(
+                        "ssh_set_root_login requires mode in prohibit-password|no|yes".to_string(),
+                    );
+                }
+            }
+            if matches!(
+                action,
+                "firewall_block_public_port" | "firewall_allow_public_port"
+            ) {
+                let Some(port) = args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+                    .filter(|p| *p > 0)
+                else {
+                    return Err(format!("{action} requires valid port 1..=65535"));
+                };
+                let proto = args
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "tcp".to_string());
+                if !matches!(proto.as_str(), "tcp" | "udp") {
+                    return Err(format!("{action} requires protocol tcp or udp"));
+                }
+                if action == "firewall_block_public_port"
+                    && matches!(port, 22 | 8858 | 10144 | 41641)
+                {
+                    return Err(format!(
+                        "port {port} is anti-lockout protected and cannot be blocked"
+                    ));
+                }
+            }
+            if action == "fix_path_permission" {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !path.starts_with('/') || path.contains("..") || path.len() > 256 {
+                    return Err(
+                        "fix_path_permission requires a clean absolute path without '..'"
+                            .to_string(),
+                    );
+                }
+                let mode = args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !matches!(
+                    mode,
+                    "0440" | "0600" | "0640" | "0644" | "0700" | "0750" | "0755" | "1777"
+                ) {
+                    return Err(
+                        "fix_path_permission mode must be one of 0440/0600/0640/0644/0700/0750/0755/1777"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        "upgrade_agent" => validate_upgrade_agent_args(args),
+        _ => Err(format!("unsupported command_type: {cmd}")),
+    }
+}
+
+fn validate_upgrade_agent_args(args: &Value) -> Result<(), String> {
+    let Some(obj) = args.as_object() else {
+        return Err("upgrade_agent args must be a JSON object".to_string());
+    };
+    for forbidden in ["url", "download_url", "panel_url", "command", "script"] {
+        if obj.contains_key(forbidden) {
+            return Err(format!(
+                "upgrade_agent rejects '{forbidden}': binaries may only be fetched from pinned panel URL"
+            ));
+        }
+    }
+    let version = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "upgrade_agent requires a non-empty version".to_string())?;
+    if version.len() > 64
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return Err("upgrade_agent version contains unsupported characters".to_string());
+    }
+    let sha256 = obj
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "upgrade_agent requires an expected sha256 hex digest".to_string())?;
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("upgrade_agent sha256 must be a 64-char hex digest".to_string());
+    }
+    if let Some(arch) = obj
+        .get("arch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(arch, "x86_64" | "aarch64") {
+            return Err(format!("upgrade_agent unsupported arch '{arch}'"));
+        }
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    if input.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn _ipv6_placeholder(_ip: Ipv6Addr) {}
+
+/// Unwrap IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into their IPv4 form.
+pub fn unwrap_mapped_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+    }
+}
+
+/// Return true if `ip` belongs to Tailscale CGNAT (`100.64.0.0/10`),
+/// Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`), or general WireGuard/mesh ULA (`fc00::/7`).
+pub fn is_tailscale_or_mesh_ip(ip: IpAddr) -> bool {
+    match unwrap_mapped_ip(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (64..=127).contains(&b)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            (segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0)
+                || (segs[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Return true if `ip` is non-public/internal (RFC1918, loopback, link-local, ULA) or mesh VPN (`100.64.0.0/10`).
+pub fn is_internal_or_mesh_ip(ip: IpAddr) -> bool {
+    let normalized = unwrap_mapped_ip(ip);
+    if is_tailscale_or_mesh_ip(normalized) {
+        return true;
+    }
+    match normalized {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ed25519_command_signature_verifies_and_rejects_tampering() {
+        let (pkcs8, pub_hex) = generate_ed25519_keypair().expect("keypair");
+        let env = SignedCommandEnvelope {
+            command_id: "cmd-1",
+            node_id: "node-1",
+            command_type: "temp_ban_ip",
+            args_canonical_json: r#"{"ip":"8.8.8.8","ttl_seconds":900}"#,
+            idempotency_key: "idem-1",
+            expires_at_rfc3339: "2026-12-01T12:00:00Z",
+        };
+        let sig = sign_command_ed25519(&pkcs8, &env).expect("sign");
+        assert!(verify_command_ed25519(&pub_hex, &env, &sig));
+
+        let tampered = SignedCommandEnvelope {
+            node_id: "node-2",
+            ..env.clone()
+        };
+        assert!(!verify_command_ed25519(&pub_hex, &tampered, &sig));
+
+        let rel = SignedReleaseEnvelope {
+            os: "linux",
+            arch: "x86_64",
+            version: "0.3.2",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            size_bytes: 123456,
+        };
+        let rel_sig = sign_release_ed25519(&pkcs8, &rel).expect("sign release");
+        assert!(verify_release_ed25519(&pub_hex, &rel, &rel_sig));
+        let rel_tampered = SignedReleaseEnvelope {
+            version: "0.3.1",
+            ..rel
+        };
+        assert!(!verify_release_ed25519(&pub_hex, &rel_tampered, &rel_sig));
+    }
+
+    #[test]
+    fn remote_command_validator_enforces_at17_and_at18_bounds() {
+        assert!(validate_remote_command(
+            "exec_shell",
+            &serde_json::json!({ "cmd": "id" }),
+            &[],
+            86400
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "temp_ban_ip",
+            &serde_json::json!({ "ip": "127.0.0.1", "ttl_seconds": 300 }),
+            &[],
+            86400
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "temp_ban_ip",
+            &serde_json::json!({ "ip": "8.8.8.8", "ttl_seconds": 300, "permanent": true }),
+            &[],
+            86400
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "temp_ban_ip",
+            &serde_json::json!({ "ip": "8.8.8.8", "ttl_seconds": 90000 }),
+            &[],
+            86400
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "temp_ban_ip",
+            &serde_json::json!({ "ip": "1.2.3.4", "ttl_seconds": 900 }),
+            &["1.2.3.4/32".to_string()],
+            86400
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "temp_ban_ip",
+            &serde_json::json!({ "ip": "::ffff:127.0.0.1", "ttl_seconds": 900 }),
+            &[],
+            86400
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "temp_ban_ip",
+            &serde_json::json!({ "ip": "::ffff:169.254.169.254", "ttl_seconds": 900 }),
+            &[],
+            86400
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "temp_ban_ip",
+            &serde_json::json!({ "ip": "::ffff:1.2.3.4", "ttl_seconds": 900 }),
+            &["1.2.3.0/24".to_string()],
+            86400
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "temp_ban_ip",
+            &serde_json::json!({ "ip": "8.8.8.8", "ttl_seconds": 900 }),
+            &["1.2.3.4/32".to_string()],
+            3600
+        )
+        .is_ok());
+        assert!(validate_remote_command(
+            "contain_ip",
+            &serde_json::json!({ "ip": "100.64.0.99", "ttl_seconds": 600 }),
+            &[],
+            3600
+        )
+        .is_ok());
+        assert!(validate_remote_command(
+            "contain_ip",
+            &serde_json::json!({ "ip": "192.168.1.10", "ttl_seconds": 600 }),
+            &[],
+            3600
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "remediate_risk",
+            &serde_json::json!({ "action": "fix_ssh_key_permissions" }),
+            &[],
+            3600
+        )
+        .is_ok());
+        assert!(validate_remote_command(
+            "remediate_risk",
+            &serde_json::json!({ "action": "rm_rf_shell" }),
+            &[],
+            3600
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "remediate_risk",
+            &serde_json::json!({ "action": "isolate_mesh_ports", "ports": [22, 9000] }),
+            &[],
+            3600
+        )
+        .is_err());
+        let valid_sha = "a".repeat(64);
+        assert!(validate_remote_command(
+            "upgrade_agent",
+            &serde_json::json!({ "version": "0.3.2", "sha256": valid_sha, "arch": "x86_64" }),
+            &[],
+            3600
+        )
+        .is_ok());
+        assert!(validate_remote_command(
+            "upgrade_agent",
+            &serde_json::json!({ "version": "0.3.2", "sha256": valid_sha, "url": "https://evil.example/a" }),
+            &[],
+            3600
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "upgrade_agent",
+            &serde_json::json!({ "version": "0.3.2", "sha256": "short" }),
+            &[],
+            3600
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn layered_policy_respects_local_floor_and_rejects_unknown_fields() {
+        let bad: Result<ControlPolicyBody, _> =
+            serde_json::from_str(r#"{"unknown_shell":"rm -rf /"}"#);
+        assert!(bad.is_err());
+
+        let base = EffectivePolicy::default();
+        let global = ControlPolicyBody {
+            ssh_ban_seconds: Some(1200),
+            ssh_max_failures: Some(8),
+            active_response_enabled: Some(false),
+            ..Default::default()
+        };
+        let floor = LocalSafetyFloor {
+            min_ssh_ban_seconds: 1800,
+            max_ssh_ban_seconds: 7200,
+            min_ssh_max_failures: 5,
+            max_ssh_max_failures: 15,
+            require_active_response: true,
+        };
+        let (resolved, notes) = resolve_layered_policy(&base, Some(&global), None, None, &floor);
+        assert_eq!(resolved.ssh_ban_seconds, 1800);
+        assert!(resolved.active_response_enabled);
+        assert!(!notes.is_empty());
+    }
+
+    #[test]
+    fn tailscale_and_mesh_ip_classification_matches_cgnat_and_ula_boundaries() {
+        assert!(is_tailscale_or_mesh_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_tailscale_or_mesh_ip("100.127.255.254".parse().unwrap()));
+        assert!(is_tailscale_or_mesh_ip(
+            "::ffff:100.100.10.2".parse().unwrap()
+        ));
+        assert!(is_tailscale_or_mesh_ip(
+            "fd7a:115c:a1e0::1".parse().unwrap()
+        ));
+        assert!(!is_tailscale_or_mesh_ip("100.63.255.254".parse().unwrap()));
+        assert!(!is_tailscale_or_mesh_ip("100.128.0.1".parse().unwrap()));
+        assert!(!is_tailscale_or_mesh_ip("8.8.8.8".parse().unwrap()));
+        assert!(is_internal_or_mesh_ip("192.168.1.50".parse().unwrap()));
+        assert!(is_internal_or_mesh_ip("100.90.1.5".parse().unwrap()));
+        assert!(!is_internal_or_mesh_ip("1.1.1.1".parse().unwrap()));
+    }
+}

@@ -1,0 +1,15 @@
+# LiteGuard Local Threat Intelligence IOC Example
+# Configure in config.toml:
+#   [threat_intel]
+#   enabled = true
+#   indicator_paths = ["/etc/vps-sentinel/threat_intel.txt"]
+#
+# Supported line formats:
+#   - Single IPv4 / IPv6 address (e.g. 198.51.100.10)
+#   - CIDR block (e.g. 203.0.113.0/24)
+#   - Domain name (e.g. malicious.example.com)
+#   - Comments starting with '#'
+#
+# Note: Never add Cloudflare / CDN proxy ranges or your own admin/Tailscale IPs here.
+# When active_response.defense_level is L3/L4 (or threat_intel_auto_block_enabled = true),
+# outbound/inbound matches on public IPs in this list can trigger automatic bidirectional containment.

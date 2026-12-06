@@ -1,0 +1,1561 @@
+use crate::active_response::{
+    apply_managed_public_port_block, apply_mesh_port_isolation, detect_firewall_backend_name,
+    list_managed_public_port_blocks, remove_managed_public_port_block, remove_mesh_port_isolation,
+    reset_managed_public_port_blocks,
+};
+use crate::utils::command::command_output;
+use crate::utils::fs::resolve_under_root;
+use crate::utils::ssh_config::parse_ssh_config_directives;
+use sentinel_core::control_plane::ALLOWED_REMEDIATION_ACTIONS;
+use sentinel_core::{SentinelConfig, SentinelError, SentinelResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemediationOutcome {
+    pub action: String,
+    pub status: String,
+    pub detail: String,
+    pub changed_files: Vec<String>,
+    pub backup_files: Vec<String>,
+}
+
+/// Execute one strictly allowlisted host remediation action with built-in anti-lockout guards.
+/// Arbitrary shell commands or user-supplied file paths are never accepted.
+pub fn execute_remediation_action(
+    config: &SentinelConfig,
+    sys_root: &Path,
+    action: &str,
+) -> SentinelResult<RemediationOutcome> {
+    execute_remediation_action_with_args(config, sys_root, action, &Value::Null)
+}
+
+pub fn execute_remediation_action_with_args(
+    config: &SentinelConfig,
+    sys_root: &Path,
+    action: &str,
+    args: &Value,
+) -> SentinelResult<RemediationOutcome> {
+    let normalized = action.trim().to_ascii_lowercase();
+    if !ALLOWED_REMEDIATION_ACTIONS.contains(&normalized.as_str()) {
+        return Err(SentinelError::Config(format!(
+            "unsupported remediation action '{action}'"
+        )));
+    }
+
+    match normalized.as_str() {
+        "fix_ssh_key_permissions" => fix_ssh_key_permissions(sys_root),
+        "harden_ssh_root_login" => harden_ssh_root_login(sys_root),
+        "harden_ssh_password_auth" => harden_ssh_password_auth(sys_root),
+        "ssh_enable_password_auth" => apply_sshd_directive(
+            sys_root,
+            "ssh_enable_password_auth",
+            "PasswordAuthentication",
+            "yes",
+            Some("已开启 SSH 密码认证（应急模式）；维护完成后可随时切回仅密钥登录。"),
+        ),
+        "ssh_set_root_login" => {
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("prohibit-password");
+            if !matches!(mode, "prohibit-password" | "no" | "yes") {
+                return Err(SentinelError::Config(
+                    "ssh_set_root_login mode 仅支持 prohibit-password / no / yes".to_string(),
+                ));
+            }
+            let keys = inspect_ssh_authorized_keys(sys_root);
+            if mode == "no" && keys.non_root_keys == 0 {
+                return Err(SentinelError::Config(
+                    "防失联保护：未检测到配置了 SSH 公钥的普通用户，拒绝将 PermitRootLogin 设为 no".to_string(),
+                ));
+            }
+            if mode == "prohibit-password" && keys.root_keys + keys.non_root_keys == 0 {
+                return Err(SentinelError::Config(
+                    "防失联保护：未检测到任何有效 SSH 公钥，拒绝收紧 root 登录策略".to_string(),
+                ));
+            }
+            apply_sshd_directive(sys_root, "ssh_set_root_login", "PermitRootLogin", mode, None)
+        }
+        "isolate_mesh_ports" => {
+            if sys_root != Path::new("/") {
+                return Ok(RemediationOutcome {
+                    action: normalized,
+                    status: "applied".to_string(),
+                    detail: "mesh lateral port isolation dry-run validated".to_string(),
+                    changed_files: Vec::new(),
+                    backup_files: Vec::new(),
+                });
+            }
+            let fw_state = apply_mesh_port_isolation(config)?;
+            Ok(RemediationOutcome {
+                action: normalized,
+                status: "applied".to_string(),
+                detail: format!(
+                    "已隔离组网侧敏感内网端口（保留 SSH/面板等管理入口），防火墙状态: {fw_state}"
+                ),
+                changed_files: Vec::new(),
+                backup_files: Vec::new(),
+            })
+        }
+        "unisolate_mesh_ports" => {
+            if sys_root != Path::new("/") {
+                return Ok(RemediationOutcome {
+                    action: normalized,
+                    status: "applied".to_string(),
+                    detail: "mesh lateral port isolation removal dry-run validated".to_string(),
+                    changed_files: Vec::new(),
+                    backup_files: Vec::new(),
+                });
+            }
+            let fw_state = remove_mesh_port_isolation(config)?;
+            Ok(RemediationOutcome {
+                action: normalized,
+                status: "applied".to_string(),
+                detail: format!("已解除组网侧端口隔离规则，防火墙状态: {fw_state}"),
+                changed_files: Vec::new(),
+                backup_files: Vec::new(),
+            })
+        }
+        "firewall_block_public_port" => {
+            let port = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| SentinelError::Config("缺少有效端口号".to_string()))?;
+            let protocol = args
+                .get("protocol")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "tcp".to_string());
+            let protected = collect_protected_firewall_ports(sys_root);
+            if sys_root != Path::new("/") {
+                if protected.contains(&port) {
+                    return Err(SentinelError::Config(format!(
+                        "防失联保护：端口 {port} 受保护禁止拦截"
+                    )));
+                }
+                return Ok(RemediationOutcome {
+                    action: normalized,
+                    status: "applied".to_string(),
+                    detail: format!("dry-run: block {port}/{protocol}"),
+                    changed_files: Vec::new(),
+                    backup_files: Vec::new(),
+                });
+            }
+            let fw_state = apply_managed_public_port_block(config, port, &protocol, &protected)?;
+            Ok(RemediationOutcome {
+                action: normalized,
+                status: "applied".to_string(),
+                detail: format!(
+                    "已禁止公网访问 {port}/{protocol}（保留本机回环与已建立连接），状态: {fw_state}"
+                ),
+                changed_files: Vec::new(),
+                backup_files: Vec::new(),
+            })
+        }
+        "firewall_allow_public_port" => {
+            let port = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| SentinelError::Config("缺少有效端口号".to_string()))?;
+            let protocol = args
+                .get("protocol")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "tcp".to_string());
+            if sys_root != Path::new("/") {
+                return Ok(RemediationOutcome {
+                    action: normalized,
+                    status: "applied".to_string(),
+                    detail: format!("dry-run: allow {port}/{protocol}"),
+                    changed_files: Vec::new(),
+                    backup_files: Vec::new(),
+                });
+            }
+            let fw_state = remove_managed_public_port_block(config, port, &protocol)?;
+            Ok(RemediationOutcome {
+                action: normalized,
+                status: "applied".to_string(),
+                detail: format!("已恢复公网放行 {port}/{protocol}，状态: {fw_state}"),
+                changed_files: Vec::new(),
+                backup_files: Vec::new(),
+            })
+        }
+        "firewall_reset_port_guards" => {
+            if sys_root != Path::new("/") {
+                return Ok(RemediationOutcome {
+                    action: normalized,
+                    status: "applied".to_string(),
+                    detail: "dry-run: reset port guards".to_string(),
+                    changed_files: Vec::new(),
+                    backup_files: Vec::new(),
+                });
+            }
+            let fw_state = reset_managed_public_port_blocks(config)?;
+            Ok(RemediationOutcome {
+                action: normalized,
+                status: "applied".to_string(),
+                detail: format!("已清空全部托管端口拦截规则，状态: {fw_state}"),
+                changed_files: Vec::new(),
+                backup_files: Vec::new(),
+            })
+        }
+        "enable_dangerous_cmd_guard" => enable_dangerous_cmd_guard(sys_root),
+        "disable_dangerous_cmd_guard" => disable_dangerous_cmd_guard(sys_root),
+        "fix_path_permission" => {
+            let target_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let target_mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            fix_single_path_permission(config, sys_root, target_path, target_mode)
+        }
+        "fix_all_improper_permissions" => fix_all_improper_permissions(config, sys_root),
+        "harden_mysql_secure_file_priv" => harden_mysql_secure_file_priv(sys_root),
+        "enable_nginx_access_log" => enable_nginx_access_log(sys_root),
+        _ => Err(SentinelError::Config(format!(
+            "unsupported remediation action '{action}'"
+        ))),
+    }
+}
+
+pub fn collect_configured_ssh_ports(sys_root: &Path) -> Vec<u16> {
+    let mut ports = BTreeSet::new();
+    for path in collect_sshd_config_files(sys_root) {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        for directive in parse_ssh_config_directives(&content) {
+            if !directive.in_match_block && directive.key.eq_ignore_ascii_case("Port") {
+                if let Ok(p) = directive.value.trim().parse::<u16>() {
+                    if p > 0 {
+                        ports.insert(p);
+                    }
+                }
+            }
+        }
+    }
+    if ports.is_empty() {
+        ports.insert(22);
+    }
+    ports.into_iter().collect()
+}
+
+pub fn collect_protected_firewall_ports(sys_root: &Path) -> Vec<u16> {
+    let mut set: BTreeSet<u16> = [22u16, 8858, 10144, 41641].into_iter().collect();
+    for p in collect_configured_ssh_ports(sys_root) {
+        set.insert(p);
+    }
+    set.into_iter().collect()
+}
+
+/// Collect live SSH, firewall, dangerous-command guard, and permission audit posture for the panel UI.
+pub fn collect_host_control_snapshot(config: &SentinelConfig, sys_root: &Path) -> Value {
+    let ssh_ports = collect_configured_ssh_ports(sys_root);
+    let pw_raw = current_effective_ssh_directive(sys_root, "PasswordAuthentication");
+    let password_auth_enabled = !matches!(pw_raw.as_deref(), Some("no"));
+    let root_raw = current_effective_ssh_directive(sys_root, "PermitRootLogin")
+        .unwrap_or_else(|| "prohibit-password".to_string());
+    let keys = inspect_ssh_authorized_keys(sys_root);
+    let backend = detect_firewall_backend_name(config);
+    let protected_ports = collect_protected_firewall_ports(sys_root);
+    let blocked_ports = list_managed_public_port_blocks(config);
+    let cmd_guard = collect_cmd_guard_status(sys_root);
+    let permissions = collect_permission_audit_snapshot(config, sys_root);
+
+    json!({
+        "ssh": {
+            "ports": ssh_ports,
+            "password_auth_enabled": password_auth_enabled,
+            "permit_root_login": root_raw,
+            "root_keys": keys.root_keys,
+            "non_root_keys": keys.non_root_keys,
+            "authorized_key_count": keys.root_keys + keys.non_root_keys,
+            "can_disable_password": keys.root_keys + keys.non_root_keys > 0,
+            "can_disable_root": keys.non_root_keys > 0,
+        },
+        "firewall": {
+            "backend": backend,
+            "available": backend != "none",
+            "protected_ports": protected_ports,
+            "blocked_ports": blocked_ports,
+        },
+        "cmd_guard": cmd_guard,
+        "permissions": permissions,
+    })
+}
+
+const CMD_GUARD_SCRIPT_PATH: &str = "/etc/profile.d/99-liteguard-cmd-guard.sh";
+const CMD_GUARD_LOG_PATH: &str = "/var/log/liteguard-cmd-guard.log";
+const CMD_GUARD_BASHRC_MARKER: &str = "# LiteGuard Dangerous Command Guard";
+
+const CMD_GUARD_SCRIPT_BODY: &str = r#"# Managed by LiteGuard Dangerous Command Guard (safe & reversible)
+# Blocks catastrophic destructive commands in interactive bash sessions.
+if [ -n "${BASH_VERSION:-}" ]; then
+  __lg_log_blocked_cmd() {
+    local rule="$1"
+    local cmd="$2"
+    local ts
+    ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+    local esc_cmd
+    esc_cmd="$(printf '%s' "$cmd" | tr '\n\r"' '   ' | cut -c1-240)"
+    printf '{"ts":"%s","user":"%s","pwd":"%s","rule":"%s","cmd":"%s"}\n' \
+      "$ts" "${USER:-unknown}" "${PWD:-}" "$rule" "$esc_cmd" \
+      >> /var/log/liteguard-cmd-guard.log 2>/dev/null || true
+    printf '\033[1;31m[LiteGuard 危险指令拦截]\033[0m 已阻止高危操作 (%s): %s\n' "$rule" "$esc_cmd" >&2
+  }
+
+  __lg_check_dangerous_cmd() {
+    local cmd="$BASH_COMMAND"
+    [ -z "$cmd" ] && return 0
+    case "$cmd" in
+      __lg_*|*"__lg_check_dangerous_cmd"*) return 0 ;;
+    esac
+
+    # Always block catastrophic root wipe regardless of bypass
+    if printf '%s\n' "$cmd" | grep -Eq '(^|[;&|[:space:]])rm[[:space:]]+.*--no-preserve-root'; then
+      __lg_log_blocked_cmd "rm_no_preserve_root" "$cmd"
+      return 1
+    fi
+    if printf '%s\n' "$cmd" | grep -Eq '(^|[;&|[:space:]])rm[[:space:]]+(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*(/\*?|/etc/?|/usr/?|/var/?|/boot/?|/home/?|/root/?|/bin/?|/sbin/?|/lib/?|/lib64/?|/opt/?|/srv/?|~/?|\$HOME/?)([[:space:];&|]|$)'; then
+      __lg_log_blocked_cmd "rm_critical_dir" "$cmd"
+      return 1
+    fi
+    if printf '%s\n' "$cmd" | grep -Eq '(^|[;&|[:space:]])(mkfs(\.[a-z0-9]+)?|wipefs|shred)[[:space:]]+/dev/'; then
+      __lg_log_blocked_cmd "disk_format_wipe" "$cmd"
+      return 1
+    fi
+    if printf '%s\n' "$cmd" | grep -Eq '(^|[;&|[:space:]])dd[[:space:]]+.*of=/dev/(sd|vd|xvd|nvme|mmcblk)[a-z0-9]*'; then
+      __lg_log_blocked_cmd "dd_disk_overwrite" "$cmd"
+      return 1
+    fi
+    if printf '%s\n' "$cmd" | grep -Eq '(^|[;&|[:space:]])(chmod|chown)[[:space:]]+(-[a-zA-Z]*R[a-zA-Z]*|--recursive)[[:space:]]+.*([[:space:]]/(\*?)|[[:space:]]/etc/?|[[:space:]]/usr/?)([[:space:];&|]|$)'; then
+      __lg_log_blocked_cmd "recursive_root_perm" "$cmd"
+      return 1
+    fi
+    if printf '%s\n' "$cmd" | grep -Fq ':(){ :|:& };:'; then
+      __lg_log_blocked_cmd "fork_bomb" "$cmd"
+      return 1
+    fi
+    if printf '%s\n' "$cmd" | grep -Eq '(^|[;&|[:space:]])>[[:space:]]*/etc/(passwd|shadow|group|sudoers|ssh/sshd_config)([[:space:];&|]|$)'; then
+      __lg_log_blocked_cmd "truncate_critical_file" "$cmd"
+      return 1
+    fi
+    return 0
+  }
+
+  shopt -s extdebug 2>/dev/null || true
+  trap '__lg_check_dangerous_cmd' DEBUG
+fi
+"#;
+
+fn enable_dangerous_cmd_guard(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
+    let profile_dir = resolve_under_root(sys_root, Path::new("/etc/profile.d"));
+    fs::create_dir_all(&profile_dir).map_err(|e| SentinelError::io(&profile_dir, e))?;
+    let script_path = resolve_under_root(sys_root, Path::new(CMD_GUARD_SCRIPT_PATH));
+    fs::write(&script_path, CMD_GUARD_SCRIPT_BODY).map_err(|e| SentinelError::io(&script_path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o644));
+    }
+
+    let log_path = resolve_under_root(sys_root, Path::new(CMD_GUARD_LOG_PATH));
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if !log_path.exists() {
+        let _ = fs::write(&log_path, "");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // World-appendable log file (0666) so non-root shells can also record blocked events
+        let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o622));
+    }
+
+    let mut changed = vec![script_path.display().to_string()];
+    let bashrc = resolve_under_root(sys_root, Path::new("/etc/bash.bashrc"));
+    if bashrc.is_file() {
+        let content = fs::read_to_string(&bashrc).unwrap_or_default();
+        if !content.contains(CMD_GUARD_BASHRC_MARKER) {
+            let mut next = content;
+            if !next.ends_with('\n') {
+                next.push('\n');
+            }
+            next.push_str(&format!(
+                "{CMD_GUARD_BASHRC_MARKER}\n[ -r {CMD_GUARD_SCRIPT_PATH} ] && . {CMD_GUARD_SCRIPT_PATH}\n"
+            ));
+            fs::write(&bashrc, next).map_err(|e| SentinelError::io(&bashrc, e))?;
+            changed.push(bashrc.display().to_string());
+        }
+    }
+
+    Ok(RemediationOutcome {
+        action: "enable_dangerous_cmd_guard".to_string(),
+        status: "applied".to_string(),
+        detail: "已开启危险指令拦截（覆盖清空系统根目录、格式化磁盘、dd 写盘、递归破坏权限、Fork 炸弹与清空认证文件；新开终端生效）".to_string(),
+        changed_files: changed,
+        backup_files: Vec::new(),
+    })
+}
+
+fn disable_dangerous_cmd_guard(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
+    let mut changed = Vec::new();
+    let script_path = resolve_under_root(sys_root, Path::new(CMD_GUARD_SCRIPT_PATH));
+    if script_path.exists() {
+        fs::remove_file(&script_path).map_err(|e| SentinelError::io(&script_path, e))?;
+        changed.push(script_path.display().to_string());
+    }
+    let bashrc = resolve_under_root(sys_root, Path::new("/etc/bash.bashrc"));
+    if bashrc.is_file() {
+        let content = fs::read_to_string(&bashrc).unwrap_or_default();
+        if content.contains(CMD_GUARD_BASHRC_MARKER) {
+            let filtered: Vec<&str> = content
+                .lines()
+                .filter(|line| {
+                    !line.contains(CMD_GUARD_BASHRC_MARKER)
+                        && !line.contains(CMD_GUARD_SCRIPT_PATH)
+                })
+                .collect();
+            let mut next = filtered.join("\n");
+            if !next.ends_with('\n') {
+                next.push('\n');
+            }
+            fs::write(&bashrc, next).map_err(|e| SentinelError::io(&bashrc, e))?;
+            changed.push(bashrc.display().to_string());
+        }
+    }
+    Ok(RemediationOutcome {
+        action: "disable_dangerous_cmd_guard".to_string(),
+        status: "applied".to_string(),
+        detail: "已关闭危险指令拦截规则".to_string(),
+        changed_files: changed,
+        backup_files: Vec::new(),
+    })
+}
+
+fn collect_cmd_guard_status(sys_root: &Path) -> Value {
+    let script_path = resolve_under_root(sys_root, Path::new(CMD_GUARD_SCRIPT_PATH));
+    let enabled = script_path.is_file();
+    let log_path = resolve_under_root(sys_root, Path::new(CMD_GUARD_LOG_PATH));
+    let mut blocked_count = 0usize;
+    let mut recent_blocks: Vec<Value> = Vec::new();
+    if let Ok(raw) = fs::read_to_string(&log_path) {
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        blocked_count = lines.len();
+        for line in lines.iter().rev().take(5) {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                recent_blocks.push(v);
+            }
+        }
+    }
+    json!({
+        "enabled": enabled,
+        "blocked_count": blocked_count,
+        "recent_blocks": recent_blocks,
+        "protected_rules": [
+            "禁止清空根目录及系统核心目录 (rm -rf / 等)",
+            "禁止格式化/覆写物理磁盘 (mkfs / dd of=/dev/*)",
+            "禁止递归修改根目录权限 (chmod/chown -R)",
+            "禁止 Fork 炸弹与清空核心认证文件"
+        ]
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PermissionIssue {
+    path: String,
+    current_mode: String,
+    recommended_mode: String,
+    severity: String,
+    reason: String,
+}
+
+fn audit_improper_permissions(
+    config: &SentinelConfig,
+    sys_root: &Path,
+) -> (usize, Vec<PermissionIssue>) {
+    #[allow(unused_mut)]
+    let mut checked = 0usize;
+    let mut issues: Vec<PermissionIssue> = Vec::new();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut check_max = |rel_path: &str, max_allowed_disallowed_bits: u32, rec: &str, sev: &str, reason: &str| {
+            let full = resolve_under_root(sys_root, Path::new(rel_path));
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                return;
+            };
+            if meta.file_type().is_symlink() {
+                return;
+            }
+            checked += 1;
+            let mode = meta.permissions().mode() & 0o7777;
+            if (mode & max_allowed_disallowed_bits) != 0 {
+                issues.push(PermissionIssue {
+                    path: rel_path.to_string(),
+                    current_mode: format!("{mode:04o}"),
+                    recommended_mode: rec.to_string(),
+                    severity: sev.to_string(),
+                    reason: reason.to_string(),
+                });
+            }
+        };
+
+        // 1. Core system account & privilege files
+        check_max("/etc/passwd", 0o022, "0644", "high", "系统账号文件不应允许非 root 写入");
+        check_max("/etc/group", 0o022, "0644", "high", "用户组文件不应允许非 root 写入");
+        check_max("/etc/shadow", 0o027, "0640", "high", "密码哈希文件权限过宽，存在泄露风险");
+        check_max("/etc/gshadow", 0o027, "0640", "high", "组密码文件权限过宽");
+        check_max("/etc/sudoers", 0o237, "0440", "high", "sudoers 权限应限制为 0440");
+        check_max("/etc/ssh/sshd_config", 0o077, "0600", "medium", "SSH 主配置建议限制为仅 root 读写 (0600)");
+        check_max("/etc/crontab", 0o022, "0644", "high", "系统计划任务不应允许非 root 写入");
+
+        // 2. /etc/sudoers.d & /etc/cron.d & /etc/ssh/sshd_config.d
+        for (dir_rel, mask, rec, sev, reason) in [
+            ("/etc/sudoers.d", 0o237u32, "0440", "high", "sudoers 子配置权限过宽"),
+            ("/etc/cron.d", 0o022u32, "0644", "high", "计划任务配置不应允许组或其他用户写入"),
+            ("/etc/ssh/sshd_config.d", 0o022u32, "0600", "medium", "SSH 子配置不应允许其他用户写入"),
+        ] {
+            let dir_full = resolve_under_root(sys_root, Path::new(dir_rel));
+            if let Ok(entries) = fs::read_dir(&dir_full) {
+                for entry in entries.flatten().take(64) {
+                    let p = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&p) else { continue; };
+                    if !meta.file_type().is_file() { continue; }
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue; };
+                    if name == "README" { continue; }
+                    let rel = format!("{dir_rel}/{name}");
+                    checked += 1;
+                    let mode = meta.permissions().mode() & 0o7777;
+                    if (mode & mask) != 0 {
+                        issues.push(PermissionIssue {
+                            path: rel,
+                            current_mode: format!("{mode:04o}"),
+                            recommended_mode: rec.to_string(),
+                            severity: sev.to_string(),
+                            reason: reason.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. SSH directories & private keys
+        for ssh_dir in collect_ssh_dirs(sys_root) {
+            let rel_dir = ssh_dir
+                .strip_prefix(sys_root)
+                .map(|p| format!("/{}", p.display()))
+                .unwrap_or_else(|_| ssh_dir.display().to_string());
+            if let Ok(meta) = fs::symlink_metadata(&ssh_dir) {
+                checked += 1;
+                let mode = meta.permissions().mode() & 0o7777;
+                if (mode & 0o077) != 0 {
+                    issues.push(PermissionIssue {
+                        path: rel_dir.clone(),
+                        current_mode: format!("{mode:04o}"),
+                        recommended_mode: "0700".to_string(),
+                        severity: "high".to_string(),
+                        reason: ".ssh 目录应仅限所有者访问 (0700)".to_string(),
+                    });
+                }
+            }
+            if let Ok(entries) = fs::read_dir(&ssh_dir) {
+                for entry in entries.flatten().take(32) {
+                    let p = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&p) else { continue; };
+                    if !meta.file_type().is_file() { continue; }
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue; };
+                    if !is_ssh_sensitive_permission_target(name) { continue; }
+                    checked += 1;
+                    let mode = meta.permissions().mode() & 0o7777;
+                    if (mode & 0o077) != 0 {
+                        issues.push(PermissionIssue {
+                            path: format!("{rel_dir}/{name}"),
+                            current_mode: format!("{mode:04o}"),
+                            recommended_mode: "0600".to_string(),
+                            severity: "high".to_string(),
+                            reason: "SSH 密钥/授权文件权限过宽，应限制为 0600".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Sticky bit on /tmp and /var/tmp
+        for tmp_rel in ["/tmp", "/var/tmp"] {
+            let full = resolve_under_root(sys_root, Path::new(tmp_rel));
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                if meta.file_type().is_dir() {
+                    checked += 1;
+                    let mode = meta.permissions().mode() & 0o7777;
+                    if (mode & 0o1000) == 0 {
+                        issues.push(PermissionIssue {
+                            path: tmp_rel.to_string(),
+                            current_mode: format!("{mode:04o}"),
+                            recommended_mode: "1777".to_string(),
+                            severity: "medium".to_string(),
+                            reason: "公共临时目录缺少粘滞位 (Sticky Bit)，可能导致跨用户删改文件".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Shallow scan of configured web_roots for world-writable or over-exposed config/secret files
+        let mut scanned_web = 0usize;
+        for root_cfg in &config.web.web_roots {
+            let root_full = resolve_under_root(sys_root, root_cfg);
+            if !root_full.is_dir() {
+                continue;
+            }
+            let mut stack: Vec<(PathBuf, usize)> = vec![(root_full, 0)];
+            while let Some((dir, depth)) = stack.pop() {
+                if depth > 4 || scanned_web >= 800 || issues.len() >= 30 {
+                    break;
+                }
+                let Ok(entries) = fs::read_dir(&dir) else { continue; };
+                for entry in entries.flatten() {
+                    if scanned_web >= 800 || issues.len() >= 30 {
+                        break;
+                    }
+                    let p = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&p) else { continue; };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue; };
+                    if meta.file_type().is_dir() {
+                        if !matches!(name, "node_modules" | ".git" | "vendor" | "cache" | "logs") {
+                            stack.push((p, depth + 1));
+                        }
+                        continue;
+                    }
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    scanned_web += 1;
+                    let lower = name.to_ascii_lowercase();
+                    let is_sensitive_cfg = lower == ".env"
+                        || lower.ends_with(".env")
+                        || lower == "config.php"
+                        || lower == "wp-config.php"
+                        || lower == "settings.py"
+                        || lower.ends_with(".key")
+                        || lower.ends_with(".pem");
+                    if !is_sensitive_cfg {
+                        continue;
+                    }
+                    checked += 1;
+                    let mode = meta.permissions().mode() & 0o7777;
+                    let rel = p
+                        .strip_prefix(sys_root)
+                        .map(|x| format!("/{}", x.display()))
+                        .unwrap_or_else(|_| p.display().to_string());
+                    if (mode & 0o002) != 0 {
+                        issues.push(PermissionIssue {
+                            path: rel,
+                            current_mode: format!("{mode:04o}"),
+                            recommended_mode: "0640".to_string(),
+                            severity: "high".to_string(),
+                            reason: "敏感配置文件允许全局写入 (o+w)，存在篡改风险".to_string(),
+                        });
+                    } else if (lower.ends_with(".key") || lower.ends_with(".pem") || lower == ".env")
+                        && (mode & 0o004) != 0
+                    {
+                        issues.push(PermissionIssue {
+                            path: rel,
+                            current_mode: format!("{mode:04o}"),
+                            recommended_mode: "0640".to_string(),
+                            severity: "medium".to_string(),
+                            reason: "密钥或环境配置文件允许任意用户读取，建议收紧为 0640".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (config, sys_root);
+    }
+
+    issues.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "high" => 0,
+            "medium" => 1,
+            _ => 2,
+        };
+        rank(&a.severity).cmp(&rank(&b.severity)).then(a.path.cmp(&b.path))
+    });
+    issues.truncate(30);
+    (checked, issues)
+}
+
+fn collect_permission_audit_snapshot(config: &SentinelConfig, sys_root: &Path) -> Value {
+    let (checked_count, issues) = audit_improper_permissions(config, sys_root);
+    json!({
+        "checked_count": checked_count,
+        "issue_count": issues.len(),
+        "issues": issues,
+    })
+}
+
+fn is_allowed_permission_fix_path(config: &SentinelConfig, path: &str) -> bool {
+    if !path.starts_with('/') || path.contains("..") {
+        return false;
+    }
+    let fixed_prefixes = [
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/sudoers.d/",
+        "/etc/ssh/",
+        "/etc/crontab",
+        "/etc/cron.d/",
+        "/root/.ssh",
+        "/tmp",
+        "/var/tmp",
+    ];
+    if fixed_prefixes
+        .iter()
+        .any(|p| path == *p || (p.ends_with('/') && path.starts_with(p)) || path.starts_with("/root/.ssh/"))
+    {
+        return true;
+    }
+    if path.starts_with("/home/") && path.contains("/.ssh") {
+        return true;
+    }
+    for root in &config.web.web_roots {
+        let root_str = root.to_string_lossy();
+        if !root_str.is_empty() && path.starts_with(root_str.as_ref()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn fix_single_path_permission(
+    config: &SentinelConfig,
+    sys_root: &Path,
+    target_path: &str,
+    target_mode: &str,
+) -> SentinelResult<RemediationOutcome> {
+    if !is_allowed_permission_fix_path(config, target_path) {
+        return Err(SentinelError::Config(format!(
+            "路径 '{target_path}' 不在安全权限托管范围内，拒绝修改"
+        )));
+    }
+    let mode_val = u32::from_str_radix(target_mode, 8)
+        .map_err(|_| SentinelError::Config(format!("无效权限值 '{target_mode}'")))?;
+    let full = resolve_under_root(sys_root, Path::new(target_path));
+    if !full.exists() {
+        return Err(SentinelError::Config(format!(
+            "路径不存在: {}",
+            full.display()
+        )));
+    }
+    #[cfg(unix)]
+    let prev_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(&full).map_err(|e| SentinelError::io(&full, e))?;
+        if meta.file_type().is_symlink() {
+            return Err(SentinelError::Config("拒绝直接修改软链接权限".to_string()));
+        }
+        let prev = meta.permissions().mode() & 0o7777;
+        fs::set_permissions(&full, fs::Permissions::from_mode(mode_val))
+            .map_err(|e| SentinelError::io(&full, e))?;
+        format!("{prev:04o}")
+    };
+    #[cfg(not(unix))]
+    let prev_mode = {
+        let _ = mode_val;
+        "0000".to_string()
+    };
+
+    Ok(RemediationOutcome {
+        action: "fix_path_permission".to_string(),
+        status: "applied".to_string(),
+        detail: format!("已修复权限：{target_path} ({prev_mode} -> {target_mode})"),
+        changed_files: vec![format!("{target_path} ({prev_mode} -> {target_mode})")],
+        backup_files: Vec::new(),
+    })
+}
+
+fn fix_all_improper_permissions(
+    config: &SentinelConfig,
+    sys_root: &Path,
+) -> SentinelResult<RemediationOutcome> {
+    let (_, issues) = audit_improper_permissions(config, sys_root);
+    if issues.is_empty() {
+        return Ok(RemediationOutcome {
+            action: "fix_all_improper_permissions".to_string(),
+            status: "already_secure".to_string(),
+            detail: "所有受检关键文件与目录权限均已合规，无需修改".to_string(),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        });
+    }
+    let mut changed = Vec::new();
+    for issue in issues {
+        if let Ok(res) = fix_single_path_permission(
+            config,
+            sys_root,
+            &issue.path,
+            &issue.recommended_mode,
+        ) {
+            changed.extend(res.changed_files);
+        }
+    }
+    Ok(RemediationOutcome {
+        action: "fix_all_improper_permissions".to_string(),
+        status: "applied".to_string(),
+        detail: format!("已一键修复 {} 项异常文件/目录权限", changed.len()),
+        changed_files: changed,
+        backup_files: Vec::new(),
+    })
+}
+
+fn harden_mysql_secure_file_priv(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
+    let target_dir = if resolve_under_root(sys_root, Path::new("/etc/mysql/mysql.conf.d")).is_dir()
+        || resolve_under_root(sys_root, Path::new("/etc/mysql")).is_dir()
+    {
+        resolve_under_root(sys_root, Path::new("/etc/mysql/mysql.conf.d"))
+    } else {
+        resolve_under_root(sys_root, Path::new("/etc/my.cnf.d"))
+    };
+    fs::create_dir_all(&target_dir).map_err(|e| SentinelError::io(&target_dir, e))?;
+    let conf_file = target_dir.join("99-liteguard-secure-file-priv.cnf");
+    fs::write(&conf_file, "[mysqld]\nsecure_file_priv = NULL\n")
+        .map_err(|e| SentinelError::io(&conf_file, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&conf_file, fs::Permissions::from_mode(0o644));
+    }
+    Ok(RemediationOutcome {
+        action: "harden_mysql_secure_file_priv".to_string(),
+        status: "applied".to_string(),
+        detail: format!(
+            "已写入 {} (secure_file_priv = NULL)；请在低峰期重启 MySQL 服务使其生效",
+            conf_file.display()
+        ),
+        changed_files: vec![conf_file.display().to_string()],
+        backup_files: Vec::new(),
+    })
+}
+
+fn enable_nginx_access_log(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
+    let nginx_dir = resolve_under_root(sys_root, Path::new("/etc/nginx"));
+    if !nginx_dir.is_dir() {
+        return Err(SentinelError::Config(
+            "未检测到标准 /etc/nginx 目录，请按实际 Nginx 路径手工配置 access_log".to_string(),
+        ));
+    }
+    let mut snapshots: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut changed = Vec::new();
+    let mut stack = vec![nginx_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue; };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&p) else { continue; };
+            if !content.contains("access_log off;") {
+                continue;
+            }
+            snapshots.insert(p.clone(), content.clone());
+            let updated = content.replace("access_log off;", "access_log /var/log/nginx/access.log;");
+            fs::write(&p, updated).map_err(|e| SentinelError::io(&p, e))?;
+            changed.push(p.display().to_string());
+        }
+    }
+    if changed.is_empty() {
+        return Ok(RemediationOutcome {
+            action: "enable_nginx_access_log".to_string(),
+            status: "already_secure".to_string(),
+            detail: "/etc/nginx 下未发现 access_log off; 配置".to_string(),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        });
+    }
+    if sys_root == Path::new("/") {
+        let test = command_output("nginx", &["-t"], Duration::from_secs(5));
+        if !test.as_ref().is_some_and(|o| o.status_success) {
+            for (path, orig) in snapshots {
+                let _ = fs::write(path, orig);
+            }
+            return Err(SentinelError::Command(
+                "nginx -t 校验未通过，已自动回滚全部修改".to_string(),
+            ));
+        }
+        let _ = command_output("nginx", &["-s", "reload"], Duration::from_secs(5));
+    }
+    Ok(RemediationOutcome {
+        action: "enable_nginx_access_log".to_string(),
+        status: "applied".to_string(),
+        detail: format!("已为 {} 个 Nginx 配置开启访问日志并完成重载", changed.len()),
+        changed_files: changed,
+        backup_files: Vec::new(),
+    })
+}
+
+fn fix_ssh_key_permissions(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
+    #[allow(unused_mut)]
+    let mut changed = Vec::new();
+    let ssh_dirs = collect_ssh_dirs(sys_root);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut tighten_mode =
+            |path: &Path, target_mode: u32, check_mask: u32| -> SentinelResult<()> {
+                let Ok(meta) = fs::symlink_metadata(path) else {
+                    return Ok(());
+                };
+                if meta.file_type().is_symlink() {
+                    return Ok(());
+                }
+                let mode = meta.permissions().mode() & 0o7777;
+                if (mode & check_mask) != 0 {
+                    fs::set_permissions(path, fs::Permissions::from_mode(target_mode))
+                        .map_err(|err| SentinelError::io(path, err))?;
+                    changed.push(format!(
+                        "{} ({:04o} -> {:04o})",
+                        path.display(),
+                        mode,
+                        target_mode
+                    ));
+                }
+                Ok(())
+            };
+
+        for dir in ssh_dirs {
+            tighten_mode(&dir, 0o700, 0o077)?;
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_ssh_sensitive_permission_target(name) {
+                    tighten_mode(&p, 0o600, 0o077)?;
+                }
+            }
+        }
+
+        let sshd_main = resolve_under_root(sys_root, Path::new("/etc/ssh/sshd_config"));
+        tighten_mode(&sshd_main, 0o600, 0o022)?;
+        let sshd_dir = resolve_under_root(sys_root, Path::new("/etc/ssh/sshd_config.d"));
+        if let Ok(entries) = fs::read_dir(&sshd_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("conf") {
+                    tighten_mode(&p, 0o600, 0o022)?;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (ssh_dirs, is_ssh_sensitive_permission_target("id_ed25519"));
+    }
+
+    let status = if changed.is_empty() {
+        "already_secure"
+    } else {
+        "applied"
+    };
+    let detail = if changed.is_empty() {
+        "所有可见 SSH 目录、authorized_keys 与私钥权限已符合最小权限要求 (700/600)".to_string()
+    } else {
+        format!(
+            "已收紧 {} 项 SSH 关键路径/私钥文件权限: {}",
+            changed.len(),
+            changed.join("; ")
+        )
+    };
+    Ok(RemediationOutcome {
+        action: "fix_ssh_key_permissions".to_string(),
+        status: status.to_string(),
+        detail,
+        changed_files: changed,
+        backup_files: Vec::new(),
+    })
+}
+
+fn is_ssh_sensitive_permission_target(name: &str) -> bool {
+    if name.ends_with(".pub") || name == "known_hosts" || name == "known_hosts.old" {
+        return false;
+    }
+    matches!(
+        name,
+        "authorized_keys"
+            | "authorized_keys2"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "id_ed25519_sk"
+            | "id_ecdsa_sk"
+            | "config"
+    ) || name.ends_with(".pem")
+        || name.ends_with(".key")
+}
+
+#[derive(Debug, Default)]
+struct SshKeyInventory {
+    root_keys: usize,
+    non_root_keys: usize,
+}
+
+fn inspect_ssh_authorized_keys(sys_root: &Path) -> SshKeyInventory {
+    let mut inv = SshKeyInventory::default();
+    let root_ssh = resolve_under_root(sys_root, Path::new("/root/.ssh"));
+    inv.root_keys = count_authorized_keys_in_dir(&root_ssh);
+
+    let disabled_shells = read_disabled_shells(sys_root);
+    let home_dir = resolve_under_root(sys_root, Path::new("/home"));
+    if let Ok(entries) = fs::read_dir(&home_dir) {
+        for entry in entries.flatten() {
+            let user_home = entry.path();
+            if !user_home.is_dir() {
+                continue;
+            }
+            if let Some(username) = user_home.file_name().and_then(|s| s.to_str()) {
+                if disabled_shells.contains(username) {
+                    continue;
+                }
+            }
+            inv.non_root_keys += count_authorized_keys_in_dir(&user_home.join(".ssh"));
+        }
+    }
+    inv
+}
+
+fn read_disabled_shells(sys_root: &Path) -> BTreeSet<String> {
+    let mut disabled = BTreeSet::new();
+    let passwd = resolve_under_root(sys_root, Path::new("/etc/passwd"));
+    let Ok(content) = fs::read_to_string(&passwd) else {
+        return disabled;
+    };
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split(':').collect();
+        if cols.len() >= 7 {
+            let shell = cols[6].trim();
+            if shell.ends_with("/nologin") || shell == "/bin/false" {
+                disabled.insert(cols[0].trim().to_string());
+            }
+        }
+    }
+    disabled
+}
+
+fn count_authorized_keys_in_dir(ssh_dir: &Path) -> usize {
+    let mut count = 0usize;
+    for file in ["authorized_keys", "authorized_keys2"] {
+        let p = ssh_dir.join(file);
+        let Ok(content) = fs::read_to_string(p) else {
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.contains("ssh-ed25519 ")
+                || trimmed.contains("ssh-rsa ")
+                || trimmed.contains("ecdsa-sha2-")
+                || trimmed.contains("sk-ssh-")
+                || trimmed.contains("sk-ecdsa-")
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn collect_ssh_dirs(sys_root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let root_ssh = resolve_under_root(sys_root, Path::new("/root/.ssh"));
+    if root_ssh.is_dir() {
+        dirs.push(root_ssh);
+    }
+    let home_dir = resolve_under_root(sys_root, Path::new("/home"));
+    if let Ok(entries) = fs::read_dir(home_dir) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(".ssh");
+            if candidate.is_dir() {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
+fn harden_ssh_password_auth(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
+    let keys = inspect_ssh_authorized_keys(sys_root);
+    if keys.root_keys + keys.non_root_keys == 0 {
+        return Err(SentinelError::Config(
+            "anti-lockout shield: 未检测到有效的 SSH authorized_keys 公钥；拒绝禁用密码认证，避免服务器彻底失联。"
+                .to_string(),
+        ));
+    }
+    apply_sshd_directive(
+        sys_root,
+        "harden_ssh_password_auth",
+        "PasswordAuthentication",
+        "no",
+        None,
+    )
+}
+
+fn harden_ssh_root_login(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
+    let keys = inspect_ssh_authorized_keys(sys_root);
+    if keys.root_keys + keys.non_root_keys == 0 {
+        return Err(SentinelError::Config(
+            "anti-lockout shield: 未检测到有效的 SSH authorized_keys 公钥；拒绝限制 Root 登录，避免服务器彻底失联。"
+                .to_string(),
+        ));
+    }
+
+    if keys.non_root_keys == 0 {
+        // Only root authorized_keys exist: keep root key-only access instead of `no` so we never lock out the admin.
+        let current = current_effective_ssh_directive(sys_root, "PermitRootLogin");
+        if matches!(
+            current.as_deref(),
+            Some("no" | "prohibit-password" | "without-password")
+        ) {
+            return Ok(RemediationOutcome {
+                action: "harden_ssh_root_login".to_string(),
+                status: "already_secure".to_string(),
+                detail: "仅检测到 root 公钥而无普通用户公钥；为防失联已保持 PermitRootLogin prohibit-password（禁止 root 密码登录）。创建普通 sudo 用户并配置公钥后，可再次收紧为 no。"
+                    .to_string(),
+                changed_files: Vec::new(),
+                backup_files: Vec::new(),
+            });
+        }
+        return apply_sshd_directive(
+            sys_root,
+            "harden_ssh_root_login",
+            "PermitRootLogin",
+            "prohibit-password",
+            Some("未检测到普通用户公钥，为防止彻底失联，已自动收紧为仅允许密钥登录 root (prohibit-password) 而不是彻底禁用。"),
+        );
+    }
+
+    apply_sshd_directive(
+        sys_root,
+        "harden_ssh_root_login",
+        "PermitRootLogin",
+        "no",
+        None,
+    )
+}
+
+fn current_effective_ssh_directive(sys_root: &Path, target_key: &str) -> Option<String> {
+    let files = collect_sshd_config_files(sys_root);
+    let mut value = None;
+    for path in files {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        for directive in parse_ssh_config_directives(&content) {
+            if !directive.in_match_block && directive.key.eq_ignore_ascii_case(target_key) {
+                value = Some(directive.value.trim().to_ascii_lowercase());
+            }
+        }
+    }
+    value
+}
+
+fn collect_sshd_config_files(sys_root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let dir_path = resolve_under_root(sys_root, Path::new("/etc/ssh/sshd_config.d"));
+    if let Ok(entries) = fs::read_dir(&dir_path) {
+        let mut confs = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("conf"))
+            .collect::<Vec<_>>();
+        confs.sort();
+        files.extend(confs);
+    }
+    let main_path = resolve_under_root(sys_root, Path::new("/etc/ssh/sshd_config"));
+    if main_path.is_file() {
+        files.push(main_path);
+    }
+    files
+}
+
+fn apply_sshd_directive(
+    sys_root: &Path,
+    action: &str,
+    key: &str,
+    target_value: &str,
+    note: Option<&str>,
+) -> SentinelResult<RemediationOutcome> {
+    let main_path = resolve_under_root(sys_root, Path::new("/etc/ssh/sshd_config"));
+    if !main_path.is_file() {
+        return Err(SentinelError::Config(format!(
+            "{} not found",
+            main_path.display()
+        )));
+    }
+
+    let files = collect_sshd_config_files(sys_root);
+    let mut snapshots: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    let mut changed_files = Vec::new();
+    let mut backup_files = Vec::new();
+    let mut found_non_match_directive = false;
+
+    for path in &files {
+        let original = fs::read_to_string(path).map_err(|err| SentinelError::io(path, err))?;
+        let (rewritten, had_key, dirty) = rewrite_ssh_directive(&original, key, target_value);
+        if had_key {
+            found_non_match_directive = true;
+        }
+        if dirty {
+            snapshots.insert(path.clone(), Some(original.clone()));
+            if let Some(backup) = ensure_backup_file(path, &original)? {
+                backup_files.push(backup.display().to_string());
+            }
+            fs::write(path, rewritten).map_err(|err| SentinelError::io(path, err))?;
+            changed_files.push(path.display().to_string());
+        }
+    }
+
+    if !found_non_match_directive {
+        let main_content = fs::read_to_string(&main_path).unwrap_or_default();
+        let dir_path = resolve_under_root(sys_root, Path::new("/etc/ssh/sshd_config.d"));
+        let supports_dropin = dir_path.is_dir()
+            && main_content
+                .to_ascii_lowercase()
+                .contains("/etc/ssh/sshd_config.d/");
+        if supports_dropin {
+            let dropin_path = dir_path.join("99-liteguard-hardening.conf");
+            let prev = fs::read_to_string(&dropin_path).ok();
+            snapshots.insert(dropin_path.clone(), prev.clone());
+            let mut next =
+                prev.unwrap_or_else(|| "# Managed by LiteGuard safe SSH hardening\n".to_string());
+            if !next.ends_with('\n') {
+                next.push('\n');
+            }
+            next.push_str(&format!("{key} {target_value}\n"));
+            fs::write(&dropin_path, next).map_err(|err| SentinelError::io(&dropin_path, err))?;
+            changed_files.push(dropin_path.display().to_string());
+        } else {
+            snapshots.insert(main_path.clone(), Some(main_content.clone()));
+            if let Some(backup) = ensure_backup_file(&main_path, &main_content)? {
+                backup_files.push(backup.display().to_string());
+            }
+            let mut next = main_content;
+            if !next.ends_with('\n') {
+                next.push('\n');
+            }
+            next.push_str(&format!("{key} {target_value}\n"));
+            fs::write(&main_path, next).map_err(|err| SentinelError::io(&main_path, err))?;
+            changed_files.push(main_path.display().to_string());
+        }
+    }
+
+    if changed_files.is_empty() {
+        return Ok(RemediationOutcome {
+            action: action.to_string(),
+            status: "already_secure".to_string(),
+            detail: format!("SSH 配置已符合 {key} {target_value}，无需修改。"),
+            changed_files,
+            backup_files,
+        });
+    }
+
+    if sys_root == Path::new("/") {
+        if let Some(output) = command_output("sshd", &["-t"], Duration::from_secs(5)) {
+            if !output.status_success {
+                rollback_file_snapshots(&snapshots);
+                let detail = output.stdout.trim();
+                return Err(SentinelError::Command(if detail.is_empty() {
+                    "sshd -t configuration check failed; rolled back all changes".to_string()
+                } else {
+                    format!("sshd -t configuration check failed; rolled back changes: {detail}")
+                }));
+            }
+        }
+        reload_ssh_service();
+    }
+
+    let detail = match note {
+        Some(extra) => {
+            format!("已设置 {key} {target_value}（保留现有 SSH 连接并已校验 sshd -t）。{extra}")
+        }
+        None => format!("已设置 {key} {target_value}（保留现有 SSH 连接并已校验 sshd -t）。"),
+    };
+    Ok(RemediationOutcome {
+        action: action.to_string(),
+        status: "applied".to_string(),
+        detail,
+        changed_files,
+        backup_files,
+    })
+}
+
+fn rewrite_ssh_directive(
+    content: &str,
+    target_key: &str,
+    target_value: &str,
+) -> (String, bool, bool) {
+    let mut out = Vec::new();
+    let mut in_match = false;
+    let mut had_key = false;
+    let mut dirty = false;
+
+    for raw_line in content.lines() {
+        let code = raw_line.split('#').next().unwrap_or("").trim();
+        if !code.is_empty() {
+            let mut parts = code.split_whitespace();
+            let first = parts.next().unwrap_or("");
+            let (key, val_rest) = if let Some((k, v)) = first.split_once('=') {
+                (k, v)
+            } else {
+                (first, parts.next().unwrap_or(""))
+            };
+            if key.eq_ignore_ascii_case("Match") {
+                in_match = true;
+            } else if !in_match && key.eq_ignore_ascii_case(target_key) {
+                had_key = true;
+                if !val_rest.eq_ignore_ascii_case(target_value) {
+                    dirty = true;
+                    out.push(format!("{target_key} {target_value}"));
+                    continue;
+                }
+            }
+        }
+        out.push(raw_line.to_string());
+    }
+
+    let mut joined = out.join("\n");
+    if content.ends_with('\n') || !joined.is_empty() {
+        joined.push('\n');
+    }
+    (joined, had_key, dirty)
+}
+
+fn ensure_backup_file(path: &Path, original_content: &str) -> SentinelResult<Option<PathBuf>> {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let backup = path.with_file_name(format!("{file_name}.bak.liteguard"));
+    if backup.exists() {
+        return Ok(None);
+    }
+    fs::write(&backup, original_content).map_err(|err| SentinelError::io(&backup, err))?;
+    Ok(Some(backup))
+}
+
+fn rollback_file_snapshots(snapshots: &BTreeMap<PathBuf, Option<String>>) {
+    for (path, original) in snapshots {
+        match original {
+            Some(text) => {
+                let _ = fs::write(path, text);
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn reload_ssh_service() {
+    for (prog, args) in [
+        ("systemctl", &["reload", "ssh"][..]),
+        ("systemctl", &["reload", "sshd"][..]),
+        ("service", &["ssh", "reload"][..]),
+        ("service", &["sshd", "reload"][..]),
+    ] {
+        if command_output(prog, args, Duration::from_secs(5)).is_some_and(|out| out.status_success)
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn write_test_file(root: &Path, rel: &str, content: &str) -> PathBuf {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, content).unwrap();
+        full
+    }
+
+    #[test]
+    fn refuses_disabling_password_auth_when_no_authorized_keys_exist() {
+        let dir = TempDir::new().unwrap();
+        write_test_file(
+            dir.path(),
+            "etc/ssh/sshd_config",
+            "PasswordAuthentication yes\nPermitRootLogin yes\n",
+        );
+
+        let err = execute_remediation_action(
+            &SentinelConfig::default(),
+            dir.path(),
+            "harden_ssh_password_auth",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("anti-lockout shield"));
+    }
+
+    #[test]
+    fn hardens_root_login_to_prohibit_password_when_only_root_key_exists() {
+        let dir = TempDir::new().unwrap();
+        write_test_file(
+            dir.path(),
+            "etc/ssh/sshd_config",
+            "Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\n",
+        );
+        write_test_file(
+            dir.path(),
+            "etc/ssh/sshd_config.d/99-permit-root-login.conf",
+            "PermitRootLogin yes\n",
+        );
+        write_test_file(
+            dir.path(),
+            "root/.ssh/authorized_keys",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData admin@host\n",
+        );
+
+        let out = execute_remediation_action(
+            &SentinelConfig::default(),
+            dir.path(),
+            "harden_ssh_root_login",
+        )
+        .unwrap();
+        assert_eq!(out.status, "applied");
+        let dropin = fs::read_to_string(
+            dir.path()
+                .join("etc/ssh/sshd_config.d/99-permit-root-login.conf"),
+        )
+        .unwrap();
+        assert!(dropin.contains("PermitRootLogin prohibit-password"));
+    }
+
+    #[test]
+    fn hardens_password_and_root_login_to_no_when_non_root_user_has_key() {
+        let dir = TempDir::new().unwrap();
+        write_test_file(
+            dir.path(),
+            "etc/ssh/sshd_config",
+            "PasswordAuthentication yes\nPermitRootLogin yes\n",
+        );
+        write_test_file(
+            dir.path(),
+            "home/ops/.ssh/authorized_keys",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockUserKey ops@host\n",
+        );
+
+        let pw = execute_remediation_action(
+            &SentinelConfig::default(),
+            dir.path(),
+            "harden_ssh_password_auth",
+        )
+        .unwrap();
+        assert_eq!(pw.status, "applied");
+
+        let root_res = execute_remediation_action(
+            &SentinelConfig::default(),
+            dir.path(),
+            "harden_ssh_root_login",
+        )
+        .unwrap();
+        assert_eq!(root_res.status, "applied");
+
+        let cfg = fs::read_to_string(dir.path().join("etc/ssh/sshd_config")).unwrap();
+        assert!(cfg.contains("PasswordAuthentication no"));
+        assert!(cfg.contains("PermitRootLogin no"));
+        assert!(dir
+            .path()
+            .join("etc/ssh/sshd_config.bak.liteguard")
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tightens_world_readable_ssh_private_key_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let ssh_dir = dir.path().join("root/.ssh");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let key_path = ssh_dir.join("id_ed25519");
+        fs::write(&key_path, "mock-private-key-metadata-test").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let res = execute_remediation_action(
+            &SentinelConfig::default(),
+            dir.path(),
+            "fix_ssh_key_permissions",
+        )
+        .unwrap();
+        assert_eq!(res.status, "applied");
+        assert_eq!(
+            fs::metadata(&ssh_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn rejects_arbitrary_unknown_remediation_action() {
+        let dir = TempDir::new().unwrap();
+        let err = execute_remediation_action(&SentinelConfig::default(), dir.path(), "rm -rf /")
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported remediation action"));
+    }
+}

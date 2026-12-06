@@ -1,0 +1,15 @@
+/target/
+/dist/
+*.db
+*.sqlite
+*.log
+config.toml
+audit-ui-compare/
+.idea
+reference-projects/
+
+# 内部设计文档，不入库
+/LightGuard_V4.0_纵深防御与攻击链检测详细设计.md
+/LightGuard_V4.1_Linux深度对抗与攻击链补齐详细设计.md
+/LightGuard_vps-sentinel_二次开发需求与详细设计_V3.0.md
+/docs/upstream-baseline.md

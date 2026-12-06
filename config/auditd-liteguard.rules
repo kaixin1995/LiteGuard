@@ -1,0 +1,40 @@
+# LiteGuard V4.1 Recommended Low-Noise auditd Rules
+# Install to: /etc/audit/rules.d/90-liteguard.rules
+# Apply with: augenrules --load && systemctl restart auditd
+#
+# Designed for 512 MiB VPS / NAS / Proxmox VE hosts:
+# avoids noisy global execve logging and only watches high-signal targets.
+
+# Ignore errors for optional binaries not installed on a given host (e.g. pkexec / mysqldump)
+-i
+
+# 1. Credential & authentication file tampering (write/attribute only to avoid PAM/sshd/agent read storms)
+-w /etc/shadow -p wa -k lg_shadow
+-w /etc/gshadow -p wa -k lg_shadow
+-w /etc/sudoers -p wa -k lg_sudoers
+-w /etc/sudoers.d/ -p wa -k lg_sudoers
+-w /etc/pam.d/ -p wa -k lg_pam
+-w /root/.ssh/ -p wa -k lg_ssh_keys
+
+# 2. Privilege escalation & stdin password injection (sudo -S)
+-a always,exit -F path=/usr/bin/sudo -F perm=x -k lg_priv
+-a always,exit -F path=/usr/bin/su -F perm=x -k lg_priv
+-a always,exit -F path=/usr/bin/pkexec -F perm=x -k lg_priv
+
+# 3. Web service spawning shells or interpreters (www-data / nginx / apache)
+# Adjust uid=33 (Debian/Ubuntu www-data) or uid=48 (RHEL/CentOS apache) as needed:
+-a always,exit -F arch=b64 -S execve -F euid=33 -k lg_web_exec
+
+# 4. Proxmox VE / Virtualization & LVM disk snapshot theft (D03 / D04)
+# Uncomment on Proxmox VE hosts:
+# -a always,exit -F path=/usr/sbin/qm -F perm=x -k lg_pve_exec
+# -a always,exit -F path=/usr/sbin/pct -F perm=x -k lg_pve_exec
+# -a always,exit -F path=/usr/sbin/lvcreate -F perm=x -k lg_lvm_snap
+# -a always,exit -F path=/usr/sbin/kpartx -F perm=x -k lg_lvm_snap
+# -a always,exit -F path=/usr/sbin/losetup -F perm=x -k lg_lvm_snap
+
+# 5. Offline credential / DB extraction & staging archive commands (C04 / G01 / G02)
+-a always,exit -F path=/usr/bin/mysqldump -F perm=x -k lg_db_dump
+-a always,exit -F path=/usr/bin/strings -F perm=x -k lg_cred_read
+-a always,exit -F path=/usr/bin/base64 -F perm=x -k lg_cred_read
+-a always,exit -F path=/usr/bin/tar -F perm=x -k lg_archive

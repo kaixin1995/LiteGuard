@@ -1,0 +1,51 @@
+[workspace]
+members = [
+    "crates/sentinel-core",
+    "crates/sentinel-agent",
+    "crates/sentinel-cli",
+    "crates/sentinel-panel",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.76"
+license = "MIT"
+repository = "https://github.com/kaixin1995/LiteGuard"
+homepage = "https://github.com/kaixin1995/LiteGuard"
+description = "A lightweight Rust intrusion-signal monitor for Linux VPS hosts."
+
+[workspace.dependencies]
+anyhow = "1"
+argon2 = "0.5"
+async-trait = "0.1"
+axum = { version = "0.7", features = ["ws"] }
+base64 = "0.22"
+blake3 = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+data-encoding = "2"
+glob = "0.3"
+hmac = "0.12"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+libc = "0.2"
+maxminddb = "0.28.1"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+ring = "0.17"
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+thiserror = "1"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tower-http = { version = "0.5", features = ["cors", "fs", "trace"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+walkdir = "2"

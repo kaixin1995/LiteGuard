@@ -1,0 +1,26 @@
+[Unit]
+Description=LiteGuard Self-Hosted Security Panel (SQLite)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/liteguard/panel.env
+ExecStart=/usr/local/bin/vps-sentinel-panel
+Restart=always
+RestartSec=5
+User=liteguard
+Group=liteguard
+StateDirectory=liteguard
+WorkingDirectory=/var/lib/liteguard
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/liteguard /etc/liteguard
+
+[Install]
+WantedBy=multi-user.target

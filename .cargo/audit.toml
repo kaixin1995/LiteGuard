@@ -1,0 +1,3 @@
+# Cargo audit policy for LiteGuard.
+[advisories]
+ignore = []

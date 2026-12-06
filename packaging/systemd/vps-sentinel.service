@@ -1,0 +1,23 @@
+[Unit]
+Description=VPS Sentinel Security Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=@BIN_PATH@ daemon --config @CONFIG_PATH@
+ExecReload=@BIN_PATH@ config validate --config @CONFIG_PATH@
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+User=root
+Group=root
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=false
+ReadWritePaths=@DATA_DIR@ @LOG_DIR@ @CONFIG_DIR@ @BIN_DIR@
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
