@@ -198,10 +198,35 @@ pub fn correlate_host_killchain(findings: &[Finding], config: &SentinelConfig) -
 }
 
 fn is_liteguard_self_artifact(subject: &str) -> bool {
-    let s = subject.to_ascii_lowercase();
-    s.contains("vps-sentinel")
-        || s.contains("liteguard-panel")
-        || s.contains("liteguard-agent")
+    let clean = subject
+        .trim()
+        .strip_suffix(" (deleted)")
+        .unwrap_or(subject.trim())
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.contains("..")
+        || clean.starts_with("/tmp/")
+        || clean.starts_with("/var/tmp/")
+        || clean.starts_with("/dev/shm/")
+    {
+        return false;
+    }
+    matches!(
+        clean.as_str(),
+        "/usr/local/bin/vps-sentinel"
+            | "/usr/bin/vps-sentinel"
+            | "/opt/liteguard-agent/vps-sentinel"
+            | "/opt/liteguard-panel/vps-sentinel-panel"
+            | "/etc/systemd/system/vps-sentinel.service"
+            | "/etc/systemd/system/liteguard-agent.service"
+            | "/etc/systemd/system/liteguard-panel.service"
+            | "vps-sentinel.service"
+            | "liteguard-agent.service"
+            | "liteguard-panel.service"
+            | "/etc/vps-sentinel/config.toml"
+            | "/etc/liteguard-agent/config.toml"
+    ) || clean.starts_with("/etc/liteguard-panel/")
+        || clean.starts_with("/opt/liteguard-panel/web/")
 }
 
 fn is_active_killchain_signal(finding: &Finding) -> bool {

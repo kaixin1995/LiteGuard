@@ -1691,7 +1691,10 @@ where
                     continue;
                 }
                 let base = raw_w.rsplit('/').next().unwrap_or(raw_w).to_ascii_lowercase();
-                if matches!(base.as_str(), "sudo" | "env" | "nohup" | "setsid" | "exec" | "command" | "time") {
+                if matches!(
+                    base.as_str(),
+                    "sudo" | "env" | "nohup" | "setsid" | "exec" | "eval" | "command" | "time"
+                ) {
                     i += 1;
                     while i < words.len() && words[i].starts_with('-') {
                         i += 1;
@@ -3018,6 +3021,15 @@ mod tests {
                 &dirs
             ),
             Some("/dev/shm/dropper.py".to_string())
+        );
+        assert_eq!(
+            super::interpreter_suspicious_script_path(
+                "/usr/bin/bash",
+                "bash",
+                "bash -c eval /tmp/evil.sh",
+                &dirs
+            ),
+            Some("/tmp/evil.sh".to_string())
         );
     }
 }

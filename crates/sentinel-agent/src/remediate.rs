@@ -301,6 +301,11 @@ fn update_allowlist_listening_port(
             if path.exists() {
                 let bak = path.with_extension("toml.bak.allowlist");
                 if fs::copy(&path, &bak).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&bak, fs::Permissions::from_mode(0o600));
+                    }
                     backup_files.push(bak.display().to_string());
                 }
             }
@@ -311,6 +316,11 @@ fn update_allowlist_listening_port(
                 fs::create_dir_all(parent).map_err(|e| SentinelError::io(parent, e))?;
             }
             fs::write(&tmp_path, serialized).map_err(|e| SentinelError::io(&tmp_path, e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            }
             if let Err(err) = fs::rename(&tmp_path, &path) {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(SentinelError::io(&path, err));

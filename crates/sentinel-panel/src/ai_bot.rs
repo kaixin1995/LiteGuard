@@ -36,6 +36,75 @@ const SETTING_PATROL_LAST_RUN_AT: &str = "ai_bot_patrol_last_run_at";
 const SETTING_PATROL_LAST_SUMMARY: &str = "ai_bot_patrol_last_summary";
 const SETTING_MAINTENANCE_QUIET_UNTIL: &str = "maintenance_quiet_until";
 
+fn require_bot_operator(actor: &AuthUser, request_id: &str) -> Result<(), V2ApiError> {
+    if !actor.role.can_review() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden_role",
+            "当前只读账号无权执行 AI 管家操作或巡检任务",
+            request_id,
+        ));
+    }
+    Ok(())
+}
+
+fn require_bot_admin(actor: &AuthUser, request_id: &str) -> Result<(), V2ApiError> {
+    if !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden_role",
+            "仅系统管理员可修改全局自动巡检设置",
+            request_id,
+        ));
+    }
+    Ok(())
+}
+
+fn require_bot_node_scope(
+    actor: &AuthUser,
+    node_id: &str,
+    allow_empty_for_restricted: bool,
+    request_id: &str,
+) -> Result<(), V2ApiError> {
+    let trimmed = node_id.trim();
+    if trimmed.is_empty() {
+        if !allow_empty_for_restricted && actor.allowed_node_list().is_some() {
+            return Err(V2ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden_node_scope",
+                "受限节点权限账号不能执行全服范围操作，请指定授权节点",
+                request_id,
+            ));
+        }
+        return Ok(());
+    }
+    if !actor.allows_node(trimmed) {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden_node_scope",
+            "当前账号无权访问或操作该服务器节点",
+            request_id,
+        ));
+    }
+    Ok(())
+}
+
+fn build_clean_session_title(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(['，', ',', '。', '.', '？', '?', '！', '!', '：', ':', '"', '\'']);
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 14 {
+        trimmed.to_string()
+    } else {
+        let head: String = chars.into_iter().take(13).collect();
+        format!(
+            "{}…",
+            head.trim_end_matches(['，', ',', '、', '的', '用', '并'])
+        )
+    }
+}
+
 const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维超级管家 Bot」，专门负责多台 Linux 服务器的安全巡检、风险研判、误报治理与合规加固。
 职责边界与核心原则：
 1. 你只处理服务器安全运维相关请求（巡检、告警研判、端口/SSH/防火墙/权限/日志/基线/白名单/攻击封禁/安全报告）。遇到与安全运维无关的闲聊或破坏性指令，请礼貌说明职责边界并拒绝。
@@ -558,7 +627,7 @@ fn sanitize_and_filter_proposals(
 
     let mut combined = Vec::new();
     let mut seen_keys = BTreeSet::new();
-    for item in safe_cmds.into_iter().chain(other_proposals.into_iter()) {
+    for item in safe_cmds.into_iter().chain(other_proposals) {
         let dedup = format!(
             "{}|{}|{}|{}",
             item["node_id"].as_str().unwrap_or(""),
@@ -968,7 +1037,8 @@ pub(super) async fn bot_sessions_list(
     headers: HeaderMap,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
-    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let (actor, _) = require_session(&state, &headers, &request_id).await?;
+    let is_restricted = actor.allowed_node_list().is_some();
     let (sessions, pending_count) = {
         let conn = state
             .repo
@@ -987,27 +1057,50 @@ pub(super) async fn bot_sessions_list(
              LIMIT 50",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "node_scope": r.get::<_, String>(2)?,
-                    "owner_username": r.get::<_, String>(3)?,
-                    "created_at": r.get::<_, String>(4)?,
-                    "updated_at": r.get::<_, String>(5)?,
-                    "message_count": r.get::<_, i64>(6)?,
-                    "pending_proposals": r.get::<_, i64>(7)?,
-                }))
+                let scope: String = r.get(2)?;
+                Ok((
+                    scope.clone(),
+                    json!({
+                        "id": r.get::<_, String>(0)?,
+                        "title": r.get::<_, String>(1)?,
+                        "node_scope": scope,
+                        "owner_username": r.get::<_, String>(3)?,
+                        "created_at": r.get::<_, String>(4)?,
+                        "updated_at": r.get::<_, String>(5)?,
+                        "message_count": r.get::<_, i64>(6)?,
+                        "pending_proposals": r.get::<_, i64>(7)?,
+                    }),
+                ))
             }) {
-                items.extend(rows.flatten());
+                for (scope, item) in rows.flatten() {
+                    if !is_restricted || (!scope.is_empty() && actor.allows_node(&scope)) {
+                        items.push(item);
+                    }
+                }
             }
         }
-        let pending_total: i64 = conn
-            .query_row(
+        let pending_total: i64 = if !is_restricted {
+            conn.query_row(
                 "SELECT COUNT(*) FROM ai_bot_proposals WHERE status = 'pending'",
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .unwrap_or(0)
+        } else {
+            let mut cnt = 0_i64;
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT node_id FROM ai_bot_proposals WHERE status = 'pending'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for nid in rows.flatten() {
+                        if !nid.is_empty() && actor.allows_node(&nid) {
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+            cnt
+        };
         (items, pending_total)
     };
     Ok(json_with_request_id(
@@ -1025,6 +1118,7 @@ pub(super) async fn bot_sessions_create(
     let request_id = request_id_from_headers(&headers);
     let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    require_bot_operator(&actor, &request_id)?;
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let title = if req.title.trim().is_empty() {
@@ -1033,6 +1127,7 @@ pub(super) async fn bot_sessions_create(
         req.title.trim().chars().take(60).collect()
     };
     let node_scope = req.node_scope.trim().to_string();
+    require_bot_node_scope(&actor, &node_scope, false, &request_id)?;
     {
         let conn = state
             .repo
@@ -1069,8 +1164,9 @@ pub(super) async fn bot_sessions_delete(
     Path(session_id): Path<String>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
-    let (_actor, _) =
+    let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    require_bot_operator(&actor, &request_id)?;
     {
         let conn = state
             .repo
@@ -1078,6 +1174,17 @@ pub(super) async fn bot_sessions_delete(
             .lock()
             .map_err(sqlite_lock_error)
             .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let sess_scope: Option<String> = conn
+            .query_row(
+                "SELECT node_scope FROM ai_bot_sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        if let Some(scope) = sess_scope {
+            require_bot_node_scope(&actor, &scope, false, &request_id)?;
+        }
         let _ = conn.execute(
             "DELETE FROM ai_bot_messages WHERE session_id = ?1",
             params![session_id],
@@ -1100,7 +1207,8 @@ pub(super) async fn bot_session_messages(
     Path(session_id): Path<String>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
-    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let (actor, _) = require_session(&state, &headers, &request_id).await?;
+    let is_restricted = actor.allowed_node_list().is_some();
     let (session, messages, proposals) = {
         let conn = state
             .repo
@@ -1136,6 +1244,8 @@ pub(super) async fn bot_session_messages(
                 &request_id,
             ));
         };
+        let sess_scope = session["node_scope"].as_str().unwrap_or("");
+        require_bot_node_scope(&actor, sess_scope, false, &request_id)?;
         let mut msgs = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT id, role, content, tool_calls_count, provider_name, model_name, created_at
@@ -1158,7 +1268,16 @@ pub(super) async fn bot_session_messages(
                 msgs.extend(rows.flatten());
             }
         }
-        let props = query_proposals_rows(&conn, "all", &session_id, "", 100);
+        let props: Vec<Value> = query_proposals_rows(&conn, "all", &session_id, "", 100)
+            .into_iter()
+            .filter(|p| {
+                if !is_restricted {
+                    return true;
+                }
+                let nid = p["node_id"].as_str().unwrap_or("");
+                !nid.is_empty() && actor.allows_node(nid)
+            })
+            .collect();
         (session, msgs, props)
     };
     Ok(json_with_request_id(
@@ -1181,6 +1300,7 @@ pub(super) async fn bot_session_chat(
     let request_id = request_id_from_headers(&headers);
     let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    require_bot_operator(&actor, &request_id)?;
     let user_msg: String = req.message.trim().chars().take(1500).collect();
     if user_msg.is_empty() {
         return Err(V2ApiError::new(
@@ -1213,8 +1333,13 @@ pub(super) async fn bot_session_chat(
             .optional()
             .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
         let (title, sess_scope, mut summary_text) = match existing {
-            Some(row) => row,
+            Some(row) => {
+                require_bot_node_scope(&actor, &row.1, false, &request_id)?;
+                row
+            }
             None => {
+                let req_scope = req.node_scope.trim();
+                require_bot_node_scope(&actor, req_scope, false, &request_id)?;
                 let fallback_title: String = user_msg.chars().take(18).collect();
                 conn.execute(
                     "INSERT INTO ai_bot_sessions (id, owner_user_id, owner_username, title, node_scope, summary_text, created_at, updated_at)
@@ -1224,12 +1349,12 @@ pub(super) async fn bot_session_chat(
                         actor.id,
                         actor.username,
                         fallback_title,
-                        req.node_scope.trim(),
+                        req_scope,
                         now_user
                     ],
                 )
                 .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
-                (fallback_title, req.node_scope.trim().to_string(), String::new())
+                (fallback_title, req_scope.to_string(), String::new())
             }
         };
 
@@ -1238,6 +1363,7 @@ pub(super) async fn bot_session_chat(
         } else {
             sess_scope
         };
+        require_bot_node_scope(&actor, &effective_scope, false, &request_id)?;
 
         conn.execute(
             "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at)
@@ -1403,8 +1529,14 @@ pub(super) async fn bot_session_chat(
             .map_err(sqlite_lock_error)
             .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
 
-        let (safe_props, blocked_cnt) =
+        let (mut safe_props, blocked_cnt) =
             sanitize_and_filter_proposals(&conn, &parsed_turn.proposals, &effective_scope);
+        if actor.allowed_node_list().is_some() {
+            safe_props.retain(|p| {
+                let nid = p["node_id"].as_str().unwrap_or("");
+                !nid.is_empty() && actor.allows_node(nid)
+            });
+        }
         let mut reply_text = parsed_turn.reply;
         if blocked_cnt > 0 {
             reply_text.push_str(&format!(
@@ -1436,6 +1568,11 @@ pub(super) async fn bot_session_chat(
             let cat = mem["category"].as_str().unwrap_or("general");
             let nid_hint = mem["node_id"].as_str().unwrap_or("");
             let resolved_nid = resolve_node_id_from_hint(&conn, nid_hint);
+            if actor.allowed_node_list().is_some()
+                && (resolved_nid.is_empty() || !actor.allows_node(&resolved_nid))
+            {
+                continue;
+            }
             if let Some(mid) =
                 upsert_bot_memory(&conn, &resolved_nid, cat, fact, "bot_learned", &actor.username)
             {
@@ -1447,22 +1584,6 @@ pub(super) async fn bot_session_chat(
                 }));
             }
         }
-
-fn build_clean_session_title(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_matches(|c: char| matches!(c, '，' | ',' | '。' | '.' | '？' | '?' | '！' | '!' | '：' | ':' | '"' | '\''));
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 14 {
-        trimmed.to_string()
-    } else {
-        let head: String = chars.into_iter().take(13).collect();
-        format!(
-            "{}…",
-            head.trim_end_matches(|c: char| matches!(c, '，' | ',' | '、' | '的' | '用' | '并'))
-        )
-    }
-}
 
         let next_title = if (current_title == "新安全运维对话" || current_title.is_empty())
             && !parsed_turn.session_title.is_empty()
@@ -1506,7 +1627,17 @@ pub(super) async fn bot_proposals_list(
     Query(q): Query<ListProposalsQuery>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
-    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let (actor, _) = require_session(&state, &headers, &request_id).await?;
+    let req_node = q.node_id.trim();
+    if !req_node.is_empty() && !actor.allows_node(req_node) {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden_node_scope",
+            "当前账号无权查看该服务器节点的提案",
+            &request_id,
+        ));
+    }
+    let is_restricted = actor.allowed_node_list().is_some();
     let (items, pending_count, executing_count) = {
         let conn = state
             .repo
@@ -1515,27 +1646,60 @@ pub(super) async fn bot_proposals_list(
             .map_err(sqlite_lock_error)
             .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
         sync_executing_proposals(&conn);
-        let items = query_proposals_rows(
+        let items: Vec<Value> = query_proposals_rows(
             &conn,
             q.status.trim(),
             q.session_id.trim(),
-            q.node_id.trim(),
+            req_node,
             q.limit.unwrap_or(60),
-        );
-        let pending: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM ai_bot_proposals WHERE status = 'pending'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let executing: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM ai_bot_proposals WHERE status = 'executing'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        )
+        .into_iter()
+        .filter(|p| {
+            if !is_restricted {
+                return true;
+            }
+            let nid = p["node_id"].as_str().unwrap_or("");
+            !nid.is_empty() && actor.allows_node(nid)
+        })
+        .collect();
+        let (pending, executing) = if !is_restricted {
+            let pending: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ai_bot_proposals WHERE status = 'pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let executing: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ai_bot_proposals WHERE status = 'executing'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            (pending, executing)
+        } else {
+            let mut p_cnt = 0_i64;
+            let mut e_cnt = 0_i64;
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT status, node_id FROM ai_bot_proposals WHERE status IN ('pending', 'executing')",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (st, nid) in rows.flatten() {
+                        if !nid.is_empty() && actor.allows_node(&nid) {
+                            if st == "pending" {
+                                p_cnt += 1;
+                            } else if st == "executing" {
+                                e_cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            (p_cnt, e_cnt)
+        };
         (items, pending, executing)
     };
     Ok(json_with_request_id(
@@ -1557,6 +1721,7 @@ async fn approve_single_proposal_internal(
     proposal_id: &str,
     request_id: &str,
 ) -> Result<Value, V2ApiError> {
+    require_bot_operator(actor, request_id)?;
     struct PropRow {
         id: String,
         session_id: String,
@@ -1616,6 +1781,8 @@ async fn approve_single_proposal_internal(
         }
         p
     };
+
+    require_bot_node_scope(actor, &prop.node_id, false, request_id)?;
 
     let now = Utc::now().to_rfc3339();
     match prop.action_kind.as_str() {
@@ -1801,6 +1968,7 @@ pub(super) async fn bot_proposal_reject(
     let request_id = request_id_from_headers(&headers);
     let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    require_bot_operator(&actor, &request_id)?;
     let now = Utc::now().to_rfc3339();
     let reason = if req.reason.trim().is_empty() {
         "管理员已拒绝该提案".to_string()
@@ -1814,15 +1982,15 @@ pub(super) async fn bot_proposal_reject(
             .lock()
             .map_err(sqlite_lock_error)
             .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
-        let meta: Option<(String, String)> = conn
+        let meta: Option<(String, String, String)> = conn
             .query_row(
-                "SELECT session_id, title FROM ai_bot_proposals WHERE id = ?1",
+                "SELECT session_id, title, node_id FROM ai_bot_proposals WHERE id = ?1",
                 params![proposal_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
-        let Some((sid, title)) = meta else {
+        let Some((sid, title, node_id)) = meta else {
             return Err(V2ApiError::new(
                 StatusCode::NOT_FOUND,
                 "proposal_not_found",
@@ -1830,6 +1998,7 @@ pub(super) async fn bot_proposal_reject(
                 &request_id,
             ));
         };
+        require_bot_node_scope(&actor, &node_id, false, &request_id)?;
         let _ = conn.execute(
             "UPDATE ai_bot_proposals
              SET status = 'rejected', result_detail = ?1, decided_by = ?2, decided_at = ?3, updated_at = ?3
@@ -1856,7 +2025,8 @@ pub(super) async fn bot_memories_list(
     headers: HeaderMap,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
-    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let (actor, _) = require_session(&state, &headers, &request_id).await?;
+    let is_restricted = actor.allowed_node_list().is_some();
     let items = {
         let conn = state
             .repo
@@ -1875,19 +2045,26 @@ pub(super) async fn bot_memories_list(
             if let Ok(rows) = stmt.query_map([], |r| {
                 let nid: String = r.get(1)?;
                 let nname = node_names.get(&nid).cloned().unwrap_or_default();
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "node_id": nid,
-                    "node_name": nname,
-                    "category": r.get::<_, String>(2)?,
-                    "fact_text": r.get::<_, String>(3)?,
-                    "source": r.get::<_, String>(4)?,
-                    "created_by": r.get::<_, String>(5)?,
-                    "created_at": r.get::<_, String>(6)?,
-                    "updated_at": r.get::<_, String>(7)?,
-                }))
+                Ok((
+                    nid.clone(),
+                    json!({
+                        "id": r.get::<_, String>(0)?,
+                        "node_id": nid,
+                        "node_name": nname,
+                        "category": r.get::<_, String>(2)?,
+                        "fact_text": r.get::<_, String>(3)?,
+                        "source": r.get::<_, String>(4)?,
+                        "created_by": r.get::<_, String>(5)?,
+                        "created_at": r.get::<_, String>(6)?,
+                        "updated_at": r.get::<_, String>(7)?,
+                    }),
+                ))
             }) {
-                out.extend(rows.flatten());
+                for (nid, item) in rows.flatten() {
+                    if !is_restricted || nid.is_empty() || actor.allows_node(&nid) {
+                        out.push(item);
+                    }
+                }
             }
         }
         out
@@ -1904,6 +2081,7 @@ pub(super) async fn bot_memories_create(
     let request_id = request_id_from_headers(&headers);
     let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    require_bot_operator(&actor, &request_id)?;
     let id = {
         let conn = state
             .repo
@@ -1912,6 +2090,7 @@ pub(super) async fn bot_memories_create(
             .map_err(sqlite_lock_error)
             .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
         let resolved_nid = resolve_node_id_from_hint(&conn, &req.node_id);
+        require_bot_node_scope(&actor, &resolved_nid, false, &request_id)?;
         upsert_bot_memory(
             &conn,
             &resolved_nid,
@@ -1939,8 +2118,9 @@ pub(super) async fn bot_memories_delete(
     Path(memory_id): Path<String>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
-    let (_actor, _) =
+    let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    require_bot_operator(&actor, &request_id)?;
     {
         let conn = state
             .repo
@@ -1948,6 +2128,17 @@ pub(super) async fn bot_memories_delete(
             .lock()
             .map_err(sqlite_lock_error)
             .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let mem_node: Option<String> = conn
+            .query_row(
+                "SELECT node_id FROM ai_bot_memories WHERE id = ?1",
+                params![memory_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        if let Some(nid) = mem_node {
+            require_bot_node_scope(&actor, &nid, false, &request_id)?;
+        }
         let _ = conn.execute("DELETE FROM ai_bot_memories WHERE id = ?1", params![memory_id]);
     }
     Ok(json_with_request_id(&request_id, json!({ "deleted": true })))
@@ -1993,8 +2184,9 @@ pub(super) async fn bot_patrol_settings_update(
     Json(req): Json<UpdatePatrolSettingsRequest>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
-    let (_actor, _) =
+    let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    require_bot_admin(&actor, &request_id)?;
     let hours = req.interval_hours.clamp(1, 168);
     {
         let conn = state
@@ -2157,6 +2349,8 @@ pub(super) async fn bot_patrol_run(
     let request_id = request_id_from_headers(&headers);
     let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    require_bot_operator(&actor, &request_id)?;
+    require_bot_node_scope(&actor, req.node_id.trim(), false, &request_id)?;
     let out = run_butler_patrol_internal(
         &state,
         &actor.username,
@@ -2242,6 +2436,7 @@ pub(super) async fn maintenance_mode_update(
     let request_id = request_id_from_headers(&headers);
     let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    require_bot_operator(&actor, &request_id)?;
     let mins = req.duration_minutes.clamp(5, 480);
     let (quiet_until, remaining) = if req.enabled {
         ((Utc::now() + Duration::minutes(mins)).to_rfc3339(), mins)

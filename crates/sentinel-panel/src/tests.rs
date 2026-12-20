@@ -5271,3 +5271,115 @@ async fn at_v060_ai_security_bot_sessions_memory_and_l1_l2_approvals() {
     assert_eq!(st_hist, StatusCode::OK);
     assert!(hist["messages"].as_array().unwrap().len() >= 2);
 }
+
+#[tokio::test]
+async fn v2_ai_bot_rbac_blocks_viewer_writes_and_self_artifact_rejects_tmp_spoofing() {
+    // 1. Exact-path LiteGuard self-artifact verification (must reject /tmp & traversal spoofing)
+    assert!(super::v2_repo::is_trusted_liteguard_self_subject(
+        "/usr/local/bin/vps-sentinel"
+    ));
+    assert!(super::v2_repo::is_trusted_liteguard_self_subject(
+        "/etc/systemd/system/liteguard-panel.service"
+    ));
+    assert!(!super::v2_repo::is_trusted_liteguard_self_subject(
+        "/tmp/vps-sentinel-evil.sh"
+    ));
+    assert!(!super::v2_repo::is_trusted_liteguard_self_subject(
+        "/dev/shm/liteguard-panel"
+    ));
+    assert!(!super::v2_repo::is_trusted_liteguard_self_subject(
+        "/etc/liteguard-panel/../../tmp/evil"
+    ));
+
+    // 2. Viewer RBAC enforcement across AI Bot & Maintenance write endpoints
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let app = build_router(
+        state.clone(),
+        Path::new("panel/web"),
+        64 * 1024,
+        1024 * 1024,
+    );
+    let (_, a_headers, a_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "rbacadmin",
+            "password": "correct-horse-battery-staple"
+        })),
+    )
+    .await;
+    let admin_cookie = extract_session_cookie(&a_headers);
+    let admin_csrf = a_body["csrf_token"].as_str().unwrap().to_string();
+    let (st_u, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/v2/users",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({
+            "username": "botviewer",
+            "password": "viewer-password-12345",
+            "role": "viewer",
+            "all_nodes": true
+        })),
+    )
+    .await;
+    assert_eq!(st_u, StatusCode::OK);
+
+    let (st_l, v_headers, v_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/login",
+        None,
+        None,
+        Some(json!({
+            "username": "botviewer",
+            "password": "viewer-password-12345"
+        })),
+    )
+    .await;
+    assert_eq!(st_l, StatusCode::OK);
+    let v_cookie = extract_session_cookie(&v_headers);
+    let v_csrf = v_body["csrf_token"].as_str().unwrap().to_string();
+
+    for (method, path, body) in [
+        ("POST", "/api/v2/ai/bot/sessions", json!({ "title": "blocked" })),
+        (
+            "POST",
+            "/api/v2/ai/bot/memories",
+            json!({ "fact_text": "viewer cannot write" }),
+        ),
+        ("POST", "/api/v2/ai/bot/patrol/run", json!({})),
+        (
+            "PUT",
+            "/api/v2/ai/bot/patrol/settings",
+            json!({ "enabled": false, "interval_hours": 12 }),
+        ),
+        (
+            "PUT",
+            "/api/v2/system/maintenance",
+            json!({ "enabled": true, "duration_minutes": 60 }),
+        ),
+    ] {
+        let (st, _, _) = send_req(
+            &app,
+            method,
+            path,
+            Some(&v_cookie),
+            Some(&v_csrf),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "viewer must be forbidden on {method} {path}"
+        );
+    }
+}

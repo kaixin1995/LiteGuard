@@ -3009,6 +3009,62 @@ pub(super) fn suppression_subject_matches(pattern: &str, subject: &str) -> bool 
     subject == pat
 }
 
+pub(super) fn is_trusted_liteguard_self_subject(subject: &str) -> bool {
+    let clean = subject
+        .trim()
+        .strip_suffix(" (deleted)")
+        .unwrap_or(subject.trim())
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.contains("..")
+        || clean.starts_with("/tmp/")
+        || clean.starts_with("/var/tmp/")
+        || clean.starts_with("/dev/shm/")
+    {
+        return false;
+    }
+    matches!(
+        clean.as_str(),
+        "/usr/local/bin/vps-sentinel"
+            | "/usr/bin/vps-sentinel"
+            | "/opt/liteguard-agent/vps-sentinel"
+            | "/opt/liteguard-panel/vps-sentinel-panel"
+            | "/etc/systemd/system/vps-sentinel.service"
+            | "/etc/systemd/system/liteguard-agent.service"
+            | "/etc/systemd/system/liteguard-panel.service"
+            | "vps-sentinel.service"
+            | "liteguard-agent.service"
+            | "liteguard-panel.service"
+            | "/etc/vps-sentinel/config.toml"
+            | "/etc/liteguard-agent/config.toml"
+    ) || clean.starts_with("/etc/liteguard-panel/")
+        || clean.starts_with("/opt/liteguard-panel/web/")
+}
+
+fn is_trusted_container_runtime_subject(subject: &str) -> bool {
+    let clean = subject
+        .trim()
+        .strip_suffix(" (deleted)")
+        .unwrap_or(subject.trim())
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "/usr/bin/containerd-shim-runc-v2"
+            | "/usr/local/bin/containerd-shim-runc-v2"
+            | "/usr/bin/containerd-shim"
+            | "/usr/local/bin/containerd-shim"
+    )
+}
+
+fn is_high_confidence_intrusion_rule(rule_id: &str) -> bool {
+    let r = rule_id.trim().to_ascii_uppercase();
+    matches!(
+        r.as_str(),
+        "WEB-001" | "WEB-003" | "PROC-003" | "PROC-006" | "NET-003" | "SSH-003"
+    ) || r.starts_with("ROOTKIT-")
+        || r.starts_with("TAMPER-")
+}
+
 pub(super) fn apply_ingest_suppression_and_dedup(
     tx: &rusqlite::Transaction<'_>,
     target_type: &str,
@@ -3072,10 +3128,7 @@ pub(super) fn apply_ingest_suppression_and_dedup(
     //     - During an active user Maintenance Quiet Window OR within 10 minutes of a panel-signed command on this node,
     //       automatically archive routine admin-op drift (SSH-001, PERSIST-001, SERVICE-001/002, FILE-001, PROC-001).
     //     - Never suppress high-confidence attack rules (WEB-001/003, PROC-003/006, NET-003, SSH-003, ROOTKIT-*, TAMPER-*).
-    let subj_lower = subject.to_ascii_lowercase();
-    let is_liteguard_self = subj_lower.contains("vps-sentinel")
-        || subj_lower.contains("liteguard-panel")
-        || subj_lower.contains("liteguard-agent");
+    let is_liteguard_self = is_trusted_liteguard_self_subject(subject);
     let is_admin_op_rule = matches!(
         rule_id,
         "SSH-001" | "PERSIST-001" | "SERVICE-001" | "SERVICE-002" | "FILE-001" | "PROC-001"
@@ -3139,6 +3192,7 @@ pub(super) fn apply_ingest_suppression_and_dedup(
         {
             if let Ok(ev_arr) = serde_json::from_str::<Vec<Value>>(&ev_raw) {
                 let mut corr_subjects: Vec<String> = Vec::new();
+                let mut has_high_confidence_rule = false;
                 for item in &ev_arr {
                     if item["key"].as_str() == Some("correlated_subjects") {
                         if let Some(val) = item["value"].as_str() {
@@ -3146,27 +3200,33 @@ pub(super) fn apply_ingest_suppression_and_dedup(
                                 corr_subjects.push(s.to_string());
                             }
                         }
+                    } else if item["key"].as_str() == Some("correlated_rules") {
+                        if let Some(val) = item["value"].as_str() {
+                            if val.split(',').any(is_high_confidence_intrusion_rule) {
+                                has_high_confidence_rule = true;
+                            }
+                        }
                     }
                 }
-                if !corr_subjects.is_empty() {
-                    let mut all_benign = true;
-                    for sub in &corr_subjects {
-                        let sl = sub.to_ascii_lowercase();
-                        if sl.contains("vps-sentinel")
-                            || sl.contains("liteguard-panel")
-                            || sl.contains("liteguard-agent")
-                            || sl.contains("containerd-shim")
-                        {
-                            continue;
-                        }
+                if !corr_subjects.is_empty() && !has_high_confidence_rule {
+                    let pats: Vec<String> = {
                         let mut stmt = tx.prepare(
                             "SELECT subject_pattern FROM review_suppressions
                              WHERE (node_id = ?1 OR node_id = '*') AND action_state IN ('accepted', 'false_positive', 'closed')",
                         )?;
-                        let pats: Vec<String> = stmt
+                        let collected: Vec<String> = stmt
                             .query_map(params![node_id], |r| r.get::<_, String>(0))?
                             .flatten()
                             .collect();
+                        collected
+                    };
+                    let mut all_benign = true;
+                    for sub in &corr_subjects {
+                        if is_trusted_liteguard_self_subject(sub)
+                            || is_trusted_container_runtime_subject(sub)
+                        {
+                            continue;
+                        }
                         if !pats.iter().any(|p| suppression_subject_matches(p, sub)) {
                             all_benign = false;
                             break;

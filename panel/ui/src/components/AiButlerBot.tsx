@@ -356,6 +356,7 @@ export function AiButlerWorkspace({
   onDataChanged?: () => void;
 }) {
   const canOperate = Boolean(currentUser && (currentUser.role === "admin" || currentUser.role === "operator"));
+  const isAdmin = currentUser?.role === "admin";
   const [sessions, setSessions] = useState<V2BotSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [messages, setMessages] = useState<V2BotMessage[]>([]);
@@ -596,9 +597,11 @@ export function AiButlerWorkspace({
         <aside className="lg-bot-sidebar">
           <div className="lg-bot-sidebar-head">
             <strong style={{ fontSize: 13 }}>{text(language, "历史对话", "Sessions")}</strong>
-            <button type="button" className="lg-btn sm primary" onClick={() => void handleNewSession()}>
-              <MessageSquarePlus size={13} /> {text(language, "新对话", "New")}
-            </button>
+            {canOperate && (
+              <button type="button" className="lg-btn sm primary" onClick={() => void handleNewSession()}>
+                <MessageSquarePlus size={13} /> {text(language, "新对话", "New")}
+              </button>
+            )}
           </div>
           <div className="lg-bot-session-list">
             {sessions.length === 0 ? (
@@ -627,7 +630,7 @@ export function AiButlerWorkspace({
                       )}
                     </div>
                   </div>
-                  {s.id !== "butler-patrol-feed" && (
+                  {canOperate && s.id !== "butler-patrol-feed" && (
                     <button
                       type="button"
                       className="lg-bot-session-del"
@@ -650,6 +653,7 @@ export function AiButlerWorkspace({
                 <strong>{text(language, "后台定时巡检", "Auto Patrol")}</strong>
                 <input
                   type="checkbox"
+                  disabled={!isAdmin}
                   checked={patrolSettings.enabled}
                   onChange={(e) => void handleTogglePatrol(e.target.checked, patrolSettings.interval_hours)}
                 />
@@ -658,6 +662,7 @@ export function AiButlerWorkspace({
                 <span style={{ color: "var(--lg-muted)" }}>{text(language, "周期", "Every")}</span>
                 <select
                   className="lg-select"
+                  disabled={!isAdmin}
                   style={{ height: 26, fontSize: 12, flex: 1, minWidth: 0 }}
                   value={patrolSettings.interval_hours}
                   onChange={(e) => void handleTogglePatrol(patrolSettings.enabled, Number(e.target.value))}
@@ -719,7 +724,7 @@ export function AiButlerWorkspace({
             </select>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            {compact && (
+            {compact && canOperate && (
               <button
                 type="button"
                 className="lg-btn sm"
@@ -739,15 +744,17 @@ export function AiButlerWorkspace({
             >
               <Brain size={13} /> {text(language, `记忆库 (${memories.length})`, `Memory (${memories.length})`)}
             </button>
-            <button
-              type="button"
-              className="lg-btn sm"
-              disabled={patrolling}
-              onClick={() => void handleRunPatrol()}
-            >
-              {patrolling ? <Loader2 size={13} className="lg-spin" /> : <Sparkles size={13} />}
-              {text(language, "立即巡检", "Patrol")}
-            </button>
+            {canOperate && (
+              <button
+                type="button"
+                className="lg-btn sm"
+                disabled={patrolling}
+                onClick={() => void handleRunPatrol()}
+              >
+                {patrolling ? <Loader2 size={13} className="lg-spin" /> : <Sparkles size={13} />}
+                {text(language, "立即巡检", "Patrol")}
+              </button>
+            )}
           </div>
         </div>
 
@@ -767,31 +774,33 @@ export function AiButlerWorkspace({
                 "Long-term business facts and security preferences remembered across all conversations.",
               )}
             </div>
-            <form onSubmit={(e) => void handleAddMemory(e)} style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <select
-                className="lg-select"
-                style={{ width: 140, height: 34 }}
-                value={newMemNode}
-                onChange={(e) => setNewMemNode(e.target.value)}
-              >
-                <option value="">{text(language, "全局通用", "Global")}</option>
-                {nodes.map((n) => (
-                  <option key={n.node_id} value={n.node_id}>
-                    {n.node_name}
-                  </option>
-                ))}
-              </select>
-              <input
-                className="lg-input"
-                style={{ flex: 1, minWidth: 200, height: 34 }}
-                placeholder={text(language, "例：dmit.io 的 5029 端口是我自用的 AI 服务，不要禁", "e.g. dmit.io port 5029 is my normal AI service")}
-                value={newMemFact}
-                onChange={(e) => setNewMemFact(e.target.value)}
-              />
-              <button type="submit" className="lg-btn primary" style={{ height: 34 }}>
-                {text(language, "记住这条", "Save")}
-              </button>
-            </form>
+            {canOperate && (
+              <form onSubmit={(e) => void handleAddMemory(e)} style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <select
+                  className="lg-select"
+                  style={{ width: 140, height: 34 }}
+                  value={newMemNode}
+                  onChange={(e) => setNewMemNode(e.target.value)}
+                >
+                  <option value="">{text(language, "全局通用", "Global")}</option>
+                  {nodes.map((n) => (
+                    <option key={n.node_id} value={n.node_id}>
+                      {n.node_name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="lg-input"
+                  style={{ flex: 1, minWidth: 200, height: 34 }}
+                  placeholder={text(language, "例：dmit.io 的 5029 端口是我自用的 AI 服务，不要禁", "e.g. dmit.io port 5029 is my normal AI service")}
+                  value={newMemFact}
+                  onChange={(e) => setNewMemFact(e.target.value)}
+                />
+                <button type="submit" className="lg-btn primary" style={{ height: 34 }}>
+                  {text(language, "记住这条", "Save")}
+                </button>
+              </form>
+            )}
             <div style={{ display: "grid", gap: 8 }}>
               {memories.length === 0 ? (
                 <div className="lg-empty">{text(language, "暂无已记住的业务偏好。", "No memories yet.")}</div>
@@ -810,13 +819,22 @@ export function AiButlerWorkspace({
                       </div>
                       <div style={{ fontSize: 13 }}>{m.fact_text}</div>
                     </div>
-                    <button
-                      type="button"
-                      className="lg-btn sm"
-                      onClick={() => void deleteBotMemoryV2(m.id).then(() => loadMemoriesAndPatrol())}
-                    >
-                      <Trash2 size={13} />
-                    </button>
+                    {canOperate && (
+                      <button
+                        type="button"
+                        className="lg-btn sm"
+                        onClick={async () => {
+                          try {
+                            await deleteBotMemoryV2(m.id);
+                            await loadMemoriesAndPatrol();
+                          } catch (err) {
+                            emitToast(err instanceof Error ? err.message : String(err), "danger");
+                          }
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
                   </div>
                 ))
               )}
@@ -983,16 +1001,21 @@ export function AiButlerWorkspace({
                 <textarea
                   className="lg-input"
                   rows={2}
+                  disabled={!canOperate || sending}
                   style={{ flex: 1, resize: "none", padding: "8px 10px", fontSize: 13, lineHeight: 1.45 }}
-                  placeholder={text(
-                    language,
-                    "直接交代任务或追问，例如：“把 dmit.io 的 5029 加入白名单，并把几台机器异常权限修了” (Enter 发送)",
-                    "Ask or instruct your Security Butler (Enter to send)...",
-                  )}
+                  placeholder={
+                    canOperate
+                      ? text(
+                          language,
+                          "直接交代任务或追问，例如：“把 dmit.io 的 5029 加入白名单，并把几台机器异常权限修了” (Enter 发送)",
+                          "Ask or instruct your Security Butler (Enter to send)...",
+                        )
+                      : text(language, "当前只读账号仅可查看对话与提案记录", "Read-only account cannot send Bot commands")
+                  }
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
+                    if (e.key === "Enter" && !e.shiftKey && canOperate) {
                       e.preventDefault();
                       void handleSend();
                     }
@@ -1002,7 +1025,7 @@ export function AiButlerWorkspace({
                   type="button"
                   className="lg-btn primary"
                   style={{ height: 42, padding: "0 14px" }}
-                  disabled={sending || !draft.trim()}
+                  disabled={!canOperate || sending || !draft.trim()}
                   onClick={() => void handleSend()}
                 >
                   {sending ? <Loader2 size={15} className="lg-spin" /> : <Send size={15} />}
@@ -1040,6 +1063,7 @@ export function AiButlerInboxCard({
   onDataChanged: () => void;
 }) {
   const canOperate = Boolean(currentUser && (currentUser.role === "admin" || currentUser.role === "operator"));
+  const isAdmin = currentUser?.role === "admin";
   const [proposals, setProposals] = useState<V2BotProposal[]>([]);
   const [patrol, setPatrol] = useState<V2BotPatrolSettings | null>(null);
   const [patrolling, setPatrolling] = useState(false);
@@ -1083,37 +1107,59 @@ export function AiButlerInboxCard({
               type="button"
               className="lg-btn sm primary"
               onClick={async () => {
-                await batchApproveBotProposalsV2(l1Pending.map((p) => p.id));
-                emitToast(text(language, `已批量同意 ${l1Pending.length} 项 L1 优化`, "Batch approved L1"), "ok");
-                void load();
-                onDataChanged();
+                try {
+                  const res = await batchApproveBotProposalsV2(l1Pending.map((p) => p.id));
+                  if (res.errors.length > 0) {
+                    emitToast(
+                      text(
+                        language,
+                        `批量执行：成功 ${res.results.length} 项，失败 ${res.errors.length} 项（${res.errors[0].message}）`,
+                        `Batch partial: ${res.results.length} ok, ${res.errors.length} failed`,
+                      ),
+                      "danger",
+                    );
+                  } else {
+                    emitToast(
+                      text(language, `已批量同意 ${res.results.length} 项 L1 优化`, "Batch approved L1"),
+                      "ok",
+                    );
+                  }
+                  void load();
+                  onDataChanged();
+                } catch (err) {
+                  emitToast(err instanceof Error ? err.message : String(err), "danger");
+                }
               }}
             >
               <ShieldCheck size={13} /> {text(language, `批量同意 L1 (${l1Pending.length})`, `Approve L1 (${l1Pending.length})`)}
             </button>
           )}
-          <button
-            type="button"
-            className="lg-btn sm"
-            disabled={patrolling}
-            onClick={async () => {
-              setPatrolling(true);
-              try {
-                const res = await runBotPatrolV2({ node_id: selectedNodeId });
-                emitToast(
-                  text(language, `巡检完成，新增 ${res.new_proposals_count} 项提案`, `Patrol finished (${res.new_proposals_count} new)`),
-                  "ok",
-                );
-                await load();
-                onDataChanged();
-              } finally {
-                setPatrolling(false);
-              }
-            }}
-          >
-            {patrolling ? <Loader2 size={13} className="lg-spin" /> : <RefreshCw size={13} />}
-            {text(language, "立即全盘巡检", "Run Patrol")}
-          </button>
+          {canOperate && (
+            <button
+              type="button"
+              className="lg-btn sm"
+              disabled={patrolling}
+              onClick={async () => {
+                setPatrolling(true);
+                try {
+                  const res = await runBotPatrolV2({ node_id: selectedNodeId });
+                  emitToast(
+                    text(language, `巡检完成，新增 ${res.new_proposals_count} 项提案`, `Patrol finished (${res.new_proposals_count} new)`),
+                    "ok",
+                  );
+                  await load();
+                  onDataChanged();
+                } catch (err) {
+                  emitToast(err instanceof Error ? err.message : String(err), "danger");
+                } finally {
+                  setPatrolling(false);
+                }
+              }}
+            >
+              {patrolling ? <Loader2 size={13} className="lg-spin" /> : <RefreshCw size={13} />}
+              {text(language, "立即全盘巡检", "Run Patrol")}
+            </button>
+          )}
           <button type="button" className="lg-btn sm primary" onClick={onOpenButler}>
             <Bot size={13} /> {text(language, "打开管家对话", "Open Bot")}
           </button>

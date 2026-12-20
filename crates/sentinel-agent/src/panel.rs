@@ -332,8 +332,7 @@ fn collect_posture_inventory() -> serde_json::Value {
         }
     }
 
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut ssh_keys_checked = false;
+    let ssh_keys_checked = cfg!(unix);
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut unencrypted_ssh_keys: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
@@ -348,7 +347,6 @@ fn collect_posture_inventory() -> serde_json::Value {
                 }
             }
         }
-        ssh_keys_checked = true;
         for dir in ssh_dirs {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;

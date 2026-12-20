@@ -700,7 +700,7 @@ export function PanelApp() {
                         gap: 5,
                         background: "rgba(245, 158, 11, 0.16)",
                         borderColor: "rgba(245, 158, 11, 0.55)",
-                        color: "#b45309",
+                        color: "var(--lg-warn)",
                         fontWeight: 600,
                       }
                     : { display: "inline-flex", alignItems: "center", gap: 5 }
@@ -724,8 +724,8 @@ export function PanelApp() {
                         : text(language, "已关闭运维防误报模式", "Maintenance quiet mode disabled"),
                       "ok",
                     );
-                  } catch {
-                    /* ignore */
+                  } catch (err) {
+                    emitToast(err instanceof Error ? err.message : String(err), "danger");
                   }
                 }}
               >
