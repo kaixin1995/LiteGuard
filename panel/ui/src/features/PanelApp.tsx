@@ -162,8 +162,8 @@ const CONSOLE_MENUS: MenuItem[] = [
     path: "/ai",
     zh: "AI 安全管家",
     en: "AI Security Bot",
-    descZh: "持久记忆的多轮安全运维 Bot、待拍板治理提案、自动巡检与威胁情报",
-    descEn: "Persistent AI Security Butler Bot, guarded approvals, auto-patrol, and threat intel",
+    descZh: "自主巡检、现场取证、威胁情报与组网防失联",
+    descEn: "Autonomous patrol, live forensics, threat intel & mesh defense",
     icon: <Bot size={17} />,
   },
   {
@@ -336,6 +336,7 @@ export function PanelApp() {
   const navigate = useCallback((nextMenu: V2MenuId, options?: { nodeId?: string | null; presetStatus?: string }) => {
     setMenu(nextMenu);
     setMobileMenuOpen(false);
+    if (nextMenu === "ai") setBotDrawerOpen(false);
     setEventStatusFilter(options?.presetStatus);
     const nextNodeId = options?.nodeId === undefined ? null : options.nodeId;
     setActiveNodeDetailId(nextNodeId);
@@ -654,17 +655,19 @@ export function PanelApp() {
           </div>
 
           <div className="lg-topbar-right">
-            <select
-              className="lg-select"
-              aria-label={text(language, "筛选服务器", "Select Server")}
-              value={globalNodeId}
-              onChange={(e) => setGlobalNodeId(e.target.value)}
-            >
-              <option value="">{text(language, "全部服务器", "All Servers")}</option>
-              {nodeOptions.map((n) => (
-                <option key={n.node_id} value={n.node_id}>{n.node_name}</option>
-              ))}
-            </select>
+            {menu !== "ai" && (
+              <select
+                className="lg-select"
+                aria-label={text(language, "筛选服务器", "Select Server")}
+                value={globalNodeId}
+                onChange={(e) => setGlobalNodeId(e.target.value)}
+              >
+                <option value="">{text(language, "全部服务器", "All Servers")}</option>
+                {nodeOptions.map((n) => (
+                  <option key={n.node_id} value={n.node_id}>{n.node_name}</option>
+                ))}
+              </select>
+            )}
 
             {menu === "overview" && (
               <select
@@ -738,31 +741,33 @@ export function PanelApp() {
               </button>
             )}
 
-            <button
-              className="lg-btn sm primary"
-              type="button"
-              onClick={() => setBotDrawerOpen((v) => !v)}
-              title={text(language, "随时呼出 AI 安全运维管家 Bot", "Open AI Security Bot")}
-              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-            >
-              <Bot size={14} />
-              <span>{text(language, "AI 管家", "AI Bot")}</span>
-              {botPendingCount > 0 && (
-                <span
-                  style={{
-                    background: "#ef4444",
-                    color: "#fff",
-                    borderRadius: 999,
-                    padding: "0 6px",
-                    fontSize: 11,
-                    fontWeight: 700,
-                    lineHeight: "17px",
-                  }}
-                >
-                  {botPendingCount}
-                </span>
-              )}
-            </button>
+            {menu !== "ai" && (
+              <button
+                className="lg-btn sm primary"
+                type="button"
+                onClick={() => setBotDrawerOpen((v) => !v)}
+                title={text(language, "随时呼出 AI 安全运维管家 Bot", "Open AI Security Bot")}
+                style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+              >
+                <Bot size={14} />
+                <span>{text(language, "AI 管家", "AI Bot")}</span>
+                {botPendingCount > 0 && (
+                  <span
+                    style={{
+                      background: "#ef4444",
+                      color: "#fff",
+                      borderRadius: 999,
+                      padding: "0 6px",
+                      fontSize: 11,
+                      fontWeight: 700,
+                      lineHeight: "17px",
+                    }}
+                  >
+                    {botPendingCount}
+                  </span>
+                )}
+              </button>
+            )}
 
             <AlertBellMenu
               language={language}
@@ -977,7 +982,11 @@ export function PanelApp() {
               <AiIntelView
                 language={language}
                 currentUser={authUser}
+                selectedNodeId={globalNodeId}
+                onSelectNodeId={setGlobalNodeId}
+                pendingProposalsCount={botPendingCount}
                 refreshTick={refreshTick}
+                onDataChanged={() => void refreshBotBadge()}
                 onOpenModelSettings={() => {
                   setSettingsTab("models");
                   navigate("settings");

@@ -4,6 +4,8 @@ import {
   Activity,
   Bot,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Database,
   Plus,
@@ -16,9 +18,10 @@ import {
   Sparkles,
   Trash2,
   Waypoints,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { AiButlerProposalCard, AiButlerWorkspace } from "@/components/AiButlerBot";
+import { AiButlerProposalCard, AiButlerWorkspace, RichMarkdown } from "@/components/AiButlerBot";
 import { copyTextToClipboard, SeverityBadge, text } from "@/components/ConsoleCommon";
 import { RecommendedActionsCard } from "@/components/SecurityActions";
 import {
@@ -101,7 +104,7 @@ function formatPolicyFieldZh(key: string, val: unknown, language: Language): { l
     case "active_response_enabled":
       return {
         label: text(language, "主动自动防御开关", "Active Response"),
-        value: val ? text(language, "已开启（自动封禁陌生恶意攻击者）", "Enabled") : text(language, "仅观察不自动封禁", "Observe only"),
+        value: val ? text(language, "已开启（自动封禁陌生攻击者）", "Enabled") : text(language, "仅观察不自动封禁", "Observe only"),
       };
     default:
       return { label: key, value: String(val) };
@@ -111,13 +114,21 @@ function formatPolicyFieldZh(key: string, val: unknown, language: Language): { l
 export function AiIntelView({
   language,
   currentUser,
+  selectedNodeId,
+  onSelectNodeId,
+  pendingProposalsCount = 0,
   refreshTick = 0,
+  onDataChanged,
   onRefreshUser,
   onOpenModelSettings,
 }: {
   language: Language;
   currentUser: AuthUser | null;
+  selectedNodeId?: string;
+  onSelectNodeId?: (nodeId: string) => void;
+  pendingProposalsCount?: number;
   refreshTick?: number;
+  onDataChanged?: () => void;
   onRefreshUser?: () => Promise<void> | void;
   onOpenModelSettings?: () => void;
 }) {
@@ -128,9 +139,19 @@ export function AiIntelView({
   const [busyMsg, setBusyMsg] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [livePendingCount, setLivePendingCount] = useState(pendingProposalsCount);
 
   const [nodes, setNodes] = useState<V2NodeRow[]>([]);
-  const [selectedNode, setSelectedNode] = useState("");
+  const [internalNode, setInternalNode] = useState(selectedNodeId ?? "");
+  const selectedNode = selectedNodeId !== undefined ? selectedNodeId : internalNode;
+  const setSelectedNode = useCallback(
+    (next: string) => {
+      setInternalNode(next);
+      onSelectNodeId?.(next);
+    },
+    [onSelectNodeId],
+  );
+
   const [providers, setProviders] = useState<V2AiProvider[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState("");
   const [analyses, setAnalyses] = useState<V2AiAnalysis[]>([]);
@@ -144,6 +165,7 @@ export function AiIntelView({
 
   const [intelSummary, setIntelSummary] = useState<V2IntelSummary | null>(null);
   const [feeds, setFeeds] = useState<V2IntelFeed[]>([]);
+  const [showAddFeed, setShowAddFeed] = useState(false);
   const [lookupIp, setLookupIp] = useState("");
   const [lookupResult, setLookupResult] = useState<V2IntelLookup | null>(null);
   const [feedName, setFeedName] = useState("");
@@ -155,8 +177,13 @@ export function AiIntelView({
 
   const [meshSummary, setMeshSummary] = useState<V2MeshSummary | null>(null);
   const [copiedAcl, setCopiedAcl] = useState(false);
+  const [showAclJson, setShowAclJson] = useState(false);
   const [intelAiResult, setIntelAiResult] = useState<V2IntelAiRefreshResponse | null>(null);
   const [meshAiResult, setMeshAiResult] = useState<V2MeshAiAuditResponse | null>(null);
+
+  useEffect(() => {
+    setLivePendingCount(pendingProposalsCount);
+  }, [pendingProposalsCount]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -176,7 +203,9 @@ export function AiIntelView({
         setLatestAnalysis(analysisRes.items[0]);
       }
       setIntelSummary(intelSum);
-      setFeeds(feedRes.items || []);
+      const nextFeeds = feedRes.items || [];
+      setFeeds(nextFeeds);
+      if (nextFeeds.length === 0) setShowAddFeed(true);
       setMeshSummary(meshRes);
       const nextProviders = provRes.items || [];
       setProviders(nextProviders);
@@ -208,7 +237,7 @@ export function AiIntelView({
     const q = (presetQuestion ?? copilotQuestion).trim();
     if (!q) return;
     if (presetQuestion) setCopilotQuestion(presetQuestion);
-    setBusyMsg(text(language, "AI 安全副驾驶正在结合实时态势生成受护栏保护的处置方案...", "AI Copilot is generating a guarded action plan..."));
+    setBusyMsg(text(language, "AI 安全顾问正在结合实时态势生成受护栏保护的处置方案...", "AI Advisor is generating a guarded action plan..."));
     setError("");
     setNotice("");
     setCreatedDraft(null);
@@ -230,7 +259,7 @@ export function AiIntelView({
               `方案已生成（安全护栏自动拦截了 ${res.guardrail_blocks.length} 项高危/防失联操作）。所有动作均需您确认后执行。`,
               `Plan ready (${res.guardrail_blocks.length} unsafe suggestions vetoed by guardrails).`,
             )
-          : text(language, "AI 副驾驶处置方案已生成，请核对后按需执行。", "AI Copilot plan ready for review."),
+          : text(language, "安全处置方案已生成，请核对后按需执行。", "Guarded security plan ready for review."),
       );
       const updated = await fetchAiAnalysesV2({ limit: 15 });
       setAnalyses(updated.items || []);
@@ -261,7 +290,7 @@ export function AiIntelView({
         text(
           language,
           `已批量标记 ${res.updated_count} 条常规告警为「已接受」（后台实时检测规则保持开启）。`,
-          `Batch marked ${res.updated_count} routine events as accepted (detection rules remain active).`,
+          `Batch marked ${res.updated_count} routine events as accepted.`,
         ),
       );
       await loadAll();
@@ -316,7 +345,7 @@ export function AiIntelView({
       setLatestAnalysis(res.analysis);
       if (res.created_draft) {
         setCreatedDraft(res.created_draft);
-        setNotice(text(language, "已保存为策略草稿（需您到「策略管理」审核并手动发布后才下发节点，不会擅自生效）！", "Policy draft saved. Review & publish in Policies before enforcement."));
+        setNotice(text(language, "已保存为策略草稿（请前往「策略管理」审核并手动发布后才生效）。", "Policy draft saved. Review & publish in Policies."));
       } else {
         setNotice(text(language, "已生成 AI 策略建议（所有参数均已自动校验防失联上下限）。", "Policy recommendation ready."));
       }
@@ -376,6 +405,7 @@ export function AiIntelView({
       });
       setFeedApiKey("");
       setFeedInline("");
+      setShowAddFeed(false);
       setNotice(text(language, "情报源已添加！若是远程订阅可点击「立即同步」。", "Threat intel feed saved."));
       await loadAll();
     } catch (err) {
@@ -469,6 +499,7 @@ export function AiIntelView({
         ),
       );
       await loadAll();
+      onDataChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -476,8 +507,17 @@ export function AiIntelView({
     }
   }
 
+  const kbCount = intelSummary?.kb_entries?.length ?? 0;
+  const meshFindingsCount = meshSummary?.mesh_findings?.length ?? 0;
+  const antiLockoutNodes = meshSummary?.anti_lockout_nodes ?? [];
+  const activeDefenseNodes = antiLockoutNodes.filter((n) => n.active_response_enabled).length;
+  const meshChecks = meshSummary?.mesh_sca_checks ?? [];
+  const passMeshChecks = meshChecks.filter((c) => c.status === "pass").length;
+  const aclText = meshAiResult?.tailscale_acl_json || meshSummary?.tailscale_acl_template || "{}";
+
   return (
     <div className="lg-ai-page">
+      {/* Unified Single-Line Studio Header */}
       <div className="lg-ai-tabbar">
         <div className="lg-ai-tab-strip" role="tablist">
           <button
@@ -487,7 +527,11 @@ export function AiIntelView({
             className={`lg-ai-tab-btn${tab === "butler" ? " active" : ""}`}
             onClick={() => setTab("butler")}
           >
-            <Bot size={15} /> {text(language, "AI 安全管家 Bot", "AI Security Bot")}
+            <Bot size={15} />
+            <span>{text(language, "安全管家", "Butler")}</span>
+            {livePendingCount > 0 && (
+              <span className="lg-ai-tab-pill warn">{livePendingCount}</span>
+            )}
           </button>
           <button
             type="button"
@@ -496,7 +540,8 @@ export function AiIntelView({
             className={`lg-ai-tab-btn${tab === "advisor" ? " active" : ""}`}
             onClick={() => setTab("advisor")}
           >
-            <Sparkles size={15} /> {text(language, "策略顾问与历史研判", "Advisor & History")}
+            <Sparkles size={15} />
+            <span>{text(language, "策略与诊断", "Advisor")}</span>
           </button>
           <button
             type="button"
@@ -505,7 +550,9 @@ export function AiIntelView({
             className={`lg-ai-tab-btn${tab === "intel" ? " active" : ""}`}
             onClick={() => setTab("intel")}
           >
-            <Database size={15} /> {text(language, "CrowdSec 与威胁情报", "CrowdSec & Threat Intel")}
+            <Database size={15} />
+            <span>{text(language, "威胁情报库", "Threat Intel")}</span>
+            {kbCount > 0 && <span className="lg-ai-tab-pill">{kbCount}</span>}
           </button>
           <button
             type="button"
@@ -514,1027 +561,1146 @@ export function AiIntelView({
             className={`lg-ai-tab-btn${tab === "tailscale" ? " active" : ""}`}
             onClick={() => setTab("tailscale")}
           >
-            <Waypoints size={15} /> {text(language, "Tailscale 防连锁 & 防失联底线", "Tailscale & Anti-Lockout")}
+            <Waypoints size={15} />
+            <span>{text(language, "组网防失联", "Tailscale Mesh")}</span>
+            {meshFindingsCount > 0 && (
+              <span className="lg-ai-tab-pill danger">{meshFindingsCount}</span>
+            )}
           </button>
         </div>
-        <button type="button" className="lg-btn sm" onClick={() => void loadAll()} disabled={loading}>
-          <RefreshCw size={13} className={loading ? "lg-spin" : undefined} /> {text(language, "刷新", "Refresh")}
-        </button>
+
+        <div className="lg-ai-studio-tools">
+          <select
+            className="lg-select lg-ai-tool-select"
+            aria-label={text(language, "作用范围", "Scope")}
+            value={selectedNode}
+            onChange={(e) => setSelectedNode(e.target.value)}
+          >
+            <option value="">{text(language, "全部服务器", "All Servers")}</option>
+            {nodes.map((n) => (
+              <option key={n.node_id} value={n.node_id}>
+                {n.node_name}
+              </option>
+            ))}
+          </select>
+
+          {isAdmin && (
+            <div className="lg-ai-model-cluster">
+              <select
+                className="lg-select lg-ai-tool-select"
+                aria-label={text(language, "AI 模型引擎", "AI Engine")}
+                value={selectedProviderId || "offline-rule-engine"}
+                onChange={(e) => setSelectedProviderId(e.target.value)}
+              >
+                <option value="offline-rule-engine">
+                  {text(language, "离线引擎", "Offline Engine")}
+                </option>
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id} disabled={!p.enabled}>
+                    {`${p.name} · ${p.model}${!p.enabled ? " [停用]" : ""}`}
+                  </option>
+                ))}
+              </select>
+              {onOpenModelSettings && (
+                <button
+                  type="button"
+                  className="lg-bot-icon-btn"
+                  title={
+                    providers.length === 0
+                      ? text(language, "配置外部大模型", "Add External LLM")
+                      : text(language, "管理外部大模型", "Manage AI Models")
+                  }
+                  onClick={onOpenModelSettings}
+                >
+                  <Settings size={14} />
+                </button>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="lg-bot-icon-btn"
+            onClick={() => void loadAll()}
+            disabled={loading}
+            title={text(language, "刷新数据", "Refresh")}
+          >
+            <RefreshCw size={14} className={loading ? "lg-spin" : undefined} />
+          </button>
+        </div>
       </div>
 
       {busyMsg && (
-        <div className="lg-notice" style={{ flexShrink: 0 }}>
-          <Activity size={14} style={{ marginRight: 6 }} />
-          {busyMsg}
+        <div className="lg-ai-status-bar info">
+          <Activity size={14} className="lg-spin" />
+          <span>{busyMsg}</span>
         </div>
       )}
-      {error && <div className="lg-notice danger" style={{ flexShrink: 0 }}>{error}</div>}
-      {notice && <div className="lg-notice success" style={{ flexShrink: 0 }}>{notice}</div>}
+      {error && (
+        <div className="lg-ai-status-bar danger">
+          <ShieldAlert size={14} />
+          <span style={{ flex: 1 }}>{error}</span>
+          <button type="button" className="lg-bot-icon-btn" onClick={() => setError("")} aria-label="dismiss">
+            <X size={13} />
+          </button>
+        </div>
+      )}
+      {notice && (
+        <div className="lg-ai-status-bar success">
+          <ShieldCheck size={14} />
+          <span style={{ flex: 1 }}>{notice}</span>
+          <button type="button" className="lg-bot-icon-btn" onClick={() => setNotice("")} aria-label="dismiss">
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
+      {/* TAB 1: AI Security Butler Workspace */}
       {tab === "butler" ? (
         <AiButlerWorkspace
           language={language}
           currentUser={currentUser}
           nodes={nodes}
           defaultNodeId={selectedNode}
-          onDataChanged={() => void loadAll()}
+          providerId={selectedProviderId}
+          hideScopeSelect
+          onPendingCountChange={setLivePendingCount}
+          onDataChanged={() => {
+            void loadAll();
+            onDataChanged?.();
+          }}
         />
       ) : (
         <div className="lg-ai-tab-panel">
           <div className="lg-stack">
-            <div className="lg-notice">
-              <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-                <Sparkles size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-                <div>
-                  <strong>{text(language, "安全诊断（支持离线） · 威胁情报 · 组网隔离", "Security Advisor (Offline & AI), Threat Intel & Mesh Defense")}</strong>
-                  <div style={{ fontSize: 12.5, marginTop: 4 }}>
-                    {text(
-                      language,
-                      "内置离线引擎无需外部 API 即可汇总节点健康、未处理风险与处置建议；如需接入外部大模型，可在「系统设置 -> 大模型接入」手动配置。",
-                      "Built-in offline engine summarizes fleet posture and safe actions with zero API keys. Optionally add external LLMs in Settings -> AI Models.",
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
+            {/* TAB 2: Advisor & Historical Reports */}
+            {tab === "advisor" && (
+              <>
+                <div className={`lg-ai-advisor-grid${!isAdmin ? " single" : ""}`}>
+                  {/* Left: Quick Guarded Security Ask */}
+                  <div className="lg-card">
+                    <div className="lg-card-head">
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <Bot size={16} style={{ color: "var(--lg-accent)" }} />
+                        <h3>{text(language, "快速安全问诊", "Guarded Security Ask")}</h3>
+                      </div>
+                      <span
+                        className="lg-badge pass"
+                        title={text(
+                          language,
+                          "禁止任意 Shell · 强制人工确认 · 双端防失联锁定 · 单次动作≤8 · 全可逆回滚 · 全流程审计",
+                          "No arbitrary shell · Human approval · Anti-lockout locked · Max 8 actions · Reversible · Full audit",
+                        )}
+                      >
+                        <ShieldCheck size={12} /> {text(language, "6 层防失联护栏", "6-Layer Guardrails")}
+                      </span>
+                    </div>
+                    <div className="lg-card-body" style={{ gap: 12 }}>
+                      {canOperate ? (
+                        <>
+                          <form
+                            className="lg-inline-input-row"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void runCopilotAsk();
+                            }}
+                          >
+                            <input
+                              className="lg-input"
+                              style={{ flex: 1, minWidth: 200 }}
+                              value={copilotQuestion}
+                              onChange={(e) => setCopilotQuestion(e.target.value)}
+                              placeholder={text(
+                                language,
+                                "描述要排查的问题，例如：哪些节点没开高危指令拦截、公网暴露了哪些端口...",
+                                "Ask about improper permissions, command guard, exposed ports, noisy alerts...",
+                              )}
+                            />
+                            <button
+                              type="submit"
+                              className="lg-btn primary"
+                              disabled={Boolean(busyMsg) || !copilotQuestion.trim()}
+                            >
+                              <Sparkles size={14} /> {text(language, "生成方案", "Generate")}
+                            </button>
+                            <button
+                              type="button"
+                              className="lg-btn"
+                              disabled={Boolean(busyMsg)}
+                              onClick={() => void runFleetAnalysis()}
+                            >
+                              {text(language, "全网诊断", "Fleet Check")}
+                            </button>
+                          </form>
 
-      {tab === "advisor" && (
-        <div className="lg-stack">
-          <div className="lg-card">
-            <div className="lg-card-head">
-              <h3>
-                <Bot size={16} style={{ verticalAlign: "middle", marginRight: 6 }} />
-                {text(language, "AI 安全副驾驶（自然语言排查 · 受护栏约束）", "AI Security Copilot (Guarded)")}
-              </h3>
-              <span className="lg-badge low">
-                <ShieldCheck size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                {text(language, "6 层硬编码护栏生效中", "6-Layer Guardrails Active")}
-              </span>
-            </div>
-            <div className="lg-card-body" style={{ display: "grid", gap: 12 }}>
-              <div
-                style={{
-                  display: "flex",
-                  gap: 6,
-                  flexWrap: "wrap",
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  background: "var(--lg-surface)",
-                  border: "1px solid var(--lg-border)",
-                  fontSize: 11.5,
-                  color: "var(--lg-muted)",
-                }}
-              >
-                <strong style={{ color: "var(--lg-text)", marginRight: 4 }}>
-                  <Shield size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                  {text(language, "安全护栏：", "Guardrails:")}
-                </strong>
-                {[
-                  text(language, "禁止任意 Shell", "No Arbitrary Shell"),
-                  text(language, "强制人工确认", "Human Approval Required"),
-                  text(language, "双端防失联锁定", "Anti-Lockout Locked"),
-                  text(language, "单次动作≤8", "Max 8 Actions"),
-                  text(language, "全可逆回滚", "Reversible Rollback"),
-                  text(language, "全流程审计", "Full Audit Trail"),
-                ].map((tag) => (
-                  <span key={tag} className="lg-badge info" style={{ fontSize: 11 }}>
-                    {tag}
-                  </span>
-                ))}
-              </div>
-
-              <div className="lg-filter-bar">
-                <select
-                  className="lg-select"
-                  value={selectedNode}
-                  onChange={(e) => setSelectedNode(e.target.value)}
-                >
-                  <option value="">{text(language, "分析范围：全部服务器", "Scope: Entire Fleet")}</option>
-                  {nodes.map((n) => (
-                    <option key={n.node_id} value={n.node_id}>
-                      {text(language, `节点：${n.node_name}`, `Node: ${n.node_name}`)}
-                    </option>
-                  ))}
-                </select>
-                {isAdmin && (
-                  <>
-                    <select
-                      className="lg-select"
-                      value={selectedProviderId || "offline-rule-engine"}
-                      onChange={(e) => setSelectedProviderId(e.target.value)}
-                    >
-                      <option value="offline-rule-engine">
-                        {text(language, "离线安全引擎（免配置）", "Offline Rule Engine (No API Key)")}
-                      </option>
-                      {providers.map((p) => (
-                        <option key={p.id} value={p.id} disabled={!p.enabled}>
-                          {`${p.name} (${p.protocol} / ${p.model})${p.is_default ? " [默认]" : ""}${!p.enabled ? " [已停用]" : ""}`}
-                        </option>
-                      ))}
-                    </select>
-                    {onOpenModelSettings && (
-                      <button type="button" className="lg-btn sm" onClick={onOpenModelSettings}>
-                        <Settings size={13} />{" "}
-                        {providers.length === 0
-                          ? text(language, "配置外部模型", "Add External LLM")
-                          : text(language, "管理外部模型", "Manage Models")}
-                      </button>
-                    )}
-                  </>
-                )}
-                {canOperate && (
-                  <button
-                    type="button"
-                    className="lg-btn"
-                    disabled={Boolean(busyMsg)}
-                    onClick={() => void runFleetAnalysis()}
-                  >
-                    <Sparkles size={14} /> {text(language, "全网诊断报告", "Fleet Diagnosis")}
-                  </button>
-                )}
-              </div>
-
-              {canOperate && (
-                <>
-                  <form
-                    className="lg-filter-bar"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void runCopilotAsk();
-                    }}
-                  >
-                    <input
-                      className="lg-input"
-                      style={{ flex: 1, minWidth: 260 }}
-                      value={copilotQuestion}
-                      onChange={(e) => setCopilotQuestion(e.target.value)}
-                      placeholder={text(
-                        language,
-                        "直接提问，例如：帮我排查异常权限、哪些节点没开危险指令拦截、公网暴露了哪些端口...",
-                        "Ask anything: check improper permissions, dangerous command guard, public ports, noisy alerts...",
+                          <div className="lg-ai-chip-grid">
+                            {[
+                              {
+                                label: text(language, "全面体检与修复", "Full Audit & Fix"),
+                                q: "对当前服务器进行全面体检，并给出按优先级排序的一键安全修复方案",
+                              },
+                              {
+                                label: text(language, "排查异常权限", "Audit Permissions"),
+                                q: "排查所有服务器的异常文件与目录权限，并生成安全收敛方案",
+                              },
+                              {
+                                label: text(language, "高危指令拦截覆盖", "Cmd Guard Rollout"),
+                                q: "检查所有节点的危险指令拦截覆盖状态，并为未开启节点生成部署方案",
+                              },
+                              {
+                                label: text(language, "公网端口与 SSH 风险", "Public Ports & SSH"),
+                                q: "排查各节点公网暴露端口与 SSH 登录风险，排除受保护管理端口",
+                              },
+                              {
+                                label: text(language, "常规告警批量降噪", "Batch Denoise"),
+                                q: "筛选常规低噪告警并生成批量降噪复核清单",
+                              },
+                              {
+                                label: text(language, "资源负载简报", "Resource Brief"),
+                                q: "生成全网服务器 CPU、内存、磁盘与容器资源健康简报",
+                              },
+                            ].map((chip) => (
+                              <button
+                                key={chip.label}
+                                type="button"
+                                className="lg-ai-preset-chip"
+                                disabled={Boolean(busyMsg)}
+                                onClick={() => void runCopilotAsk(chip.q)}
+                              >
+                                <Sparkles size={12} />
+                                <span>{chip.label}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="lg-notice">
+                          {text(language, "当前只读账号可查看下方历史研判报告；执行问诊与修复需操作员或管理员权限。", "Read-only account can inspect historical reports below.")}
+                        </div>
                       )}
-                    />
-                    <button
-                      type="submit"
-                      className="lg-btn primary"
-                      disabled={Boolean(busyMsg) || !copilotQuestion.trim()}
-                    >
-                      <Sparkles size={14} /> {text(language, "生成受控方案", "Generate Plan")}
-                    </button>
-                  </form>
+                    </div>
+                  </div>
 
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {[
-                      {
-                        label: text(language, "全面体检与一键修复", "Full Audit & Fix Plan"),
-                        q: "对当前服务器进行全面体检，并给出按优先级排序的一键安全修复方案",
-                      },
-                      {
-                        label: text(language, "排查并修复异常权限", "Audit & Fix Permissions"),
-                        q: "排查所有服务器的异常文件与目录权限，并生成安全收敛方案",
-                      },
-                      {
-                        label: text(language, "批量开启危险指令拦截", "Rollout Cmd Guard"),
-                        q: "检查所有节点的危险指令拦截覆盖状态，并为未开启节点生成部署方案",
-                      },
-                      {
-                        label: text(language, "排查公网暴露端口", "Audit Public Ports & SSH"),
-                        q: "排查各节点公网暴露端口与 SSH 登录风险，排除受保护管理端口",
-                      },
-                      {
-                        label: text(language, "筛选常规告警批量降噪", "Batch Triage Routine Alerts"),
-                        q: "筛选常规低噪告警并生成批量降噪复核清单",
-                      },
-                      {
-                        label: text(language, "资源负载健康简报", "Resource Health Brief"),
-                        q: "生成全网服务器 CPU、内存、磁盘与容器资源健康简报",
-                      },
-                    ].map((chip) => (
-                      <button
-                        key={chip.label}
-                        type="button"
-                        className="lg-btn sm"
-                        disabled={Boolean(busyMsg)}
-                        onClick={() => void runCopilotAsk(chip.q)}
-                      >
-                        {chip.label}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
-
-              {isAdmin && (
-                <div style={{ borderTop: "1px solid var(--lg-border)", paddingTop: 12, display: "grid", gap: 8 }}>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>
-                    {text(language, "防失联策略建议（离线可用，审核后生效）", "Policy Advisor (Anti-Lockout Clamped)")}
-                  </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {[
-                      text(language, "均衡防护：防 SSH 爆破并保留容错", "Balanced SSH & Web defense"),
-                      text(language, "强化 Web 扫描与漏洞攻击拦截", "Tighten web exploit blocking"),
-                      text(language, "观察模式：仅告警不自动封禁", "Observe-only mode"),
-                    ].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        className="lg-btn sm"
-                        onClick={() => setPolicyGoal(preset)}
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="lg-filter-bar">
-                    <input
-                      className="lg-input"
-                      style={{ flex: 1, minWidth: 240 }}
-                      value={policyGoal}
-                      onChange={(e) => setPolicyGoal(e.target.value)}
-                      placeholder={text(language, "输入防护目标（留空按均衡基线生成）", "Describe security goal...")}
-                    />
-                    <button
-                      type="button"
-                      className="lg-btn"
-                      disabled={Boolean(busyMsg)}
-                      onClick={() => void runPolicyRecommend(false)}
-                    >
-                      {text(language, "预览建议", "Preview")}
-                    </button>
-                    <button
-                      type="button"
-                      className="lg-btn primary"
-                      disabled={Boolean(busyMsg)}
-                      onClick={() => void runPolicyRecommend(true)}
-                    >
-                      <Plus size={14} /> {text(language, "生成并存为草稿", "Save as Draft")}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {latestAnalysis && (
-            <div className="lg-card">
-              <div className="lg-card-head">
-                <div>
-                  <h3 style={{ margin: 0 }}>{latestAnalysis.title}</h3>
-                  <small style={{ color: "var(--lg-muted)" }}>
-                    {text(language, "模型：", "Model: ")}
-                    {latestAnalysis.provider_name} ({latestAnalysis.model}) ·{" "}
-                    {text(language, `内部工具核查 ${latestAnalysis.tool_calls_count} 次`, `${latestAnalysis.tool_calls_count} tool checks`)} ·{" "}
-                    {formatTime(latestAnalysis.created_at, language)}
-                  </small>
-                </div>
-                <SeverityBadge severity={latestAnalysis.risk_level} language={language} />
-              </div>
-              <div className="lg-card-body" style={{ display: "grid", gap: 12 }}>
-                <div className="lg-notice" style={{ fontSize: 13.5, lineHeight: 1.65 }}>
-                  <strong>{text(language, "诊断结论：", "Summary:")}</strong>
-                  <div style={{ marginTop: 4, whiteSpace: "pre-wrap" }}>{latestAnalysis.summary_plain}</div>
+                  {/* Right: Anti-Lockout Policy Generator (Admin) */}
+                  {isAdmin && (
+                    <div className="lg-card">
+                      <div className="lg-card-head">
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <Shield size={16} style={{ color: "var(--lg-accent)" }} />
+                          <h3>{text(language, "防失联策略生成器", "Policy Generator")}</h3>
+                        </div>
+                        <span className="lg-badge info">{text(language, "草稿审核生效", "Draft-First")}</span>
+                      </div>
+                      <div className="lg-card-body" style={{ gap: 11 }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {[
+                            {
+                              short: text(language, "均衡防护", "Balanced"),
+                              full: text(language, "均衡防护：防 SSH 爆破并保留容错", "Balanced SSH & Web defense"),
+                            },
+                            {
+                              short: text(language, "强化 Web 拦截", "Tight Web Block"),
+                              full: text(language, "强化 Web 扫描与漏洞攻击拦截", "Tighten web exploit blocking"),
+                            },
+                            {
+                              short: text(language, "仅观察不封禁", "Observe Only"),
+                              full: text(language, "观察模式：仅告警不自动封禁", "Observe-only mode"),
+                            },
+                          ].map((preset) => (
+                            <button
+                              key={preset.short}
+                              type="button"
+                              className={`lg-ai-preset-chip${policyGoal === preset.full ? " active" : ""}`}
+                              onClick={() => setPolicyGoal(preset.full)}
+                            >
+                              {preset.short}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          className="lg-input"
+                          value={policyGoal}
+                          onChange={(e) => setPolicyGoal(e.target.value)}
+                          placeholder={text(language, "输入防护目标（留空按均衡防失联基线测算）", "Describe security policy goal...")}
+                        />
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="lg-btn"
+                            disabled={Boolean(busyMsg)}
+                            onClick={() => void runPolicyRecommend(false)}
+                          >
+                            {text(language, "预览建议参数", "Preview")}
+                          </button>
+                          <button
+                            type="button"
+                            className="lg-btn primary"
+                            disabled={Boolean(busyMsg)}
+                            onClick={() => void runPolicyRecommend(true)}
+                          >
+                            <Plus size={14} /> {text(language, "生成并存为草稿", "Save as Draft")}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                {latestAnalysis.evidence_chain?.length > 0 && (
-                  <div>
-                    <strong style={{ fontSize: 13 }}>{text(language, "核心依据链：", "Evidence Chain:")}</strong>
-                    <ul className="lg-evidence-list" style={{ marginTop: 6 }}>
-                      {latestAnalysis.evidence_chain.map((ev, i) => (
-                        <li className="lg-evidence-item" key={i}>
-                          {ev}
-                        </li>
-                      ))}
-                    </ul>
+                {/* Current Selected Diagnosis Report */}
+                {latestAnalysis && (
+                  <div className="lg-card">
+                    <div className="lg-card-head">
+                      <div style={{ minWidth: 0 }}>
+                        <h3 style={{ margin: 0 }}>{latestAnalysis.title}</h3>
+                        <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
+                          {latestAnalysis.provider_name} ({latestAnalysis.model}) ·{" "}
+                          {text(language, `内部工具核查 ${latestAnalysis.tool_calls_count} 次`, `${latestAnalysis.tool_calls_count} tool checks`)} ·{" "}
+                          {formatTime(latestAnalysis.created_at, language)}
+                        </small>
+                      </div>
+                      <SeverityBadge severity={latestAnalysis.risk_level} language={language} />
+                    </div>
+                    <div className="lg-card-body" style={{ gap: 14 }}>
+                      <div className="lg-ai-report-summary">
+                        <RichMarkdown content={latestAnalysis.summary_plain} language={language} />
+                      </div>
+
+                      {latestAnalysis.evidence_chain?.length > 0 && (
+                        <details className="lg-bot-trace-box" open={latestAnalysis.evidence_chain.length <= 5}>
+                          <summary>
+                            {text(
+                              language,
+                              `核心依据链（${latestAnalysis.evidence_chain.length} 项）`,
+                              `Evidence Chain (${latestAnalysis.evidence_chain.length})`,
+                            )}
+                          </summary>
+                          <ul className="lg-evidence-list" style={{ marginTop: 8 }}>
+                            {latestAnalysis.evidence_chain.map((ev, i) => (
+                              <li className="lg-evidence-item" key={i}>
+                                {ev}
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
+
+                      {latestAnalysis.recommendations?.length > 0 && (
+                        <div style={{ display: "grid", gap: 8 }}>
+                          <strong style={{ fontSize: 13 }}>{text(language, "推荐处理步骤", "Recommended Steps")}</strong>
+                          <div className="lg-ai-rec-grid">
+                            {latestAnalysis.recommendations.map((rec, i) => {
+                              const safeAction = (rec as { safe_action?: string }).safe_action;
+                              const prio = (rec.priority || "").toUpperCase();
+                              const badgeClass =
+                                prio === "P0" || prio === "URGENT"
+                                  ? "high"
+                                  : prio === "P1"
+                                    ? "medium"
+                                    : "low";
+                              return (
+                                <div className="lg-ai-rec-card" key={i}>
+                                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                                    <span className={`lg-badge ${badgeClass}`}>
+                                      {rec.priority || text(language, "建议", "Advice")}
+                                    </span>
+                                    <strong style={{ fontSize: 13 }}>{rec.title || text(language, "安全建议", "Recommendation")}</strong>
+                                  </div>
+                                  {rec.detail && <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--lg-muted)" }}>{rec.detail}</div>}
+                                  {safeAction && safeAction !== rec.detail && (
+                                    <div style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--lg-accent)" }}>
+                                      <strong>{text(language, "建议操作：", "Action: ")}</strong>
+                                      {safeAction}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {latestAnalysis.safety_notes && latestAnalysis.safety_notes.length > 0 && (
+                        <div className="lg-notice" style={{ fontSize: 12, lineHeight: 1.6 }}>
+                          {latestAnalysis.safety_notes.map((n, idx) => (
+                            <div key={idx}>• {n}</div>
+                          ))}
+                        </div>
+                      )}
+
+                      {guardrailBlocks.length > 0 && (
+                        <div className="lg-notice danger" style={{ display: "grid", gap: 6, fontSize: 12.5 }}>
+                          <strong>
+                            <ShieldAlert size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
+                            {text(
+                              language,
+                              `AI 安全护栏已拦截 ${guardrailBlocks.length} 项高危或可能引发失联的操作建议：`,
+                              `Safety guardrails vetoed ${guardrailBlocks.length} unsafe action(s):`,
+                            )}
+                          </strong>
+                          {guardrailBlocks.map((b, i) => (
+                            <div key={i}>
+                              • [{b.command_type}] {b.reason}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {batchReviewPlan && batchReviewPlan.items.length > 0 && (
+                        <div className="lg-card" style={{ borderColor: "var(--lg-accent)", margin: 0 }}>
+                          <div className="lg-card-head">
+                            <h3 style={{ margin: 0, fontSize: 13.5 }}>
+                              {text(
+                                language,
+                                `常规告警批量降噪预览（共 ${batchReviewPlan.count} 条候选）`,
+                                `Routine Alert Batch Triage Preview (${batchReviewPlan.count} candidates)`,
+                              )}
+                            </h3>
+                            {canOperate && (
+                              <button
+                                type="button"
+                                className="lg-btn primary sm"
+                                disabled={batchReviewBusy}
+                                onClick={() => void applyBatchReviewPlan()}
+                              >
+                                <Check size={13} />{" "}
+                                {batchReviewBusy
+                                  ? text(language, "批量复核中...", "Applying...")
+                                  : text(language, `确认标记 ${batchReviewPlan.count} 条已接受`, `Mark ${batchReviewPlan.count} Accepted`)}
+                              </button>
+                            )}
+                          </div>
+                          <div className="lg-card-body" style={{ gap: 8 }}>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              {batchReviewPlan.breakdown.map((b) => (
+                                <span key={b.rule_id} className="lg-badge info">
+                                  {b.rule_id}: {b.count}
+                                </span>
+                              ))}
+                            </div>
+                            <div style={{ fontSize: 12, color: "var(--lg-muted)" }}>
+                              {batchReviewPlan.safety_notice ||
+                                text(
+                                  language,
+                                  "批量复核仅清理待办队列，绝不会关闭后台实时检测规则；严重入侵链与持久化告警已硬编码排除。",
+                                  "Batch review never disables detection rules; critical intrusion rules are hard-excluded.",
+                                )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {latestAnalysis.recommended_actions && latestAnalysis.recommended_actions.length > 0 && (
+                        <div style={{ borderTop: "1px solid var(--lg-border-soft)", paddingTop: 12 }}>
+                          <RecommendedActionsCard
+                            language={language}
+                            actions={latestAnalysis.recommended_actions}
+                            currentUser={currentUser}
+                            analysisId={latestAnalysis.id}
+                            defaultNodeId={selectedNode}
+                            title={text(language, "一键安全修复 / 双向包围处置", "Guarded Fix & Containment Actions")}
+                            onExecuted={loadAll}
+                            onRefreshUser={onRefreshUser}
+                          />
+                        </div>
+                      )}
+
+                      {latestAnalysis.suggested_policy && (
+                        <div style={{ borderTop: "1px solid var(--lg-border-soft)", paddingTop: 12, display: "grid", gap: 8 }}>
+                          <strong style={{ fontSize: 13 }}>
+                            {text(language, "AI 建议的安全策略参数（已通过防失联下限校验）", "Validated Policy Suggestions")}
+                          </strong>
+                          <div className="lg-ai-policy-grid">
+                            {Object.entries(latestAnalysis.suggested_policy as ControlPolicyBody)
+                              .filter(([, v]) => v !== undefined && v !== null)
+                              .map(([k, v]) => {
+                                const f = formatPolicyFieldZh(k, v, language);
+                                return (
+                                  <div className="lg-ai-policy-tile" key={k}>
+                                    <span>{f.label}</span>
+                                    <strong>{f.value}</strong>
+                                  </div>
+                                );
+                              })}
+                          </div>
+                          {createdDraft && (
+                            <div className="lg-notice success">
+                              {text(
+                                language,
+                                `已创建策略草稿 revision #${createdDraft.revision}，请前往左侧「策略管理」审核并点击「发布」生效。`,
+                                `Saved draft revision #${createdDraft.revision}. Open Policies to review & publish.`,
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
 
-                {latestAnalysis.recommendations?.length > 0 && (
-                  <div>
-                    <strong style={{ fontSize: 13 }}>{text(language, "推荐处理步骤：", "Recommended Steps:")}</strong>
-                    <div style={{ display: "grid", gap: 8, marginTop: 6 }}>
-                      {latestAnalysis.recommendations.map((rec, i) => {
-                        const safeAction = (rec as { safe_action?: string }).safe_action;
-                        const prio = (rec.priority || "").toUpperCase();
-                        const badgeClass =
-                          prio === "P0" || prio === "URGENT"
-                            ? "high"
-                            : prio === "P1"
-                              ? "medium"
-                              : "low";
-                        return (
-                          <div className="lg-evidence-item" key={i} style={{ fontFamily: "inherit" }}>
-                            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                              <span className={`lg-badge ${badgeClass}`}>
-                                {rec.priority || text(language, "建议", "advice")}
+                {/* Historical Analyses Table */}
+                {analyses.length > 0 && (
+                  <div className="lg-card">
+                    <div className="lg-card-head">
+                      <h3>{text(language, "历史 AI 研判记录", "Recent AI Analyses")}</h3>
+                      <span className="lg-badge unknown mono">{analyses.length}</span>
+                    </div>
+                    <div className="lg-card-body" style={{ padding: 0 }}>
+                      <div className="lg-table-wrap">
+                        <table className="lg-table">
+                          <thead>
+                            <tr>
+                              <th>{text(language, "时间", "Time")}</th>
+                              <th>{text(language, "类型", "Scope")}</th>
+                              <th>{text(language, "风险", "Risk")}</th>
+                              <th>{text(language, "标题与模型", "Title & Model")}</th>
+                              <th>{text(language, "操作", "Action")}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {analyses.map((a) => {
+                              const isSelected = latestAnalysis?.id === a.id;
+                              return (
+                                <tr
+                                  key={a.id}
+                                  className="clickable"
+                                  style={isSelected ? { background: "var(--lg-accent-soft)" } : undefined}
+                                  onClick={() => setLatestAnalysis(a)}
+                                >
+                                  <td className="mono" style={{ whiteSpace: "nowrap" }}>{formatTime(a.created_at, language)}</td>
+                                  <td>
+                                    <span className="lg-badge unknown">
+                                      {a.scope === "copilot"
+                                        ? text(language, "安全问诊", "Ask")
+                                        : a.scope === "fleet"
+                                          ? text(language, "全网诊断", "Fleet")
+                                          : a.scope === "policy"
+                                            ? text(language, "策略建议", "Policy")
+                                            : a.scope}
+                                    </span>
+                                  </td>
+                                  <td><SeverityBadge severity={a.risk_level} language={language} /></td>
+                                  <td>
+                                    <div style={{ fontWeight: isSelected ? 650 : 500 }}>{a.title}</div>
+                                    <small style={{ color: "var(--lg-muted)" }}>{a.provider_name} · {a.model}</small>
+                                  </td>
+                                  <td>
+                                    <button
+                                      type="button"
+                                      className={`lg-btn sm${isSelected ? " primary" : ""}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setLatestAnalysis(a);
+                                      }}
+                                    >
+                                      {isSelected ? text(language, "当前查看", "Viewing") : text(language, "查看", "View")}
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* TAB 3: CrowdSec & Threat Intelligence Knowledge Base */}
+            {tab === "intel" && (
+              <>
+                <section className="lg-kpi-grid">
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "已启用情报源", "Active Feeds")}</span>
+                    <strong className="lg-kpi-value">{intelSummary ? `${intelSummary.enabled_feeds} / ${intelSummary.feed_count}` : "0 / 0"}</strong>
+                    <span className="lg-kpi-sub">{text(language, "CrowdSec / Spamhaus / AI KB", "CrowdSec / Spamhaus / AI KB")}</span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "已加载黑名单指标", "Loaded Indicators")}</span>
+                    <strong className="lg-kpi-value">{intelSummary?.indicator_count ?? 0}</strong>
+                    <span className="lg-kpi-sub">{text(language, "单 IP 与安全前缀 CIDR 网段", "IPs and prefix-safe CIDRs")}</span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "AI 危险知识卡片", "AI Threat Cards")}</span>
+                    <strong className="lg-kpi-value">{kbCount}</strong>
+                    <span className="lg-kpi-sub">{text(language, "已豁免内网/Tailscale/逃生IP", "Private & rescue IPs auto-vetoed")}</span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "全网交叉命中", "Fleet Intel Hits")}</span>
+                    <strong className="lg-kpi-value">{intelSummary?.recent_hits?.length ?? 0}</strong>
+                    <span className="lg-kpi-sub">{text(language, "自动标记攻击源黑产场景", "Auto-tagged attacker scenarios")}</span>
+                  </div>
+                </section>
+
+                {/* AI Threat Knowledge Base Cards */}
+                <div className="lg-card">
+                  <div className="lg-card-head">
+                    <div>
+                      <h3>{text(language, "AI 危险知识库", "AI Threat Knowledge Base")}</h3>
+                      <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
+                        {text(
+                          language,
+                          "联动 CrowdSec / Spamhaus 与全网拦截数据自动提炼，永久豁免私网、Tailscale、SSH 与逃生 IP",
+                          "Distilled from upstream feeds & live fleet telemetry; hard-vetoes private, Tailscale & rescue IPs",
+                        )}
+                      </small>
+                    </div>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        className="lg-btn sm primary"
+                        disabled={Boolean(busyMsg)}
+                        onClick={() => void handleIntelAiRefresh()}
+                      >
+                        <Sparkles size={13} /> {text(language, "AI 同步情报并更新知识库", "AI Sync & Enrich KB")}
+                      </button>
+                    )}
+                  </div>
+                  <div className="lg-card-body" style={{ gap: 12 }}>
+                    {intelAiResult && (
+                      <div className="lg-notice success" style={{ fontSize: 12.5 }}>
+                        <strong>{intelAiResult.provider_used}：</strong> {intelAiResult.summary}
+                      </div>
+                    )}
+                    {intelSummary?.kb_entries && intelSummary.kb_entries.length > 0 ? (
+                      <div className="lg-ai-kb-grid">
+                        {intelSummary.kb_entries.slice(0, 12).map((kb) => (
+                          <div key={kb.id} className={`lg-ai-kb-card risk-${(kb.risk_level || "medium").toLowerCase()}`}>
+                            <div className="lg-ai-kb-head">
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+                                <SeverityBadge severity={kb.risk_level} language={language} />
+                                <strong style={{ fontSize: 13 }}>{kb.title}</strong>
+                              </div>
+                              <span style={{ fontSize: 11, color: "var(--lg-muted)", whiteSpace: "nowrap" }}>
+                                {formatTime(kb.updated_at, language)}
                               </span>
-                              <strong>{rec.title || text(language, "安全建议", "Recommendation")}</strong>
                             </div>
-                            {rec.detail && <div style={{ marginTop: 4, fontSize: 12.5, lineHeight: 1.6 }}>{rec.detail}</div>}
-                            {safeAction && safeAction !== rec.detail && (
-                              <div style={{ marginTop: 6, fontSize: 12.5, lineHeight: 1.55, color: "var(--lg-accent, #2563eb)" }}>
-                                <strong>{text(language, "建议操作：", "Action: ")}</strong>
-                                {safeAction}
+                            <div className="lg-ai-kb-tag mono">{kb.scenario || kb.category}</div>
+                            <div className="lg-ai-kb-desc">{kb.summary_plain}</div>
+                            {kb.countermeasure && (
+                              <div className="lg-ai-kb-action">
+                                <strong>{text(language, "处置建议：", "Action: ")}</strong>
+                                {kb.countermeasure}
                               </div>
                             )}
                           </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {latestAnalysis.safety_notes && latestAnalysis.safety_notes.length > 0 && (
-                  <div className="lg-notice" style={{ fontSize: 12, lineHeight: 1.6 }}>
-                    {latestAnalysis.safety_notes.map((n, idx) => (
-                      <div key={idx}>• {n}</div>
-                    ))}
-                  </div>
-                )}
-
-                {guardrailBlocks.length > 0 && (
-                  <div className="lg-notice danger" style={{ display: "grid", gap: 6, fontSize: 12.5 }}>
-                    <strong>
-                      <ShieldAlert size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-                      {text(
-                        language,
-                        `AI 安全护栏已拦截 ${guardrailBlocks.length} 项高危或可能引发失联的操作建议：`,
-                        `Safety guardrails vetoed ${guardrailBlocks.length} unsafe action(s):`,
-                      )}
-                    </strong>
-                    {guardrailBlocks.map((b, i) => (
-                      <div key={i}>
-                        • [{b.command_type}] {b.reason}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {batchReviewPlan && batchReviewPlan.items.length > 0 && (
-                  <div
-                    className="lg-card"
-                    style={{ borderColor: "var(--lg-accent, #2563eb)", margin: 0 }}
-                  >
-                    <div className="lg-card-head">
-                      <h3 style={{ margin: 0, fontSize: 13.5 }}>
-                        {text(
-                          language,
-                          `常规告警批量降噪预览（共 ${batchReviewPlan.count} 条候选）`,
-                          `Routine Alert Batch Triage Preview (${batchReviewPlan.count} candidates)`,
-                        )}
-                      </h3>
-                      {canOperate && (
-                        <button
-                          type="button"
-                          className="lg-btn primary sm"
-                          disabled={batchReviewBusy}
-                          onClick={() => void applyBatchReviewPlan()}
-                        >
-                          <Check size={13} />{" "}
-                          {batchReviewBusy
-                            ? text(language, "批量复核中...", "Applying...")
-                            : text(
-                                language,
-                                `确认批量标记为已接受 (${batchReviewPlan.count} 条)`,
-                                `Confirm Mark ${batchReviewPlan.count} Accepted`,
-                              )}
-                        </button>
-                      )}
-                    </div>
-                    <div className="lg-card-body" style={{ display: "grid", gap: 8 }}>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        {batchReviewPlan.breakdown.map((b) => (
-                          <span key={b.rule_id} className="lg-badge info">
-                            {b.rule_id}: {b.count}
-                          </span>
                         ))}
                       </div>
-                      <div style={{ fontSize: 12, color: "var(--lg-muted)" }}>
-                        {batchReviewPlan.safety_notice ||
-                          text(
+                    ) : (
+                      <div className="lg-bot-empty-state" style={{ padding: "24px 16px" }}>
+                        <div className="lg-bot-empty-ico">
+                          <Database size={20} />
+                        </div>
+                        <strong>{text(language, "威胁知识库尚未初始化", "Threat KB not initialized yet")}</strong>
+                        <p>
+                          {text(
                             language,
-                            "批量复核仅清理待办队列，绝不会关闭后台实时检测规则；严重入侵链与持久化告警已硬编码排除。",
-                            "Batch review never disables detection rules; critical intrusion rules are hard-excluded.",
+                            "点击右上角「AI 同步情报并更新知识库」，一键拉取上游情报并生成贴合当前全网环境的威胁卡片。",
+                            "Click 'AI Sync & Enrich KB' above to populate threat intelligence cards.",
                           )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {latestAnalysis.recommended_actions && latestAnalysis.recommended_actions.length > 0 && (
-                  <div style={{ borderTop: "1px solid var(--lg-border)", paddingTop: 10 }}>
-                    <RecommendedActionsCard
-                      language={language}
-                      actions={latestAnalysis.recommended_actions}
-                      currentUser={currentUser}
-                      analysisId={latestAnalysis.id}
-                      defaultNodeId={selectedNode}
-                      title={text(language, "AI 诊断 -> 一键安全修复 / 双向包围处置：", "Diagnose -> Fix -> Contain Actions:")}
-                      onExecuted={loadAll}
-                      onRefreshUser={onRefreshUser}
-                    />
-                  </div>
-                )}
-
-                {latestAnalysis.suggested_policy && (
-                  <div style={{ borderTop: "1px solid var(--lg-border)", paddingTop: 10 }}>
-                    <strong style={{ fontSize: 13 }}>
-                      {text(language, "AI 建议的安全策略参数（已通过安全下限校验）：", "Validated Policy Suggestions:")}
-                    </strong>
-                    <div className="lg-evidence-list" style={{ marginTop: 6 }}>
-                      {Object.entries(latestAnalysis.suggested_policy as ControlPolicyBody)
-                        .filter(([, v]) => v !== undefined && v !== null)
-                        .map(([k, v]) => {
-                          const f = formatPolicyFieldZh(k, v, language);
-                          return (
-                            <div className="lg-evidence-item" key={k} style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", fontFamily: "inherit" }}>
-                              <span>{f.label}</span>
-                              <strong>{f.value}</strong>
-                            </div>
-                          );
-                        })}
-                    </div>
-                    {createdDraft && (
-                      <div className="lg-notice success" style={{ marginTop: 8 }}>
-                        {text(
-                          language,
-                          `已创建策略草稿 revision #${createdDraft.revision}，请前往左侧「策略管理」审核并点击「发布」生效。`,
-                          `Saved draft revision #${createdDraft.revision}. Open Policies to review & publish.`,
-                        )}
+                        </p>
                       </div>
                     )}
                   </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {analyses.length > 0 && (
-            <div className="lg-card">
-              <div className="lg-card-head">
-                <h3>{text(language, "最近 AI 研判记录", "Recent AI Analyses")}</h3>
-              </div>
-              <div className="lg-card-body">
-                <div className="lg-table-wrap">
-                  <table className="lg-table">
-                    <thead>
-                      <tr>
-                        <th>{text(language, "时间", "Time")}</th>
-                        <th>{text(language, "类型", "Scope")}</th>
-                        <th>{text(language, "风险", "Risk")}</th>
-                        <th>{text(language, "标题与模型", "Title & Model")}</th>
-                        <th>{text(language, "操作", "Action")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {analyses.map((a) => (
-                        <tr key={a.id}>
-                          <td className="mono">{formatTime(a.created_at, language)}</td>
-                          <td>
-                            {a.scope === "copilot"
-                              ? text(language, "副驾驶", "Copilot")
-                              : a.scope === "fleet"
-                                ? text(language, "全网诊断", "Fleet")
-                                : a.scope === "policy"
-                                  ? text(language, "策略建议", "Policy")
-                                  : a.scope}
-                          </td>
-                          <td><SeverityBadge severity={a.risk_level} language={language} /></td>
-                          <td>
-                            <div>{a.title}</div>
-                            <small style={{ color: "var(--lg-muted)" }}>{a.provider_name} / {a.model}</small>
-                          </td>
-                          <td>
-                            <button type="button" className="lg-btn sm" onClick={() => setLatestAnalysis(a)}>
-                              {text(language, "查看全文", "Inspect")}
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
                 </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
 
-      {tab === "intel" && (
-        <div className="lg-stack">
-          <section className="lg-kpi-grid">
-            <div className="lg-kpi-card">
-              <span className="lg-kpi-label">{text(language, "已启用情报源", "Active Feeds")}</span>
-              <strong className="lg-kpi-value">{intelSummary ? `${intelSummary.enabled_feeds} / ${intelSummary.feed_count}` : "0 / 0"}</strong>
-              <span className="lg-kpi-sub">{text(language, "CrowdSec / Spamhaus / 自定义", "CrowdSec / Spamhaus / Custom")}</span>
-            </div>
-            <div className="lg-kpi-card">
-              <span className="lg-kpi-label">{text(language, "已加载黑名单指标", "Loaded Indicators")}</span>
-              <strong className="lg-kpi-value">{intelSummary?.indicator_count ?? 0}</strong>
-              <span className="lg-kpi-sub">{text(language, "含单 IP 与安全前缀 CIDR 网段", "IPs and prefix-safe CIDRs")}</span>
-            </div>
-            <div className="lg-kpi-card">
-              <span className="lg-kpi-label">{text(language, "告警/封禁交叉命中", "Fleet Intel Hits")}</span>
-              <strong className="lg-kpi-value">{intelSummary?.recent_hits?.length ?? 0}</strong>
-              <span className="lg-kpi-sub">{text(language, "自动标记攻击源所属黑产场景", "Auto-tagged attacker scenarios")}</span>
-            </div>
-          </section>
-
-          <div className="lg-card">
-            <div className="lg-card-head">
-              <h3>{text(language, "AI 自动更新危险知识库 & 上游情报联动", "AI Threat Knowledge Base Auto-Enrichment")}</h3>
-              {isAdmin && (
-                <button
-                  type="button"
-                  className="lg-btn sm primary"
-                  disabled={Boolean(busyMsg)}
-                  onClick={() => void handleIntelAiRefresh()}
-                >
-                  <Sparkles size={13} /> {text(language, "AI 同步情报并更新危险知识库", "AI Sync & Enrich Threat KB")}
-                </button>
-              )}
-            </div>
-            <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
-              <div style={{ fontSize: 12.5, color: "var(--lg-muted)", lineHeight: 1.55 }}>
-                {text(
-                  language,
-                  "AI 管家会在定时巡检或您点击按钮时，自动同步 CrowdSec / Spamhaus / EmergingThreats，并结合全网真实拦截与高频探测特征提炼中文威胁知识库；底层自动豁免私网、Tailscale、SSH 与逃生 IP，绝不误伤管理通道。",
-                  "Automatically syncs external feeds and distills real fleet attack patterns into the Threat Knowledge Base while hard-vetoing private, Tailscale, SSH, and rescue IPs.",
-                )}
-              </div>
-              {intelAiResult && (
-                <div className="lg-notice success" style={{ fontSize: 12.5 }}>
-                  <strong>{intelAiResult.provider_used}：</strong> {intelAiResult.summary}
-                </div>
-              )}
-              {intelSummary?.kb_entries && intelSummary.kb_entries.length > 0 ? (
-                <div style={{ display: "grid", gap: 8 }}>
-                  {intelSummary.kb_entries.slice(0, 10).map((kb) => (
-                    <div
-                      key={kb.id}
-                      style={{
-                        border: "1px solid var(--lg-border-soft)",
-                        borderRadius: 10,
-                        padding: "10px 12px",
-                        background: "var(--lg-surface)",
-                        display: "grid",
-                        gap: 5,
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <SeverityBadge severity={kb.risk_level} language={language} />
-                          <strong style={{ fontSize: 13 }}>{kb.title}</strong>
-                          <span className="lg-badge unknown mono" style={{ fontSize: 10.5 }}>{kb.scenario || kb.category}</span>
+                {/* IP Lookup Card */}
+                <div className="lg-card">
+                  <div className="lg-card-head">
+                    <h3>{text(language, "IP 威胁极速查询", "IP Threat Lookup")}</h3>
+                    <small style={{ color: "var(--lg-muted)" }}>
+                      {text(language, "核查 IP 是否命中 CrowdSec / Spamhaus / 本地封禁", "Check against blocklists & fleet telemetry")}
+                    </small>
+                  </div>
+                  <div className="lg-card-body" style={{ gap: 10 }}>
+                    <form className="lg-inline-input-row" onSubmit={handleLookup}>
+                      <input
+                        className="lg-input mono"
+                        style={{ flex: 1, minWidth: 220 }}
+                        value={lookupIp}
+                        onChange={(e) => setLookupIp(e.target.value)}
+                        placeholder={text(language, "输入任意 IP，例如 198.51.100.42 或 100.64.0.10", "Enter IP to query...")}
+                      />
+                      <button className="lg-btn primary" type="submit" disabled={!lookupIp.trim()}>
+                        <Search size={14} /> {text(language, "查询情报", "Lookup")}
+                      </button>
+                    </form>
+                    {lookupResult && (
+                      <div className={`lg-notice ${lookupResult.matched ? "danger" : "success"}`} style={{ display: "grid", gap: 6 }}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <strong className="mono">{lookupResult.ip}</strong>
+                          {lookupResult.is_mesh_ip && <span className="lg-badge medium">Tailscale / Mesh IP</span>}
+                          {lookupResult.matched ? (
+                            <span className="lg-badge high">{text(language, `命中 ${lookupResult.intel_hits.length} 条威胁情报`, `${lookupResult.intel_hits.length} Matches`)}</span>
+                          ) : (
+                            <span className="lg-badge pass">{text(language, "情报库未命中", "Not Listed")}</span>
+                          )}
+                          <span className="lg-badge unknown">
+                            {text(
+                              language,
+                              `活跃封禁 ${lookupResult.active_blocks_count} · 关联告警 ${lookupResult.recent_findings_count}`,
+                              `Bans ${lookupResult.active_blocks_count} · Findings ${lookupResult.recent_findings_count}`,
+                            )}
+                          </span>
                         </div>
-                        <span style={{ fontSize: 11, color: "var(--lg-muted)" }}>{formatTime(kb.updated_at, language)}</span>
+                        <div style={{ fontSize: 13 }}>{lookupResult.plain_advice}</div>
+                        {lookupResult.intel_hits.map((h, i) => (
+                          <div className="lg-evidence-item" key={i} style={{ fontFamily: "inherit" }}>
+                            <strong>{h.feed_name}</strong> · {h.reason} ({h.scenario || h.provider_kind})
+                            {h.network_cidr ? ` [${h.network_cidr}]` : ""}
+                          </div>
+                        ))}
                       </div>
-                      <div style={{ fontSize: 12.5, lineHeight: 1.55 }}>{kb.summary_plain}</div>
-                      {kb.countermeasure && (
-                        <div style={{ fontSize: 12, color: "var(--lg-muted)" }}>
-                          <strong>{text(language, "建议处置：", "Countermeasure: ")}</strong>
-                          {kb.countermeasure}
+                    )}
+                  </div>
+                </div>
+
+                {/* Threat Intel Feeds Management (Add form collapsed by default) */}
+                <div className="lg-card">
+                  <div className="lg-card-head">
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <h3>{text(language, "情报源管理", "Threat Intel Feeds")}</h3>
+                      <span className="lg-badge unknown mono">{feeds.length}</span>
+                    </div>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        className={`lg-btn sm${showAddFeed ? "" : " primary"}`}
+                        onClick={() => setShowAddFeed((v) => !v)}
+                      >
+                        {showAddFeed ? <ChevronUp size={13} /> : <Plus size={13} />}
+                        {showAddFeed ? text(language, "收起表单", "Hide Form") : text(language, "添加情报源", "Add Feed")}
+                      </button>
+                    )}
+                  </div>
+
+                  {isAdmin && showAddFeed && (
+                    <form className="lg-ai-add-feed-panel" onSubmit={handleCreateFeed}>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        <span style={{ fontSize: 12, color: "var(--lg-muted)", fontWeight: 600 }}>
+                          {text(language, "快速模板：", "Presets:")}
+                        </span>
+                        {(intelSummary?.presets || []).map((p) => (
+                          <button
+                            key={p.key}
+                            type="button"
+                            className="lg-ai-preset-chip"
+                            onClick={() => applyFeedPreset(p)}
+                            title={p.description}
+                          >
+                            <Plus size={11} /> {p.name}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="lg-inline-input-row">
+                        <input
+                          className="lg-input"
+                          style={{ minWidth: 160 }}
+                          value={feedName}
+                          onChange={(e) => setFeedName(e.target.value)}
+                          placeholder={text(language, "情报源名称", "Feed name")}
+                          required
+                        />
+                        <select className="lg-select" value={feedKind} onChange={(e) => setFeedKind(e.target.value)}>
+                          <option value="crowdsec_lapi">CrowdSec LAPI (/v1/decisions)</option>
+                          <option value="spamhaus_drop">Spamhaus DROP (CIDR)</option>
+                          <option value="emerging_threats">EmergingThreats IP List</option>
+                          <option value="crowdsec_blocklist">CrowdSec / Custom HTTP List</option>
+                          <option value="manual">{text(language, "离线粘贴/JSON手工导入", "Manual / Inline JSON or IPs")}</option>
+                        </select>
+                        {feedKind !== "manual" && (
+                          <input
+                            className="lg-input mono"
+                            style={{ flex: 1, minWidth: 220 }}
+                            value={feedUrl}
+                            onChange={(e) => setFeedUrl(e.target.value)}
+                            placeholder="https://... 或 http://127.0.0.1:8080/v1/decisions"
+                            required
+                          />
+                        )}
+                        <input
+                          className="lg-input"
+                          type="password"
+                          style={{ width: 200 }}
+                          value={feedApiKey}
+                          onChange={(e) => setFeedApiKey(e.target.value)}
+                          placeholder={text(language, "可选：API Key / Token", "Optional API Key")}
+                        />
+                      </div>
+                      {feedKind !== "manual" && (
+                        <label style={{ fontSize: 12, color: "var(--lg-muted)", display: "flex", gap: 6, alignItems: "center" }}>
+                          <input
+                            type="checkbox"
+                            checked={feedAllowPrivate}
+                            onChange={(e) => setFeedAllowPrivate(e.target.checked)}
+                          />
+                          {text(
+                            language,
+                            "允许连接本机或局域网 CrowdSec LAPI（127.0.0.1 / 192.168.x.x，永久禁止云元数据 SSRF）",
+                            "Allow private/localhost CrowdSec LAPI (cloud metadata always blocked)",
+                          )}
+                        </label>
+                      )}
+                      {feedKind === "manual" && (
+                        <textarea
+                          className="lg-input mono"
+                          rows={4}
+                          value={feedInline}
+                          onChange={(e) => setFeedInline(e.target.value)}
+                          placeholder={text(language, "粘贴 CrowdSec JSON 数组或每行一个 IP / CIDR", "Paste CrowdSec JSON array or IP/CIDR lines...")}
+                        />
+                      )}
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button className="lg-btn sm primary" type="submit" disabled={Boolean(busyMsg)}>
+                          <Plus size={13} /> {text(language, "保存情报源", "Save Feed")}
+                        </button>
+                        <button type="button" className="lg-btn sm" onClick={() => setShowAddFeed(false)}>
+                          {text(language, "取消", "Cancel")}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  <div className="lg-card-body" style={{ padding: feeds.length ? 0 : "16px" }}>
+                    {feeds.length === 0 ? (
+                      <div className="lg-notice">{text(language, "尚未配置威胁情报源，可点击上方模板快速添加。", "No feeds configured yet.")}</div>
+                    ) : (
+                      <div className="lg-table-wrap">
+                        <table className="lg-table">
+                          <thead>
+                            <tr>
+                              <th>{text(language, "名称与类型", "Feed")}</th>
+                              <th>{text(language, "指标数", "Indicators")}</th>
+                              <th>{text(language, "同步状态", "Status")}</th>
+                              <th>{text(language, "最后同步", "Last Sync")}</th>
+                              {isAdmin && <th>{text(language, "操作", "Actions")}</th>}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {feeds.map((f) => (
+                              <tr key={f.id}>
+                                <td>
+                                  <div><strong>{f.name}</strong></div>
+                                  <small className="mono" style={{ color: "var(--lg-muted)" }}>
+                                    {f.provider_kind} {f.url ? `· ${f.url}` : ""}
+                                  </small>
+                                </td>
+                                <td className="mono">{f.indicator_count}</td>
+                                <td>
+                                  <span className={`lg-badge ${f.last_status === "error" ? "high" : f.last_status === "synced" ? "pass" : "medium"}`}>
+                                    {f.last_status}
+                                  </span>
+                                  {f.last_error && <div style={{ fontSize: 11.5, color: "var(--lg-danger)", marginTop: 2 }}>{f.last_error}</div>}
+                                </td>
+                                <td className="mono" style={{ whiteSpace: "nowrap" }}>{f.last_sync_at ? formatTime(f.last_sync_at, language) : "-"}</td>
+                                {isAdmin && (
+                                  <td>
+                                    <div style={{ display: "flex", gap: 6, flexWrap: "nowrap" }}>
+                                      {f.provider_kind === "ai_butler_kb" ? (
+                                        <button
+                                          type="button"
+                                          className="lg-btn sm"
+                                          disabled={Boolean(busyMsg)}
+                                          onClick={() => void handleIntelAiRefresh()}
+                                        >
+                                          <Sparkles size={12} /> {text(language, "AI 更新", "AI Refresh")}
+                                        </button>
+                                      ) : f.provider_kind !== "manual" ? (
+                                        <button type="button" className="lg-btn sm" onClick={() => void handleSyncFeed(f.id)}>
+                                          <RefreshCw size={12} /> {text(language, "同步", "Sync")}
+                                        </button>
+                                      ) : null}
+                                      <button
+                                        type="button"
+                                        className="lg-btn sm danger"
+                                        onClick={() => void deleteIntelFeedV2(f.id).then(loadAll)}
+                                      >
+                                        <Trash2 size={12} />
+                                      </button>
+                                    </div>
+                                  </td>
+                                )}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* TAB 4: Tailscale Anti-Lateral & Anti-Lockout Defense */}
+            {tab === "tailscale" && (
+              <>
+                <section className="lg-kpi-grid">
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "防失联受保护节点", "Protected Nodes")}</span>
+                    <strong className="lg-kpi-value">{antiLockoutNodes.length}</strong>
+                    <span className="lg-kpi-sub">{text(language, "SSH/网关/面板IP硬编码豁免", "Hardcoded SSH & panel veto")}</span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "主动自动拦截", "Active Firewall")}</span>
+                    <strong className="lg-kpi-value">{`${activeDefenseNodes} / ${antiLockoutNodes.length}`}</strong>
+                    <span className="lg-kpi-sub">{text(language, "nftables / iptables 防火墙联动", "Kernel firewall defense")}</span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "组网防连锁体检", "Mesh Checks Pass")}</span>
+                    <strong className="lg-kpi-value">{meshChecks.length ? `${passMeshChecks} / ${meshChecks.length}` : "-"}</strong>
+                    <span className="lg-kpi-sub">{text(language, "SCA-016..018 组网隔离基线", "SCA-016..018 benchmarks")}</span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "横向探测告警", "Lateral Alerts")}</span>
+                    <strong
+                      className="lg-kpi-value"
+                      style={{ color: meshFindingsCount > 0 ? "var(--lg-danger)" : "var(--lg-ok)" }}
+                    >
+                      {meshFindingsCount}
+                    </strong>
+                    <span className="lg-kpi-sub">
+                      {meshFindingsCount > 0
+                        ? text(language, "需核查跨组网敏感端口访问", "Review lateral mesh traffic")
+                        : text(language, "当前无跨组网横向探测", "No lateral probing detected")}
+                    </span>
+                  </div>
+                </section>
+
+                {/* AI Live Mesh Audit Hero */}
+                <div className="lg-card">
+                  <div className="lg-card-head">
+                    <div>
+                      <h3>{text(language, "AI 现场深度体检：Tailscale 防连锁 & 防失联底线", "AI Live Tailscale & Anti-Lockout Audit")}</h3>
+                      <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
+                        {text(
+                          language,
+                          "直连在线节点实时核查 tailscale status 拓扑、ip_forward、暴露端口与 SSH 公钥备份，生成定制防连锁 ACL",
+                          "Inspects live Tailscale topology, ip_forward, exposed ports & SSH keys to craft tailored ACLs",
+                        )}
+                      </small>
+                    </div>
+                    {canOperate && (
+                      <button
+                        type="button"
+                        className="lg-btn sm primary"
+                        disabled={Boolean(busyMsg)}
+                        onClick={() => void handleMeshAiAudit()}
+                      >
+                        <Sparkles size={13} /> {text(language, "AI 现场深度体检", "Run Live AI Audit")}
+                      </button>
+                    )}
+                  </div>
+                  {meshAiResult && (
+                    <div className="lg-card-body" style={{ gap: 12 }}>
+                      <div className="lg-ai-audit-banner">
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <SeverityBadge severity={meshAiResult.risk_level} language={language} />
+                          <strong>{meshAiResult.provider_used}</strong>
+                          <span style={{ color: "var(--lg-muted)" }}>
+                            · {text(language, `已现场核查 ${meshAiResult.audited_nodes} 台在线节点`, `Audited ${meshAiResult.audited_nodes} online nodes`)}
+                          </span>
+                        </span>
+                        <span style={{ fontSize: 11.5, color: "var(--lg-muted)" }}>
+                          {formatTime(meshAiResult.audited_at, language)}
+                        </span>
+                      </div>
+                      <div className="lg-ai-report-summary">
+                        <RichMarkdown content={meshAiResult.report_markdown} language={language} />
+                      </div>
+                      {meshAiResult.proposals && meshAiResult.proposals.length > 0 && (
+                        <div style={{ display: "grid", gap: 8 }}>
+                          <strong style={{ fontSize: 13 }}>
+                            {text(language, "防连锁加固提案（需您确认后执行）", "Mesh Hardening Proposals (Approval Required)")}
+                          </strong>
+                          {meshAiResult.proposals.map((p) => (
+                            <AiButlerProposalCard
+                              key={p.id}
+                              proposal={p}
+                              language={language}
+                              canOperate={canOperate}
+                              onUpdated={() => {
+                                void loadAll();
+                                onDataChanged?.();
+                                void fetchBotProposalsV2({ status: "all", limit: 40 })
+                                  .then((res) => {
+                                    const byId = new Map((res.items || []).map((item) => [item.id, item]));
+                                    setMeshAiResult((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            proposals: (prev.proposals || []).map((old) => byId.get(old.id) ?? old),
+                                          }
+                                        : prev,
+                                    );
+                                  })
+                                  .catch(() => {});
+                              }}
+                            />
+                          ))}
                         </div>
                       )}
                     </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="lg-notice">{text(language, "点击右上角「AI 同步情报并更新危险知识库」，立即生成贴合您全网环境的威胁知识库。", "Click 'AI Sync & Enrich Threat KB' to initialize the AI Threat Knowledge Base.")}</div>
-              )}
-            </div>
-          </div>
-
-          <div className="lg-card">
-            <div className="lg-card-head">
-              <h3>{text(language, "一键查 IP：它是不是 CrowdSec 已知坏人？", "IP Threat Intel Lookup")}</h3>
-            </div>
-            <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
-              <form className="lg-filter-bar" onSubmit={handleLookup}>
-                <input
-                  className="lg-input mono"
-                  style={{ flex: 1, minWidth: 220 }}
-                  value={lookupIp}
-                  onChange={(e) => setLookupIp(e.target.value)}
-                  placeholder={text(language, "输入任意可疑 IP，例如 198.51.100.42 或 100.64.0.10", "Enter IP to query...")}
-                />
-                <button className="lg-btn primary" type="submit">
-                  <Search size={14} /> {text(language, "查询情报", "Lookup IP")}
-                </button>
-              </form>
-              {lookupResult && (
-                <div className={`lg-notice ${lookupResult.matched ? "danger" : "success"}`} style={{ display: "grid", gap: 6 }}>
-                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    <strong className="mono">{lookupResult.ip}</strong>
-                    {lookupResult.is_mesh_ip && <span className="lg-badge medium">Tailscale / Mesh IP</span>}
-                    {lookupResult.matched ? (
-                      <span className="lg-badge high">{text(language, `命中 ${lookupResult.intel_hits.length} 条威胁情报`, `${lookupResult.intel_hits.length} Intel Matches`)}</span>
-                    ) : (
-                      <span className="lg-badge low">{text(language, "情报库未命中", "Not in blocklists")}</span>
-                    )}
-                    <span className="lg-badge">{text(language, `活跃封禁 ${lookupResult.active_blocks_count} · 关联告警 ${lookupResult.recent_findings_count}`, `Bans ${lookupResult.active_blocks_count} · Findings ${lookupResult.recent_findings_count}`)}</span>
-                  </div>
-                  <div style={{ fontSize: 13 }}>{lookupResult.plain_advice}</div>
-                  {lookupResult.intel_hits.map((h, i) => (
-                    <div className="lg-evidence-item" key={i} style={{ fontFamily: "inherit" }}>
-                      <strong>{h.feed_name}</strong> · {h.reason} ({h.scenario || h.provider_kind})
-                      {h.network_cidr ? ` [${h.network_cidr}]` : ""}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {isAdmin && (
-            <div className="lg-card">
-              <div className="lg-card-head">
-                <h3>{text(language, "添加 / 一键套用 CrowdSec 与上游威胁情报源", "Add / Preset Threat Intel Feeds")}</h3>
-              </div>
-              <form className="lg-card-body" style={{ display: "grid", gap: 10 }} onSubmit={handleCreateFeed}>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {(intelSummary?.presets || []).map((p) => (
-                    <button
-                      key={p.key}
-                      type="button"
-                      className="lg-btn sm"
-                      onClick={() => applyFeedPreset(p)}
-                      title={p.description}
-                    >
-                      <Plus size={12} /> {p.name}
-                    </button>
-                  ))}
-                </div>
-                <div className="lg-filter-bar">
-                  <input
-                    className="lg-input"
-                    value={feedName}
-                    onChange={(e) => setFeedName(e.target.value)}
-                    placeholder={text(language, "情报源名称", "Feed name")}
-                    required
-                  />
-                  <select className="lg-select" value={feedKind} onChange={(e) => setFeedKind(e.target.value)}>
-                    <option value="crowdsec_lapi">CrowdSec LAPI (/v1/decisions)</option>
-                    <option value="spamhaus_drop">Spamhaus DROP (CIDR)</option>
-                    <option value="emerging_threats">EmergingThreats IP List</option>
-                    <option value="crowdsec_blocklist">CrowdSec / Custom HTTP List</option>
-                    <option value="manual">{text(language, "离线粘贴/JSON手工导入", "Manual / Inline JSON or IPs")}</option>
-                  </select>
-                  {feedKind !== "manual" && (
-                    <input
-                      className="lg-input mono"
-                      style={{ flex: 1, minWidth: 240 }}
-                      value={feedUrl}
-                      onChange={(e) => setFeedUrl(e.target.value)}
-                      placeholder="https://... 或 http://127.0.0.1:8080/v1/decisions"
-                      required
-                    />
                   )}
-                  <input
-                    className="lg-input"
-                    type="password"
-                    value={feedApiKey}
-                    onChange={(e) => setFeedApiKey(e.target.value)}
-                    placeholder={text(language, "可选：CrowdSec Bouncer Key / Token", "Optional API Key")}
-                  />
                 </div>
-                {feedKind !== "manual" && (
-                  <label style={{ fontSize: 12.5, display: "flex", gap: 6, alignItems: "center" }}>
-                    <input
-                      type="checkbox"
-                      checked={feedAllowPrivate}
-                      onChange={(e) => setFeedAllowPrivate(e.target.checked)}
-                    />
-                    {text(
-                      language,
-                      "允许连接本机或局域网 CrowdSec LAPI（例如 127.0.0.1 / 192.168.x.x，仍永久禁止云厂商元数据 SSRF）",
-                      "Allow private/localhost CrowdSec LAPI (cloud metadata always blocked)",
-                    )}
-                  </label>
-                )}
-                {feedKind === "manual" && (
-                  <textarea
-                    className="lg-input mono"
-                    rows={4}
-                    value={feedInline}
-                    onChange={(e) => setFeedInline(e.target.value)}
-                    placeholder={text(language, "可直接粘贴 CrowdSec /v1/decisions JSON 数组，或每行一个 IP / CIDR / Spamhaus DROP 行", "Paste CrowdSec JSON array or IP/CIDR lines...")}
-                  />
-                )}
-                <div>
-                  <button className="lg-btn primary" type="submit" disabled={Boolean(busyMsg)}>
-                    <Plus size={14} /> {text(language, "保存情报源", "Save Intel Feed")}
-                  </button>
-                </div>
-              </form>
-            </div>
-          )}
 
-          <div className="lg-card">
-            <div className="lg-card-head">
-              <h3>{text(language, "已配置情报源列表", "Configured Threat Intel Feeds")}</h3>
-            </div>
-            <div className="lg-card-body">
-              {feeds.length === 0 ? (
-                <div className="lg-notice">{text(language, "尚未配置威胁情报源，可点击上方模板一键添加 CrowdSec 或公开情报源。", "No feeds configured yet.")}</div>
-              ) : (
-                <div className="lg-table-wrap">
-                  <table className="lg-table">
-                    <thead>
-                      <tr>
-                        <th>{text(language, "名称与类型", "Feed")}</th>
-                        <th>{text(language, "指标数", "Indicators")}</th>
-                        <th>{text(language, "同步状态", "Status")}</th>
-                        <th>{text(language, "最后同步", "Last Sync")}</th>
-                        {isAdmin && <th>{text(language, "操作", "Actions")}</th>}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {feeds.map((f) => (
-                        <tr key={f.id}>
-                          <td>
-                            <div><strong>{f.name}</strong></div>
-                            <small className="mono" style={{ color: "var(--lg-muted)" }}>
-                              {f.provider_kind} {f.url ? `· ${f.url}` : ""}
-                            </small>
-                          </td>
-                          <td className="mono">{f.indicator_count}</td>
-                          <td>
-                            <span className={`lg-badge ${f.last_status === "error" ? "high" : f.last_status === "synced" ? "low" : "medium"}`}>
-                              {f.last_status}
-                            </span>
-                            {f.last_error && <div style={{ fontSize: 11.5, color: "var(--lg-danger)" }}>{f.last_error}</div>}
-                          </td>
-                          <td className="mono">{f.last_sync_at ? formatTime(f.last_sync_at, language) : "-"}</td>
-                          {isAdmin && (
-                            <td>
-                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                                {f.provider_kind === "ai_butler_kb" ? (
-                                  <button
-                                    type="button"
-                                    className="lg-btn sm"
-                                    disabled={Boolean(busyMsg)}
-                                    onClick={() => void handleIntelAiRefresh()}
-                                  >
-                                    <Sparkles size={12} /> {text(language, "AI 更新", "AI Refresh")}
-                                  </button>
-                                ) : f.provider_kind !== "manual" ? (
-                                  <button type="button" className="lg-btn sm" onClick={() => void handleSyncFeed(f.id)}>
-                                    <RefreshCw size={12} /> {text(language, "立即同步", "Sync")}
-                                  </button>
-                                ) : null}
-                                <button
-                                  type="button"
-                                  className="lg-btn sm danger"
-                                  onClick={() => void deleteIntelFeedV2(f.id).then(loadAll)}
-                                >
-                                  <Trash2 size={12} /> {text(language, "删除", "Delete")}
-                                </button>
-                              </div>
-                            </td>
-                          )}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {tab === "tailscale" && (
-        <div className="lg-stack">
-          <div className="lg-card">
-            <div className="lg-card-head">
-              <h3>{text(language, "AI 现场深度体检：Tailscale 防连锁 & 防失联底线", "AI Live Tailscale & Anti-Lockout Deep Audit")}</h3>
-              {canOperate && (
-                <button
-                  type="button"
-                  className="lg-btn sm primary"
-                  disabled={Boolean(busyMsg)}
-                  onClick={() => void handleMeshAiAudit()}
-                >
-                  <Sparkles size={13} /> {text(language, "AI 现场深度体检并生成定制 ACL", "Run Live AI Mesh Audit")}
-                </button>
-              )}
-            </div>
-            <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
-              <div style={{ fontSize: 12.5, color: "var(--lg-muted)", lineHeight: 1.55 }}>
-                {text(
-                  language,
-                  "直连各在线节点实时采集 tailscale status 拓扑、ip_forward、暴露在 0.0.0.0/tailscale0 的敏感端口、活跃 SSH 会话与非 root 公钥备份情况，由 AI 评估防失联底线并生成贴合您真实节点的 Tailscale ACL；涉及断网/隔离的 L2 动作会生成待拍板提案交由您最终确认。",
-                  "Collects live Tailscale topology, ip_forward, mesh-exposed ports, active SSH sessions, and non-root key readiness across online nodes to generate tailored ACLs and safe L2 proposals.",
-                )}
-              </div>
-              {meshAiResult && (
-                <div style={{ display: "grid", gap: 10 }}>
-                  <div className="lg-notice info" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                      <SeverityBadge severity={meshAiResult.risk_level} language={language} />
-                      <strong>{meshAiResult.provider_used}</strong> · {text(language, `已现场核查 ${meshAiResult.audited_nodes} 台在线节点`, `Audited ${meshAiResult.audited_nodes} online nodes`)}
+                {/* Anti-Lockout Shield Table */}
+                <div className="lg-card">
+                  <div className="lg-card-head">
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <ShieldCheck size={16} style={{ color: "var(--lg-ok)" }} />
+                      <h3>{text(language, "防失联底线实时状态", "Anti-Lockout Shield Status")}</h3>
+                    </div>
+                    <span className="lg-badge pass">
+                      {text(language, "在线 SSH · 面板 IP · 网关 · 逃生 IP 永久免封", "SSH / Panel / Gateway / Rescue Hard-Vetoed")}
                     </span>
-                    <span style={{ fontSize: 11.5 }}>{formatTime(meshAiResult.audited_at, language)}</span>
                   </div>
-                  <div
-                    style={{
-                      border: "1px solid var(--lg-border-soft)",
-                      borderRadius: 10,
-                      padding: "12px 14px",
-                      background: "var(--lg-surface)",
-                      whiteSpace: "pre-wrap",
-                      fontSize: 13,
-                      lineHeight: 1.65,
-                    }}
-                  >
-                    {meshAiResult.report_markdown}
+                  <div className="lg-card-body" style={{ padding: antiLockoutNodes.length ? 0 : "16px" }}>
+                    {!antiLockoutNodes.length ? (
+                      <div className="lg-notice">{text(language, "暂无在线节点上报防失联快照。", "No nodes registered yet.")}</div>
+                    ) : (
+                      <div className="lg-table-wrap">
+                        <table className="lg-table">
+                          <thead>
+                            <tr>
+                              <th>{text(language, "节点", "Node")}</th>
+                              <th>{text(language, "防火墙防御", "Firewall")}</th>
+                              <th>{text(language, "SSH 端口 & 在线对端", "SSH Ports & Active Peers")}</th>
+                              <th>{text(language, "受保护入口数", "Protected Entries")}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {antiLockoutNodes.map((n) => (
+                              <tr key={n.node_id}>
+                                <td><strong>{n.node_name}</strong></td>
+                                <td>
+                                  <span className={`lg-badge ${n.active_response_enabled ? "pass" : "medium"}`}>
+                                    {n.active_response_enabled ? `${n.firewall_backend} 自动拦截` : "仅观察"}
+                                  </span>
+                                </td>
+                                <td className="mono" style={{ fontSize: 12 }}>
+                                  <span>{text(language, "端口: ", "Ports: ")}{(n.anti_lockout?.ssh_listen_ports || [22]).join(", ")}</span>
+                                  <br />
+                                  <span style={{ color: "var(--lg-muted)" }}>
+                                    {text(language, "活跃SSH: ", "SSH: ")}
+                                    {n.anti_lockout?.active_ssh_peers?.length
+                                      ? n.anti_lockout.active_ssh_peers.join(", ")
+                                      : text(language, "无活跃会话", "None")}
+                                  </span>
+                                </td>
+                                <td className="mono">
+                                  <strong>{n.anti_lockout?.protected_count ?? n.rescue_ips.length}</strong>
+                                  {n.rescue_ips.length ? (
+                                    <span style={{ color: "var(--lg-muted)", marginLeft: 6, fontSize: 11.5 }}>
+                                      ({text(language, "逃生 ", "Rescue ")}{n.rescue_ips.join(", ")})
+                                    </span>
+                                  ) : null}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </div>
-                  {meshAiResult.proposals && meshAiResult.proposals.length > 0 && (
-                    <div style={{ display: "grid", gap: 8 }}>
-                      <strong style={{ fontSize: 13 }}>
-                        {text(language, "高危/防连锁加固提案（需您确认后执行）：", "High-Risk Mesh Hardening Proposals (Approval Required):")}
-                      </strong>
-                      {meshAiResult.proposals.map((p) => (
-                        <AiButlerProposalCard
-                          key={p.id}
-                          proposal={p}
-                          language={language}
-                          canOperate={canOperate}
-                          onUpdated={() => {
-                            void loadAll();
-                            void fetchBotProposalsV2({ status: "all", limit: 40 })
-                              .then((res) => {
-                                const byId = new Map((res.items || []).map((item) => [item.id, item]));
-                                setMeshAiResult((prev) =>
-                                  prev
-                                    ? {
-                                        ...prev,
-                                        proposals: (prev.proposals || []).map((old) => byId.get(old.id) ?? old),
-                                      }
-                                    : prev,
-                                );
-                              })
-                              .catch(() => {});
-                          }}
-                        />
-                      ))}
+                </div>
+
+                {/* Mesh Lateral Defense Checks */}
+                <div className="lg-card">
+                  <div className="lg-card-head">
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <Waypoints size={16} style={{ color: "var(--lg-accent)" }} />
+                      <h3>{text(language, "Tailscale 组网横向威胁体检", "Tailscale Lateral Defense Checks")}</h3>
                     </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
+                    <span className="lg-badge unknown mono">MESH-001..003 · SCA-016..018</span>
+                  </div>
+                  <div className="lg-card-body" style={{ gap: 12 }}>
+                    {meshFindingsCount > 0 ? (
+                      <div className="lg-notice danger">
+                        <strong>{text(language, `发现 ${meshFindingsCount} 条 Tailscale/组网横向告警：`, `${meshFindingsCount} Mesh Findings:`)}</strong>
+                        <ul style={{ margin: "6px 0 0 18px" }}>
+                          {(meshSummary?.mesh_findings ?? []).slice(0, 8).map((f) => (
+                            <li key={f.id}>
+                              [{f.node_name}] {f.rule_id} - {f.title} ({f.subject})
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : (
+                      <div className="lg-notice success" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <ShieldCheck size={15} />
+                        <span>{text(language, "当前未检测到跨 Tailscale / Mesh 组网的横向扫描或内网爆破信号。", "No mesh lateral probing alerts detected.")}</span>
+                      </div>
+                    )}
 
-          <div className="lg-card">
-            <div className="lg-card-head">
-              <h3>{text(language, "防失联底线保护实时状态（绝对不会把你自己的管理入口锁死）", "Anti-Lockout Shield Status")}</h3>
-              <ShieldCheck size={18} />
-            </div>
-            <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
-              <div className="lg-notice success">
-                {text(
-                  language,
-                  "LiteGuard 在主动防御与远程下发封禁命令最底层写死了防失联白名单校验：当前在线 SSH 来源 IP、管理面板主机 IP、服务器默认网关、回环地址以及您保存的逃生 IP/白名单网段，任何情况下均无法被自动封禁或远程拉黑。",
-                  "Active response and remote commands enforce a hard anti-lockout veto across active SSH peer IPs, Panel control IP, default gateway, loopback, and configured rescue/whitelist CIDRs.",
-                )}
-              </div>
-              {!meshSummary?.anti_lockout_nodes?.length ? (
-                <div className="lg-notice">{text(language, "暂无在线节点上报防失联快照。", "No nodes registered yet.")}</div>
-              ) : (
-                <div className="lg-table-wrap">
-                  <table className="lg-table">
-                    <thead>
-                      <tr>
-                        <th>{text(language, "节点", "Node")}</th>
-                        <th>{text(language, "防火墙防御", "Firewall")}</th>
-                        <th>{text(language, "已识别 SSH 端口 & 在线对端", "SSH Ports & Active Peers")}</th>
-                        <th>{text(language, "逃生/受保护总条数", "Protected Entries")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {meshSummary.anti_lockout_nodes.map((n) => (
-                        <tr key={n.node_id}>
-                          <td><strong>{n.node_name}</strong></td>
-                          <td>
-                            <span className={`lg-badge ${n.active_response_enabled ? "low" : "medium"}`}>
-                              {n.active_response_enabled ? `${n.firewall_backend} 自动拦截` : "仅观察"}
-                            </span>
-                          </td>
-                          <td className="mono" style={{ fontSize: 12 }}>
-                            {text(language, "端口: ", "Ports: ")}
-                            {(n.anti_lockout?.ssh_listen_ports || [22]).join(", ")}
-                            <br />
-                            {text(language, "活跃SSH: ", "Active SSH: ")}
-                            {n.anti_lockout?.active_ssh_peers?.length
-                              ? n.anti_lockout.active_ssh_peers.join(", ")
-                              : text(language, "当前无或未上报", "None observed")}
-                          </td>
-                          <td className="mono">
-                            {n.anti_lockout?.protected_count ?? n.rescue_ips.length}
-                            {n.rescue_ips.length ? ` (${text(language, "逃生IP ", "Rescue ")}${n.rescue_ips.join(", ")})` : ""}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                    {meshChecks.length > 0 ? (
+                      <div className="lg-table-wrap">
+                        <table className="lg-table">
+                          <thead>
+                            <tr>
+                              <th>{text(language, "节点", "Node")}</th>
+                              <th>{text(language, "检查项", "Check")}</th>
+                              <th>{text(language, "状态", "Status")}</th>
+                              <th>{text(language, "详情与建议", "Details")}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {meshChecks.map((c) => (
+                              <tr key={`${c.node_id}-${c.check_id}`}>
+                                <td><strong>{c.node_name}</strong></td>
+                                <td className="mono">{c.check_id} · {c.title}</td>
+                                <td>
+                                  <span className={`lg-badge ${c.status === "pass" ? "pass" : c.status === "fail" ? "high" : "medium"}`}>
+                                    {c.status === "pass" ? text(language, "安全", "Pass") : c.status === "fail" ? text(language, "有风险", "Fail") : c.status}
+                                  </span>
+                                </td>
+                                <td style={{ fontSize: 12.5 }}>
+                                  <div>{c.evidence_summary}</div>
+                                  {c.status === "fail" && <div style={{ color: "var(--lg-muted)", marginTop: 4 }}>{c.remediation}</div>}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <div className="lg-notice">{text(language, "节点执行下一轮安全检查后，此处会显示 SCA-016..018 组网防连锁评估结果。", "SCA-016..018 checks will appear after the next scan.")}</div>
+                    )}
+                  </div>
                 </div>
-              )}
-            </div>
-          </div>
 
-          <div className="lg-card">
-            <div className="lg-card-head">
-              <h3>{text(language, "Tailscale / Mesh 组网横向威胁检测 (MESH-001..003 & SCA-016..018)", "Tailscale Lateral Defense & Checks")}</h3>
-              <ShieldAlert size={18} />
-            </div>
-            <div className="lg-card-body" style={{ display: "grid", gap: 12 }}>
-              <div style={{ fontSize: 13 }}>
-                {text(
-                  language,
-                  "当公网 VPS 与家里 NAS/内网机器同处一个 Tailscale 网段 (100.64.0.0/10) 时，若 VPS 被攻破可能被当成跳板扫描群晖 (5000/5001)、SMB (445)、NFS (2049) 或 Docker API (2375)。LiteGuard 会持续监测跨组网横向探测、暴露端口及组网路由转发状态。",
-                  "Detects outbound SYN_SENT lateral probing toward NAS/SMB/Docker ports over 100.64.0.0/10, mesh-exposed sensitive services, and unsafe ip_forward subnet routing.",
-                )}
-              </div>
-              {meshSummary?.mesh_sca_checks?.length ? (
-                <div className="lg-table-wrap">
-                  <table className="lg-table">
-                    <thead>
-                      <tr>
-                        <th>{text(language, "节点", "Node")}</th>
-                        <th>{text(language, "检查项", "Check")}</th>
-                        <th>{text(language, "状态", "Status")}</th>
-                        <th>{text(language, "人话详情与建议", "Details")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {meshSummary.mesh_sca_checks.map((c) => (
-                        <tr key={`${c.node_id}-${c.check_id}`}>
-                          <td>{c.node_name}</td>
-                          <td className="mono">{c.check_id} · {c.title}</td>
-                          <td>
-                            <span className={`lg-badge ${c.status === "pass" ? "low" : c.status === "fail" ? "high" : "medium"}`}>
-                              {c.status === "pass" ? text(language, "安全", "Pass") : c.status === "fail" ? text(language, "有风险", "Fail") : c.status}
-                            </span>
-                          </td>
-                          <td style={{ fontSize: 12.5 }}>
-                            <div>{c.evidence_summary}</div>
-                            {c.status === "fail" && <div style={{ color: "var(--lg-muted)", marginTop: 4 }}>{c.remediation}</div>}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                {/* Tailscale ACL Policy Card */}
+                <div className="lg-card">
+                  <div className="lg-card-head">
+                    <div>
+                      <h3>{text(language, "Tailscale 防连锁隔离 ACL 策略", "Tailscale Anti-Lateral ACL Policy")}</h3>
+                      <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
+                        {text(language, "防止公网 VPS 失陷后横向扫描家里 NAS / SMB / Docker 端口", "Prevents compromised edge VPS nodes from probing home NAS/SMB/Docker")}
+                      </small>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <button
+                        type="button"
+                        className="lg-btn sm"
+                        onClick={() => setShowAclJson((v) => !v)}
+                      >
+                        {showAclJson ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        {showAclJson ? text(language, "收起 JSON", "Collapse") : text(language, "展开完整 ACL", "Expand ACL")}
+                      </button>
+                      <button type="button" className="lg-btn sm primary" onClick={() => void copyTailscaleAcl()}>
+                        {copiedAcl ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedAcl ? text(language, "已复制", "Copied") : text(language, "复制 ACL", "Copy ACL")}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="lg-card-body" style={{ padding: 12 }}>
+                    <pre className={`lg-ai-acl-pre mono${showAclJson ? " expanded" : ""}`}>
+                      {aclText}
+                    </pre>
+                  </div>
                 </div>
-              ) : (
-                <div className="lg-notice">{text(language, "节点执行下一轮安全检查后，此处会显示 SCA-016 / SCA-017 / SCA-018 组网防连锁评估结果。", "SCA-016..018 checks will appear after the next node scan.")}</div>
-              )}
-
-              {meshSummary?.mesh_findings?.length ? (
-                <div className="lg-notice danger">
-                  <strong>{text(language, `发现 ${meshSummary.mesh_findings.length} 条 Tailscale/组网横向告警：`, `${meshSummary.mesh_findings.length} Mesh Findings:`)}</strong>
-                  <ul style={{ margin: "6px 0 0 18px" }}>
-                    {meshSummary.mesh_findings.slice(0, 8).map((f) => (
-                      <li key={f.id}>
-                        [{f.node_name}] {f.rule_id} - {f.title} ({f.subject})
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : (
-                <div className="lg-notice success">
-                  <Shield size={14} style={{ marginRight: 6 }} />
-                  {text(language, "当前未检测到跨 Tailscale / Mesh 组网的横向扫描或内网爆破信号。", "No mesh lateral probing alerts detected.")}
-                </div>
-              )}
-
-              <div style={{ borderTop: "1px solid var(--lg-border)", paddingTop: 10 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <strong style={{ fontSize: 13 }}>
-                    {text(language, "【新手推荐】一键复制 Tailscale 防连锁隔离 ACL（彻底防止 VPS 失陷波及家里 NAS）", "Recommended Tailscale Anti-Lateral ACL Template")}
-                  </strong>
-                  <button type="button" className="lg-btn sm primary" onClick={() => void copyTailscaleAcl()}>
-                    {copiedAcl ? <Check size={13} /> : <Copy size={13} />}
-                    {copiedAcl ? text(language, "已复制 ACL", "Copied") : text(language, "复制 ACL 策略", "Copy ACL JSON")}
-                  </button>
-                </div>
-                <pre
-                  className="mono"
-                  style={{
-                    marginTop: 8,
-                    padding: 12,
-                    borderRadius: 8,
-                    background: "var(--lg-surface-2)",
-                    fontSize: 12,
-                    overflowX: "auto",
-                  }}
-                >
-                  {meshAiResult?.tailscale_acl_json || meshSummary?.tailscale_acl_template || "{}"}
-                </pre>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+              </>
+            )}
           </div>
         </div>
       )}

@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Activity,
   Bot,
   Brain,
   Check,
@@ -9,29 +10,37 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  ClipboardCheck,
   Clock,
+  Copy,
+  Database,
+  Filter,
   GripHorizontal,
   Loader2,
   Lock,
   Maximize2,
+  MessageSquare,
   MessageSquarePlus,
   Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
+  Radio,
   RefreshCw,
   RotateCcw,
   Send,
   Server,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
   Trash2,
+  Wrench,
   X,
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { text } from "@/components/ConsoleCommon";
+import { copyTextToClipboard, text } from "@/components/ConsoleCommon";
 import { emitToast } from "@/components/EmergencyAlertsCenter";
 import {
   approveBotProposalV2,
@@ -65,98 +74,228 @@ import type {
 } from "@/types";
 
 function renderInlineMarkdown(textStr: string): React.ReactNode {
-  const parts = textStr.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const parts = textStr.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g);
   return parts.map((p, i) => {
     if (p.startsWith("**") && p.endsWith("**") && p.length > 4) {
-      return <strong key={i} style={{ fontWeight: 650, color: "var(--lg-text)" }}>{p.slice(2, -2)}</strong>;
+      return (
+        <strong key={i} className="lg-md-strong">
+          {p.slice(2, -2)}
+        </strong>
+      );
     }
     if (p.startsWith("`") && p.endsWith("`") && p.length > 2) {
       return (
-        <code
-          key={i}
-          className="mono"
-          style={{
-            background: "var(--lg-surface-2, rgba(148,163,184,0.16))",
-            border: "1px solid var(--lg-border-soft)",
-            padding: "1px 5px",
-            borderRadius: 5,
-            fontSize: "0.88em",
-          }}
-        >
+        <code key={i} className="lg-md-code mono">
           {p.slice(1, -1)}
         </code>
+      );
+    }
+    const linkMatch = p.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
+    if (linkMatch) {
+      return (
+        <a
+          key={i}
+          href={linkMatch[2]}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="lg-md-link"
+        >
+          {linkMatch[1]}
+        </a>
       );
     }
     return <span key={i}>{p}</span>;
   });
 }
 
-function renderFormattedReply(content: string): React.ReactNode {
-  const lines = content.split("\n");
+function CodeBlock({ lang, code, language = "zh" }: { lang: string; code: string; language?: Language }) {
+  const [copied, setCopied] = useState(false);
   return (
-    <div style={{ display: "grid", gap: 6, lineHeight: 1.65, fontSize: 13.5, wordBreak: "break-word" }}>
-      {lines.map((line, idx) => {
-        const trimmed = line.trim();
-        if (!trimmed) return <div key={idx} style={{ height: 3 }} />;
-        if (/^-{3,}$/.test(trimmed)) {
-          return <hr key={idx} style={{ border: "none", borderTop: "1px solid var(--lg-border-soft)", margin: "4px 0" }} />;
-        }
-        if (trimmed.startsWith("### ")) {
-          return (
-            <div key={idx} style={{ fontSize: 13.5, fontWeight: 700, marginTop: 4, color: "var(--lg-text)" }}>
-              {renderInlineMarkdown(trimmed.slice(4))}
-            </div>
-          );
-        }
-        if (trimmed.startsWith("## ") || trimmed.startsWith("# ")) {
-          const body = trimmed.replace(/^#+\s+/, "");
-          return (
-            <div key={idx} style={{ fontSize: 14.5, fontWeight: 700, marginTop: 6, color: "var(--lg-text)" }}>
-              {renderInlineMarkdown(body)}
-            </div>
-          );
-        }
-        if (trimmed.startsWith("> ")) {
-          return (
-            <div
-              key={idx}
-              style={{
-                borderLeft: "3px solid var(--lg-accent)",
-                padding: "4px 10px",
-                borderRadius: "0 6px 6px 0",
-                background: "var(--lg-accent-soft)",
-                color: "var(--lg-text)",
-                fontSize: 12.5,
-              }}
-            >
-              {renderInlineMarkdown(trimmed.slice(2))}
-            </div>
-          );
-        }
-        const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/);
-        if (bulletMatch) {
-          return (
-            <div key={idx} style={{ display: "flex", gap: 8, paddingLeft: 4 }}>
-              <span style={{ color: "var(--lg-accent)", fontWeight: 700, flexShrink: 0 }}>•</span>
-              <span style={{ flex: 1, minWidth: 0 }}>{renderInlineMarkdown(bulletMatch[1])}</span>
-            </div>
-          );
-        }
-        const numMatch = trimmed.match(/^(\d+\.)\s+(.*)$/);
-        if (numMatch) {
-          return (
-            <div key={idx} style={{ display: "flex", gap: 7, paddingLeft: 2 }}>
-              <span className="mono" style={{ color: "var(--lg-accent)", fontWeight: 650, flexShrink: 0, fontSize: 12.5 }}>
-                {numMatch[1]}
-              </span>
-              <span style={{ flex: 1, minWidth: 0 }}>{renderInlineMarkdown(numMatch[2])}</span>
-            </div>
-          );
-        }
-        return <div key={idx}>{renderInlineMarkdown(trimmed)}</div>;
-      })}
+    <div className="lg-md-codeblock">
+      <div className="lg-md-codeblock-head">
+        <span className="mono">{lang || "code"}</span>
+        <button
+          type="button"
+          className="lg-md-copy-btn"
+          onClick={async () => {
+            if (await copyTextToClipboard(code)) {
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1800);
+            }
+          }}
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copied ? text(language, "已复制", "Copied") : text(language, "复制", "Copy")}</span>
+        </button>
+      </div>
+      <pre className="mono">{code}</pre>
     </div>
   );
+}
+
+function splitTableCells(row: string): string[] {
+  const trimmed = row.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((c) => c.trim());
+}
+
+export function RichMarkdown({ content, language = "zh" }: { content: string; language?: Language }) {
+  const lines = content.split("\n");
+  const blocks: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith("```")) {
+      const lang = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      blocks.push(<CodeBlock key={`code-${i}`} lang={lang} code={codeLines.join("\n")} language={language} />);
+      continue;
+    }
+
+    // Markdown table
+    if (
+      trimmed.includes("|") &&
+      i + 1 < lines.length &&
+      /^\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())
+    ) {
+      const headers = splitTableCells(trimmed);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim().includes("|") && !lines[i].trim().startsWith("```")) {
+        rows.push(splitTableCells(lines[i]));
+        i += 1;
+      }
+      blocks.push(
+        <div key={`tbl-${i}`} className="lg-md-table-wrap">
+          <table className="lg-md-table">
+            <thead>
+              <tr>
+                {headers.map((h, hi) => (
+                  <th key={hi}>{renderInlineMarkdown(h)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, ri) => (
+                <tr key={ri}>
+                  {headers.map((_, ci) => (
+                    <td key={ci}>{renderInlineMarkdown(r[ci] ?? "")}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    if (/^-{3,}$/.test(trimmed) || /^\*{3,}$/.test(trimmed)) {
+      blocks.push(<hr key={`hr-${i}`} className="lg-md-hr" />);
+      i += 1;
+      continue;
+    }
+
+    if (trimmed.startsWith("### ")) {
+      blocks.push(
+        <div key={`h3-${i}`} className="lg-md-h3">
+          {renderInlineMarkdown(trimmed.slice(4))}
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+
+    if (trimmed.startsWith("## ") || trimmed.startsWith("# ")) {
+      blocks.push(
+        <div key={`h2-${i}`} className="lg-md-h2">
+          {renderInlineMarkdown(trimmed.replace(/^#+\s+/, ""))}
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+
+    if (trimmed.startsWith("> ")) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith("> ")) {
+        quoteLines.push(lines[i].trim().slice(2));
+        i += 1;
+      }
+      blocks.push(
+        <div key={`q-${i}`} className="lg-md-quote">
+          {quoteLines.map((ql, qi) => (
+            <div key={qi}>{renderInlineMarkdown(ql)}</div>
+          ))}
+        </div>,
+      );
+      continue;
+    }
+
+    const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/);
+    if (bulletMatch) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = lines[i].trim().match(/^[-*•]\s+(.*)$/);
+        if (!m) break;
+        items.push(m[1]);
+        i += 1;
+      }
+      blocks.push(
+        <ul key={`ul-${i}`} className="lg-md-list">
+          {items.map((it, idx) => (
+            <li key={idx}>{renderInlineMarkdown(it)}</li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+
+    const numMatch = trimmed.match(/^(\d+\.)\s+(.*)$/);
+    if (numMatch) {
+      const items: Array<{ num: string; body: string }> = [];
+      while (i < lines.length) {
+        const m = lines[i].trim().match(/^(\d+\.)\s+(.*)$/);
+        if (!m) break;
+        items.push({ num: m[1], body: m[2] });
+        i += 1;
+      }
+      blocks.push(
+        <div key={`ol-${i}`} className="lg-md-olist">
+          {items.map((it, idx) => (
+            <div key={idx} className="lg-md-olist-row">
+              <span className="lg-md-olist-num mono">{it.num}</span>
+              <span className="lg-md-olist-body">{renderInlineMarkdown(it.body)}</span>
+            </div>
+          ))}
+        </div>,
+      );
+      continue;
+    }
+
+    blocks.push(
+      <p key={`p-${i}`} className="lg-md-p">
+        {renderInlineMarkdown(trimmed)}
+      </p>,
+    );
+    i += 1;
+  }
+
+  return <div className="lg-md-root">{blocks}</div>;
 }
 
 export function AiButlerProposalCard({
@@ -172,6 +311,12 @@ export function AiButlerProposalCard({
   onUpdated: () => void;
   compact?: boolean;
 }) {
+  const isL2 = proposal.risk_tier === "L2";
+  const isPending = proposal.status === "pending" || proposal.status === "failed";
+  const isResolved = proposal.status === "succeeded" || proposal.status === "rejected";
+  const isNodeOffline = proposal.action_kind === "node_command" && proposal.node_online === false;
+
+  const [expanded, setExpanded] = useState(!isResolved);
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState("");
   const [needReauth, setNeedReauth] = useState(false);
@@ -180,9 +325,6 @@ export function AiButlerProposalCard({
   const [showAllSteps, setShowAllSteps] = useState(false);
   const [showRawCmd, setShowRawCmd] = useState(false);
 
-  const isL2 = proposal.risk_tier === "L2";
-  const isPending = proposal.status === "pending" || proposal.status === "failed";
-  const isNodeOffline = proposal.action_kind === "node_command" && proposal.node_online === false;
   const planSteps = Array.isArray(proposal.execution_plan) && proposal.execution_plan.length > 0
     ? proposal.execution_plan
     : [];
@@ -246,121 +388,139 @@ export function AiButlerProposalCard({
     }
   }
 
+  if (isResolved && !expanded) {
+    return (
+      <button
+        type="button"
+        className={`lg-prop-compact ${proposal.status}`}
+        onClick={() => setExpanded(true)}
+      >
+        <span className="lg-prop-compact-left">
+          {proposal.status === "succeeded" ? (
+            <CheckCircle2 size={14} style={{ color: "var(--lg-ok)", flexShrink: 0 }} />
+          ) : (
+            <XCircle size={14} style={{ color: "var(--lg-muted)", flexShrink: 0 }} />
+          )}
+          <span className={`lg-badge ${proposal.status === "succeeded" ? "pass" : "unknown"}`} style={{ fontSize: 10.5, padding: "0 6px" }}>
+            {proposal.status === "succeeded" ? text(language, "已完成", "Done") : text(language, "已拒绝", "Rejected")}
+          </span>
+          {proposal.node_name && (
+            <span className="lg-prop-node mono">{proposal.node_name}</span>
+          )}
+          <span className="lg-prop-compact-title">{proposal.title}</span>
+        </span>
+        <span className="lg-prop-compact-more">
+          <span>{text(language, "详情", "Details")}</span>
+          <ChevronDown size={13} />
+        </span>
+      </button>
+    );
+  }
+
   const statusBadge =
     proposal.status === "succeeded" ? (
-      <span className="lg-badge pass" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-        <CheckCircle2 size={12} /> {text(language, "已执行完成", "Done")}
+      <span className="lg-badge pass">
+        <CheckCircle2 size={11} /> {text(language, "已执行完成", "Done")}
       </span>
     ) : proposal.status === "executing" ? (
-      <span className="lg-badge info" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-        <Loader2 size={12} className="lg-spin" /> {text(language, "节点执行中", "Executing")}
+      <span className="lg-badge info">
+        <Loader2 size={11} className="lg-spin" /> {text(language, "节点执行中", "Executing")}
       </span>
     ) : proposal.status === "rejected" ? (
-      <span className="lg-badge unknown" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-        <XCircle size={12} /> {text(language, "已拒绝", "Rejected")}
+      <span className="lg-badge unknown">
+        <XCircle size={11} /> {text(language, "已拒绝", "Rejected")}
       </span>
     ) : proposal.status === "failed" ? (
-      <span className="lg-badge high" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-        <ShieldAlert size={12} /> {text(language, "执行失败", "Failed")}
+      <span className="lg-badge high">
+        <ShieldAlert size={11} /> {text(language, "执行失败", "Failed")}
       </span>
     ) : (
-      <span className="lg-badge warn" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-        <Clock size={12} /> {text(language, "待您拍板", "Pending")}
+      <span className="lg-badge warn">
+        <Clock size={11} /> {text(language, "待您拍板", "Pending")}
       </span>
     );
 
+  const toneClass =
+    proposal.status === "succeeded"
+      ? "tone-ok"
+      : proposal.status === "rejected"
+        ? "tone-muted"
+        : proposal.status === "failed"
+          ? "tone-danger"
+          : isL2
+            ? "tone-warn"
+            : "tone-accent";
+
   return (
-    <div
-      style={{
-        border: "1px solid var(--lg-border)",
-        borderLeft: `3px solid ${
-          proposal.status === "succeeded"
-            ? "#16a34a"
-            : proposal.status === "rejected"
-              ? "#94a3b8"
-              : isL2
-                ? "#f59e0b"
-                : "#2563eb"
-        }`,
-        borderRadius: 10,
-        padding: compact ? "10px 12px" : "12px 14px",
-        background: "var(--lg-surface)",
-        display: "grid",
-        gap: 6,
-      }}
-    >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+    <div className={`lg-prop-card ${toneClass}${compact ? " compact" : ""}`}>
+      <div className="lg-prop-head">
+        <div className="lg-prop-tags">
           <span className={`lg-badge ${isL2 ? "warn" : "pass"}`}>
-            {isL2 ? text(language, "L2 高危·二次确认", "L2 High Risk") : text(language, "L1 低风险·一键直执", "L1 One-Click")}
+            {isL2 ? text(language, "L2 需二次确认", "L2 High Risk") : text(language, "L1 低风险", "L1 Safe")}
           </span>
           {proposal.node_name && (
-            <span className="lg-badge info mono" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span className="lg-prop-node mono">
               <Server size={11} /> {proposal.node_name}
             </span>
           )}
           {isNodeOffline && (
-            <span className="lg-badge high">
-              {text(language, "节点离线", "Offline")}
-            </span>
+            <span className="lg-badge high">{text(language, "节点离线", "Offline")}</span>
           )}
           {statusBadge}
         </div>
-        {isPending && canOperate && (
-          <div style={{ display: "flex", gap: 6 }}>
-            <button
-              type="button"
-              className="lg-btn sm primary"
-              disabled={busy || isNodeOffline}
-              title={
-                isNodeOffline
-                  ? text(language, "目标节点当前离线，上线后才能下发执行", "Target node is offline")
-                  : undefined
-              }
-              onClick={() => void doApprove()}
-            >
-              {busy ? <Loader2 size={13} className="lg-spin" /> : <Check size={13} />}
-              {proposal.status === "failed"
-                ? text(language, "重试执行", "Retry")
-                : text(language, "同意执行", "Approve & Run")}
-            </button>
-            <button
-              type="button"
-              className="lg-btn sm"
-              disabled={busy}
-              onClick={() => void doReject()}
-            >
-              <X size={13} /> {text(language, "拒绝", "Reject")}
-            </button>
-          </div>
-        )}
-      </div>
-
-      <div style={{ fontWeight: 600, fontSize: compact ? 13.5 : 14 }}>{proposal.title}</div>
-      {proposal.plain_reason && (
-        <div style={{ fontSize: 12.5, color: "var(--lg-muted)", lineHeight: 1.5 }}>{proposal.plain_reason}</div>
-      )}
-
-      {planSteps.length > 0 && (
-        <div
-          style={{
-            padding: "8px 10px",
-            borderRadius: 8,
-            background: "var(--lg-surface-muted, rgba(148,163,184,0.08))",
-            border: "1px solid var(--lg-border)",
-            display: "grid",
-            gap: 5,
-          }}
-        >
-          <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--lg-text)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span>
-              {text(language, "点「同意执行」后将执行以下具体操作：", "Exact actions to execute on approval:")}
-            </span>
-            {planSteps.length > 4 && (
+        <div className="lg-prop-actions">
+          {isPending && canOperate && (
+            <>
+              <button
+                type="button"
+                className="lg-btn sm primary"
+                disabled={busy || isNodeOffline}
+                title={
+                  isNodeOffline
+                    ? text(language, "目标节点当前离线，上线后才能下发执行", "Target node is offline")
+                    : undefined
+                }
+                onClick={() => void doApprove()}
+              >
+                {busy ? <Loader2 size={13} className="lg-spin" /> : <Check size={13} />}
+                {proposal.status === "failed"
+                  ? text(language, "重试执行", "Retry")
+                  : text(language, "同意执行", "Approve")}
+              </button>
               <button
                 type="button"
                 className="lg-btn sm"
-                style={{ height: 22, padding: "0 6px", fontSize: 11 }}
+                disabled={busy}
+                onClick={() => void doReject()}
+              >
+                <X size={13} /> {text(language, "拒绝", "Reject")}
+              </button>
+            </>
+          )}
+          {isResolved && (
+            <button
+              type="button"
+              className="lg-btn sm"
+              style={{ height: 26, padding: "0 8px", fontSize: 11.5 }}
+              onClick={() => setExpanded(false)}
+            >
+              <ChevronUp size={12} /> {text(language, "收起", "Hide")}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="lg-prop-title">{proposal.title}</div>
+      {proposal.plain_reason && <div className="lg-prop-reason">{proposal.plain_reason}</div>}
+
+      {planSteps.length > 0 && (
+        <div className="lg-prop-plan">
+          <div className="lg-prop-plan-head">
+            <span>{text(language, "将执行的具体步骤", "Execution Steps")}</span>
+            {planSteps.length > 4 && (
+              <button
+                type="button"
+                className="lg-prop-text-btn"
                 onClick={() => setShowAllSteps((v) => !v)}
               >
                 {showAllSteps
@@ -369,90 +529,74 @@ export function AiButlerProposalCard({
               </button>
             )}
           </div>
-          <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 3, fontSize: 12, lineHeight: 1.45, color: "var(--lg-text)" }}>
+          <ul>
             {visibleSteps.map((step, idx) => (
-              <li key={idx} style={{ wordBreak: "break-word" }}>
-                {step}
-              </li>
+              <li key={idx}>{step}</li>
             ))}
           </ul>
         </div>
       )}
 
-      <div style={{ fontSize: 11.5, color: "var(--lg-muted)", display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
-        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-          {proposal.impact_summary && <span>{text(language, "影响：", "Impact: ")}{proposal.impact_summary}</span>}
-          {proposal.rollback_hint && <span>{text(language, "回滚：", "Rollback: ")}{proposal.rollback_hint}</span>}
+      <div className="lg-prop-foot">
+        <div className="lg-prop-meta-text">
+          {proposal.impact_summary && (
+            <span>
+              <strong>{text(language, "影响：", "Impact: ")}</strong>
+              {proposal.impact_summary}
+            </span>
+          )}
+          {proposal.rollback_hint && (
+            <span>
+              <strong>{text(language, "回滚：", "Rollback: ")}</strong>
+              {proposal.rollback_hint}
+            </span>
+          )}
         </div>
         <button
           type="button"
-          className="lg-btn sm"
-          style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+          className="lg-prop-text-btn"
           onClick={() => setShowRawCmd((v) => !v)}
         >
           <Terminal size={11} />
-          {text(language, "底层指令", "Command")}
+          <span>{text(language, "底层指令", "Command")}</span>
           {showRawCmd ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
         </button>
       </div>
 
       {showRawCmd && (
-        <div
-          className="mono"
-          style={{
-            fontSize: 11.5,
-            padding: "8px 10px",
-            borderRadius: 7,
-            background: "var(--lg-surface-muted, rgba(15,23,42,0.06))",
-            border: "1px dashed var(--lg-border)",
-            display: "grid",
-            gap: 4,
-            wordBreak: "break-all",
-          }}
-        >
-          <div><strong>{text(language, "受控动作：", "Action: ")}</strong>{proposal.command_type} · {JSON.stringify(proposal.args)}</div>
+        <div className="lg-prop-raw mono">
+          <div>
+            <strong>{text(language, "受控动作：", "Action: ")}</strong>
+            {proposal.command_type} · {JSON.stringify(proposal.args)}
+          </div>
           {proposal.cli_preview && (
-            <div><strong>{text(language, "等价本机命令：", "CLI: ")}</strong>{proposal.cli_preview}</div>
+            <div>
+              <strong>{text(language, "等价本机命令：", "CLI: ")}</strong>
+              {proposal.cli_preview}
+            </div>
           )}
         </div>
       )}
 
       {proposal.result_detail && (
-        <div
-          className="mono"
-          style={{
-            fontSize: 11.5,
-            padding: "6px 8px",
-            borderRadius: 6,
-            background: "var(--lg-surface-2, rgba(148,163,184,0.1))",
-            color: proposal.status === "failed" ? "#dc2626" : "var(--lg-text)",
-          }}
-        >
+        <div className={`lg-prop-receipt mono${proposal.status === "failed" ? " failed" : ""}`}>
           {proposal.result_detail}
         </div>
       )}
 
-      {errMsg && <div className="lg-notice error" style={{ fontSize: 12, padding: "6px 8px" }}>{errMsg}</div>}
+      {errMsg && (
+        <div className="lg-notice danger" style={{ fontSize: 12, padding: "6px 10px" }}>
+          {errMsg}
+        </div>
+      )}
 
       {needReauth && (
-        <form
-          onSubmit={(e) => void submitReauthAndApprove(e)}
-          style={{
-            display: "flex",
-            gap: 6,
-            flexWrap: "wrap",
-            alignItems: "center",
-            padding: "8px 10px",
-            borderRadius: 8,
-            background: "rgba(245, 158, 11, 0.08)",
-            border: "1px solid rgba(245, 158, 11, 0.35)",
-          }}
-        >
-          <Lock size={14} style={{ color: "#d97706" }} />
+        <form onSubmit={(e) => void submitReauthAndApprove(e)} className="lg-prop-reauth">
+          <Lock size={14} style={{ color: "var(--lg-warn)", flexShrink: 0 }} />
           <input
             type="password"
             className="lg-input"
-            style={{ width: 150, height: 30, fontSize: 12 }}
+            style={{ width: 150, minHeight: 30, fontSize: 12 }}
             placeholder={text(language, "当前登录密码", "Password")}
             value={reauthPwd}
             onChange={(e) => setReauthPwd(e.target.value)}
@@ -461,7 +605,7 @@ export function AiButlerProposalCard({
           <input
             type="text"
             className="lg-input mono"
-            style={{ width: 130, height: 30, fontSize: 12 }}
+            style={{ width: 130, minHeight: 30, fontSize: 12 }}
             placeholder={text(language, "6位 TOTP 验证码", "TOTP 6-digit")}
             value={reauthTotp}
             onChange={(e) => setReauthTotp(e.target.value)}
@@ -475,27 +619,77 @@ export function AiButlerProposalCard({
   );
 }
 
-const QUICK_PROMPTS = [
-  "全面体检所有服务器，把真风险和误报分开，能一键修的直接出提案让我点同意",
-  "检查哪些服务器有文件权限、SSH 日志或数据库水位问题，帮我出修复提案",
-  "把待处理告警里属于正常业务或噪音的挑出来，给我批量静默提案",
-  "总结目前全部服务器的安全态势，用大白话出一份简明运维报告",
+interface StarterCard {
+  icon: React.ReactNode;
+  titleZh: string;
+  titleEn: string;
+  descZh: string;
+  descEn: string;
+  promptZh: string;
+  promptEn: string;
+}
+
+const STARTER_CARDS: StarterCard[] = [
+  {
+    icon: <ShieldCheck size={16} />,
+    titleZh: "全盘体检与排雷",
+    titleEn: "Full Fleet Security Audit",
+    descZh: "甄别真风险与误报，低危项直接给出修复提案",
+    descEn: "Separate real risks from false positives and prepare safe fixes",
+    promptZh: "全面体检所有服务器，把真风险和误报分开，能一键修的直接出提案让我点同意",
+    promptEn: "Audit all servers, separate real risks from false positives, and generate safe fix proposals.",
+  },
+  {
+    icon: <Wrench size={16} />,
+    titleZh: "排查异常权限与基线",
+    titleEn: "Audit Permissions & Baselines",
+    descZh: "定位文件权限过宽、SSH 日志与高危命令拦截缺口",
+    descEn: "Check overly broad permissions, SSH logging, and command guard gaps",
+    promptZh: "检查哪些服务器有文件权限、SSH 日志或数据库水位问题，帮我出修复提案",
+    promptEn: "Check all servers for permission, SSH logging, and baseline hardening gaps.",
+  },
+  {
+    icon: <Filter size={16} />,
+    titleZh: "待办告警智能降噪",
+    titleEn: "Triage & Denoise Alerts",
+    descZh: "现场查证正常业务噪音，安全归档减少干扰",
+    descEn: "Verify routine operational alerts with live forensics and quiet confirmed noise",
+    promptZh: "把待处理告警里属于正常业务或噪音的挑出来，现场核实后帮我归档降噪",
+    promptEn: "Verify routine pending alerts with live forensics and triage confirmed noise.",
+  },
+  {
+    icon: <Activity size={16} />,
+    titleZh: "安全态势简明简报",
+    titleEn: "Plain Security Briefing",
+    descZh: "汇总各主机负载、暴露面与最需优先处理的事项",
+    descEn: "Summarize host health, exposure, and top prioritized actions",
+    promptZh: "总结目前全部服务器的安全态势，给出清晰结论与优先处理顺序",
+    promptEn: "Summarize overall security posture across all servers with clear priorities.",
+  },
 ];
+
+type WorkspaceMode = "chat" | "approvals" | "memory";
 
 export function AiButlerWorkspace({
   language,
   currentUser,
   nodes,
   defaultNodeId = "",
+  providerId,
   compact = false,
+  hideScopeSelect = false,
   onDataChanged,
+  onPendingCountChange,
 }: {
   language: Language;
   currentUser: AuthUser | null;
   nodes: V2NodeRow[];
   defaultNodeId?: string;
+  providerId?: string;
   compact?: boolean;
+  hideScopeSelect?: boolean;
   onDataChanged?: () => void;
+  onPendingCountChange?: (count: number) => void;
 }) {
   const canOperate = Boolean(currentUser && (currentUser.role === "admin" || currentUser.role === "operator"));
   const isAdmin = currentUser?.role === "admin";
@@ -503,24 +697,40 @@ export function AiButlerWorkspace({
   const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [messages, setMessages] = useState<V2BotMessage[]>([]);
   const [proposals, setProposals] = useState<V2BotProposal[]>([]);
+  const [pendingQueue, setPendingQueue] = useState<V2BotProposal[]>([]);
   const [memories, setMemories] = useState<V2BotMemory[]>([]);
   const [patrolSettings, setPatrolSettings] = useState<V2BotPatrolSettings | null>(null);
 
   const [nodeScope, setNodeScope] = useState<string>(defaultNodeId);
+  const [viewMode, setViewMode] = useState<WorkspaceMode>("chat");
+  const [approvalFilter, setApprovalFilter] = useState<"all" | "L1" | "L2">("all");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [patrolling, setPatrolling] = useState(false);
-  const [showMemories, setShowMemories] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [showSettings, setShowSettings] = useState(false);
   const [newMemFact, setNewMemFact] = useState("");
   const [newMemNode, setNewMemNode] = useState("");
   const [error, setError] = useState("");
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const prevSessionRef = useRef<string>("");
+  const settingsRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (defaultNodeId) setNodeScope(defaultNodeId);
+    setNodeScope(defaultNodeId);
   }, [defaultNodeId]);
+
+  useEffect(() => {
+    if (!showSettings) return undefined;
+    function onDocDown(e: PointerEvent) {
+      if (!settingsRef.current?.contains(e.target as Node)) {
+        setShowSettings(false);
+      }
+    }
+    document.addEventListener("pointerdown", onDocDown);
+    return () => document.removeEventListener("pointerdown", onDocDown);
+  }, [showSettings]);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -550,6 +760,20 @@ export function AiButlerWorkspace({
     }
   }, []);
 
+  const loadPendingQueue = useCallback(async () => {
+    try {
+      const res = await fetchBotProposalsV2({
+        status: "pending",
+        node_id: nodeScope || undefined,
+        limit: 50,
+      });
+      setPendingQueue(res.items || []);
+      onPendingCountChange?.(res.pending_count ?? (res.items || []).length);
+    } catch {
+      /* ignore */
+    }
+  }, [nodeScope, onPendingCountChange]);
+
   const loadMemoriesAndPatrol = useCallback(async () => {
     try {
       const [m, p] = await Promise.all([fetchBotMemoriesV2(), fetchBotPatrolSettingsV2()]);
@@ -566,25 +790,32 @@ export function AiButlerWorkspace({
   }, [loadSessions, loadMemoriesAndPatrol]);
 
   useEffect(() => {
+    void loadPendingQueue();
+  }, [loadPendingQueue]);
+
+  useEffect(() => {
     if (activeSessionId) {
       void loadActiveSession(activeSessionId);
     }
   }, [activeSessionId, loadActiveSession]);
 
-  // Auto-poll executing proposals every 3s until nodes finish and report receipts
   const hasExecuting = proposals.some((p) => p.status === "executing");
   useEffect(() => {
     if (!hasExecuting || !activeSessionId) return;
     const timer = window.setInterval(() => {
       void loadActiveSession(activeSessionId);
+      void loadPendingQueue();
       onDataChanged?.();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [hasExecuting, activeSessionId, loadActiveSession, onDataChanged]);
+  }, [hasExecuting, activeSessionId, loadActiveSession, loadPendingQueue, onDataChanged]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, proposals.length]);
+    if (viewMode !== "chat") return;
+    const sessionSwitched = prevSessionRef.current !== activeSessionId;
+    prevSessionRef.current = activeSessionId;
+    bottomRef.current?.scrollIntoView({ behavior: sessionSwitched ? "auto" : "smooth" });
+  }, [messages.length, proposals.length, activeSessionId, viewMode]);
 
   const { proposalsByMessage, unattachedProposals } = useMemo(() => {
     const msgIds = new Set(messages.map((m) => m.id));
@@ -602,6 +833,21 @@ export function AiButlerWorkspace({
     return { proposalsByMessage: map, unattachedProposals: loose };
   }, [proposals, messages]);
 
+  const { patrolSession, chatSessions } = useMemo(() => {
+    const patrol = sessions.find((s) => s.id === "butler-patrol-feed") ?? null;
+    const others = sessions.filter((s) => s.id !== "butler-patrol-feed");
+    return { patrolSession: patrol, chatSessions: others };
+  }, [sessions]);
+
+  async function refreshAllAfterAction() {
+    await Promise.all([
+      activeSessionId ? loadActiveSession(activeSessionId) : Promise.resolve(),
+      loadSessions(),
+      loadPendingQueue(),
+    ]);
+    onDataChanged?.();
+  }
+
   async function handleNewSession() {
     setError("");
     try {
@@ -611,6 +857,7 @@ export function AiButlerWorkspace({
       });
       await loadSessions();
       setActiveSessionId(created.id);
+      setViewMode("chat");
       setMessages([]);
       setProposals([]);
     } catch (e) {
@@ -637,6 +884,7 @@ export function AiButlerWorkspace({
     if (!content || sending) return;
     setSending(true);
     setError("");
+    setViewMode("chat");
     if (!customText) setDraft("");
     try {
       let sid = activeSessionId;
@@ -648,7 +896,6 @@ export function AiButlerWorkspace({
         sid = created.id;
         setActiveSessionId(sid);
       }
-      // Optimistically show user message immediately
       const tempUserMsg: V2BotMessage = {
         id: `temp-${Date.now()}`,
         role: "user",
@@ -663,8 +910,14 @@ export function AiButlerWorkspace({
       const res = await sendBotChatMessageV2(sid, {
         message: content,
         node_scope: nodeScope,
+        provider_id: providerId && providerId !== "offline-rule-engine" ? providerId : undefined,
       });
-      await Promise.all([loadActiveSession(sid), loadSessions(), loadMemoriesAndPatrol()]);
+      await Promise.all([
+        loadActiveSession(sid),
+        loadSessions(),
+        loadPendingQueue(),
+        loadMemoriesAndPatrol(),
+      ]);
       if (res.saved_memories.length > 0) {
         emitToast(
           text(
@@ -689,8 +942,9 @@ export function AiButlerWorkspace({
     setError("");
     try {
       const res = await runBotPatrolV2({ node_id: nodeScope });
-      await Promise.all([loadSessions(), loadMemoriesAndPatrol()]);
+      await Promise.all([loadSessions(), loadPendingQueue(), loadMemoriesAndPatrol()]);
       setActiveSessionId(res.session_id);
+      setViewMode("chat");
       await loadActiveSession(res.session_id);
       emitToast(
         text(
@@ -756,196 +1010,307 @@ export function AiButlerWorkspace({
   }
 
   const pendingL1InSession = proposals.filter((p) => p.status === "pending" && p.risk_tier === "L1" && p.node_online !== false);
+  const pendingL1InQueue = pendingQueue.filter((p) => p.status === "pending" && p.risk_tier === "L1" && p.node_online !== false);
+  const filteredPendingQueue = pendingQueue.filter((p) =>
+    approvalFilter === "all" ? true : p.risk_tier === approvalFilter,
+  );
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const activeNodeName = nodes.find((n) => n.node_id === nodeScope)?.node_name ?? "";
+  const isAutonomousL1 = (patrolSettings?.autonomy_mode ?? "autonomous_l1") === "autonomous_l1";
 
   return (
     <div className={`lg-bot-workspace${compact ? " compact" : ""}${!compact && !sidebarOpen ? " sidebar-collapsed" : ""}`}>
-      {/* Session Sidebar (full workspace mode) */}
+      {/* Clean Session Rail (full workspace mode) */}
       {!compact && sidebarOpen && (
         <aside className="lg-bot-sidebar">
           <div className="lg-bot-sidebar-head">
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <strong style={{ fontSize: 13 }}>{text(language, "历史对话", "Sessions")}</strong>
-              <span className="lg-badge unknown" style={{ fontSize: 10.5, padding: "0 6px" }}>
-                {sessions.length}
-              </span>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-              {canOperate && (
-                <button type="button" className="lg-btn sm primary" onClick={() => void handleNewSession()}>
-                  <MessageSquarePlus size={13} /> {text(language, "新对话", "New")}
-                </button>
-              )}
+            {canOperate ? (
               <button
                 type="button"
-                className="lg-btn sm"
-                style={{ padding: "0 6px" }}
-                title={text(language, "收起侧栏", "Hide sidebar")}
-                onClick={() => setSidebarOpen(false)}
+                className="lg-btn sm primary lg-bot-new-btn"
+                onClick={() => void handleNewSession()}
               >
-                <PanelLeftClose size={14} />
+                <MessageSquarePlus size={14} /> {text(language, "新建对话", "New Chat")}
               </button>
-            </div>
-          </div>
-          <div className="lg-bot-session-list">
-            {sessions.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--lg-muted)", padding: "14px 10px", textAlign: "center" }}>
-                {text(language, "暂无对话，发一句话即自动创建持久会话。", "Start chatting to create a session.")}
-              </div>
             ) : (
-              sessions.map((s) => (
+              <strong style={{ fontSize: 13 }}>{text(language, "对话历史", "Sessions")}</strong>
+            )}
+            <button
+              type="button"
+              className="lg-bot-icon-btn"
+              title={text(language, "收起侧栏", "Hide sidebar")}
+              onClick={() => setSidebarOpen(false)}
+            >
+              <PanelLeftClose size={15} />
+            </button>
+          </div>
+
+          <div className="lg-bot-session-list">
+            {patrolSession && (
+              <div className="lg-bot-rail-group">
+                <div className="lg-bot-rail-label">{text(language, "自主巡检频道", "AUTONOMOUS FEED")}</div>
                 <div
-                  key={s.id}
-                  className={`lg-bot-session-item${s.id === activeSessionId && !showMemories ? " active" : ""}`}
-                  title={s.title || "未命名对话"}
+                  className={`lg-bot-session-item patrol${patrolSession.id === activeSessionId && viewMode === "chat" ? " active" : ""}`}
+                  title={patrolSession.title || "管家主动巡检简报"}
                   onClick={() => {
-                    setShowMemories(false);
-                    setActiveSessionId(s.id);
+                    setViewMode("chat");
+                    setActiveSessionId(patrolSession.id);
                   }}
                 >
+                  <span className={`lg-bot-live-dot${patrolSettings?.enabled ? " on" : ""}`} />
                   <div className="lg-bot-session-meta">
-                    <div className="lg-bot-session-title">{s.title || "未命名对话"}</div>
+                    <div className="lg-bot-session-title">
+                      {patrolSession.title || text(language, "管家主动巡检简报", "Patrol Briefing")}
+                    </div>
                     <div className="lg-bot-session-sub">
-                      <span>{formatTime(s.updated_at, language)}</span>
-                      {(s.pending_proposals ?? 0) > 0 && (
-                        <span
-                          style={{
-                            color: "var(--lg-warn)",
-                            background: "var(--lg-warn-soft)",
-                            borderRadius: 999,
-                            padding: "0 6px",
-                            fontSize: 10.5,
-                            fontWeight: 700,
-                          }}
-                        >
-                          {s.pending_proposals} 待批
-                        </span>
+                      <span>{formatTime(patrolSession.updated_at, language)}</span>
+                      {(patrolSession.pending_proposals ?? 0) > 0 && (
+                        <span className="lg-bot-pending-pill">{patrolSession.pending_proposals} 待批</span>
                       )}
                     </div>
                   </div>
-                  {canOperate && s.id !== "butler-patrol-feed" && (
+                </div>
+              </div>
+            )}
+
+            <div className="lg-bot-rail-group">
+              <div className="lg-bot-rail-label">
+                <span>{text(language, "我的对话", "CONVERSATIONS")}</span>
+                <span className="mono">{chatSessions.length}</span>
+              </div>
+              {chatSessions.length === 0 ? (
+                <div className="lg-bot-rail-empty">
+                  {text(language, "发送一句话即自动创建持久会话", "Start chatting to create a session")}
+                </div>
+              ) : (
+                chatSessions.map((s) => (
+                  <div
+                    key={s.id}
+                    className={`lg-bot-session-item${s.id === activeSessionId && viewMode === "chat" ? " active" : ""}`}
+                    title={s.title || "未命名对话"}
+                    onClick={() => {
+                      setViewMode("chat");
+                      setActiveSessionId(s.id);
+                    }}
+                  >
+                    <MessageSquare size={13} className="lg-bot-session-ico" />
+                    <div className="lg-bot-session-meta">
+                      <div className="lg-bot-session-title">{s.title || "未命名对话"}</div>
+                      <div className="lg-bot-session-sub">
+                        <span>{formatTime(s.updated_at, language)}</span>
+                        {(s.pending_proposals ?? 0) > 0 && (
+                          <span className="lg-bot-pending-pill">{s.pending_proposals} 待批</span>
+                        )}
+                      </div>
+                    </div>
+                    {canOperate && (
+                      <button
+                        type="button"
+                        className="lg-bot-session-del"
+                        title={text(language, "删除会话", "Delete")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteSession(s.id);
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Compact Autonomy Status Dock + Popover Settings */}
+          {patrolSettings && (
+            <div className="lg-bot-autonomy-wrap" ref={settingsRef}>
+              {showSettings && (
+                <div className="lg-bot-settings-popover">
+                  <div className="lg-bot-settings-head">
+                    <strong>{text(language, "管家自治与巡检设置", "Butler Autonomy & Patrol")}</strong>
                     <button
                       type="button"
-                      className="lg-bot-session-del"
-                      title={text(language, "删除会话", "Delete")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleDeleteSession(s.id);
-                      }}
+                      className="lg-bot-icon-btn"
+                      onClick={() => setShowSettings(false)}
+                      aria-label="close"
                     >
-                      <Trash2 size={13} />
+                      <X size={13} />
                     </button>
+                  </div>
+
+                  <div className="lg-bot-setting-row">
+                    <div>
+                      <div className="lg-bot-setting-title">
+                        <ShieldCheck size={13} style={{ color: "var(--lg-ok)" }} />
+                        <span>{text(language, "L1 自主排查修复", "L1 Auto-Verify & Fix")}</span>
+                      </div>
+                      <div className="lg-bot-setting-desc">
+                        {text(language, "自动取证归档误报并修复低危项，L2 仍需人工拍板", "Auto-handle verified L1 fixes; L2 always requires approval")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isAutonomousL1}
+                      disabled={!isAdmin}
+                      className={`lg-switch${isAutonomousL1 ? " on" : ""}`}
+                      onClick={() =>
+                        void handleTogglePatrol(
+                          patrolSettings.enabled,
+                          patrolSettings.interval_hours,
+                          isAutonomousL1 ? "approval_only" : "autonomous_l1",
+                          patrolSettings.intel_auto_refresh,
+                        )
+                      }
+                    >
+                      <span className="lg-switch-thumb" />
+                    </button>
+                  </div>
+
+                  <div className="lg-bot-setting-row">
+                    <div>
+                      <div className="lg-bot-setting-title">
+                        <Clock size={13} style={{ color: "var(--lg-accent)" }} />
+                        <span>{text(language, "后台定时巡检", "Scheduled Patrol")}</span>
+                      </div>
+                      <div className="lg-bot-setting-desc">
+                        {text(language, "按周期全盘体检在线主机并产出简报", "Periodically inspect all online servers")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={patrolSettings.enabled}
+                      disabled={!isAdmin}
+                      className={`lg-switch${patrolSettings.enabled ? " on" : ""}`}
+                      onClick={() => void handleTogglePatrol(!patrolSettings.enabled, patrolSettings.interval_hours)}
+                    >
+                      <span className="lg-switch-thumb" />
+                    </button>
+                  </div>
+
+                  {patrolSettings.enabled && (
+                    <div className="lg-bot-setting-inline">
+                      <span>{text(language, "巡检频率", "Interval")}</span>
+                      <select
+                        className="lg-select"
+                        disabled={!isAdmin}
+                        style={{ minHeight: 28, fontSize: 12, padding: "2px 8px" }}
+                        value={patrolSettings.interval_hours}
+                        onChange={(e) => void handleTogglePatrol(patrolSettings.enabled, Number(e.target.value))}
+                      >
+                        <option value={6}>{text(language, "每 6 小时", "Every 6h")}</option>
+                        <option value={12}>{text(language, "每 12 小时", "Every 12h")}</option>
+                        <option value={24}>{text(language, "每天 1 次", "Daily")}</option>
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="lg-bot-setting-row">
+                    <div>
+                      <div className="lg-bot-setting-title">
+                        <Database size={13} style={{ color: "var(--lg-accent)" }} />
+                        <span>{text(language, "自动更新危险知识库", "Auto-Enrich Threat KB")}</span>
+                      </div>
+                      <div className="lg-bot-setting-desc">
+                        {text(language, "巡检时联动同步 CrowdSec 与威胁知识卡片", "Sync feeds & update threat cards during patrol")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={patrolSettings.intel_auto_refresh !== false}
+                      disabled={!isAdmin}
+                      className={`lg-switch${patrolSettings.intel_auto_refresh !== false ? " on" : ""}`}
+                      onClick={() =>
+                        void handleTogglePatrol(
+                          patrolSettings.enabled,
+                          patrolSettings.interval_hours,
+                          patrolSettings.autonomy_mode,
+                          !(patrolSettings.intel_auto_refresh !== false),
+                        )
+                      }
+                    >
+                      <span className="lg-switch-thumb" />
+                    </button>
+                  </div>
+
+                  {patrolSettings.last_run_at && (
+                    <div className="lg-bot-settings-foot">
+                      {text(language, "上次巡检：", "Last patrol: ")}
+                      {formatTime(patrolSettings.last_run_at, language)}
+                    </div>
                   )}
                 </div>
-              ))
-            )}
-          </div>
-          {patrolSettings && (
-            <div className="lg-bot-patrol-card">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <span style={{ fontWeight: 600, color: "var(--lg-text)", display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
-                  <ShieldCheck size={13} style={{ color: "var(--lg-ok)" }} />
-                  {text(language, "L1 自主排查修复", "L1 Autonomy")}
-                </span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={(patrolSettings.autonomy_mode ?? "autonomous_l1") === "autonomous_l1"}
-                  disabled={!isAdmin}
-                  className={`lg-switch${(patrolSettings.autonomy_mode ?? "autonomous_l1") === "autonomous_l1" ? " on" : ""}`}
-                  onClick={() =>
-                    void handleTogglePatrol(
-                      patrolSettings.enabled,
-                      patrolSettings.interval_hours,
-                      (patrolSettings.autonomy_mode ?? "autonomous_l1") === "autonomous_l1"
-                        ? "approval_only"
-                        : "autonomous_l1",
-                      patrolSettings.intel_auto_refresh,
-                    )
-                  }
-                  title={text(language, "开启后，管家会自动取证归档已证实误报并修复 L1 安全隐患；L2 高危或涉及失联的操作仍强制由您拍板", "Auto-verify and execute L1 safe fixes; L2 always requires human approval")}
-                >
-                  <span className="lg-switch-thumb" />
-                </button>
-              </div>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <span style={{ fontWeight: 600, color: "var(--lg-text)", display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
-                  <Clock size={13} style={{ color: "var(--lg-accent)" }} />
-                  {text(language, "后台定时巡检", "Auto Patrol")}
-                </span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={patrolSettings.enabled}
-                  disabled={!isAdmin}
-                  className={`lg-switch${patrolSettings.enabled ? " on" : ""}`}
-                  onClick={() => void handleTogglePatrol(!patrolSettings.enabled, patrolSettings.interval_hours)}
-                  title={isAdmin ? text(language, "开启或关闭后台定时巡检", "Toggle auto patrol") : undefined}
-                >
-                  <span className="lg-switch-thumb" />
-                </button>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ color: "var(--lg-muted)", fontSize: 11.5, flexShrink: 0 }}>
-                  {text(language, "周期", "Every")}
-                </span>
-                <select
-                  className="lg-select"
-                  disabled={!isAdmin}
-                  style={{ height: 28, fontSize: 12, flex: 1, minWidth: 0, padding: "0 8px" }}
-                  value={patrolSettings.interval_hours}
-                  onChange={(e) => void handleTogglePatrol(patrolSettings.enabled, Number(e.target.value))}
-                >
-                  <option value={6}>每 6 小时</option>
-                  <option value={12}>每 12 小时</option>
-                  <option value={24}>每天 1 次</option>
-                </select>
-              </div>
-              {patrolSettings.last_run_at && (
-                <div style={{ fontSize: 11, color: "var(--lg-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {text(language, "上次巡检：", "Last: ")}{formatTime(patrolSettings.last_run_at, language)}
-                </div>
               )}
+
+              <button
+                type="button"
+                className={`lg-bot-autonomy-dock${showSettings ? " active" : ""}`}
+                onClick={() => setShowSettings((v) => !v)}
+              >
+                <div className="lg-bot-autonomy-status">
+                  <span className={`lg-bot-live-dot${isAutonomousL1 ? " on" : ""}`} />
+                  <div className="lg-bot-autonomy-copy">
+                    <strong>
+                      {isAutonomousL1
+                        ? text(language, "L1 自主防护已开启", "L1 Autonomy Active")
+                        : text(language, "仅提案待审批", "Approval-Only Mode")}
+                    </strong>
+                    <span>
+                      {patrolSettings.enabled
+                        ? text(language, `定时巡检 · 每 ${patrolSettings.interval_hours}h`, `Patrol every ${patrolSettings.interval_hours}h`)
+                        : text(language, "定时巡检已暂停", "Auto patrol paused")}
+                    </span>
+                  </div>
+                </div>
+                <SlidersHorizontal size={14} className="lg-bot-autonomy-gear" />
+              </button>
             </div>
           )}
         </aside>
       )}
 
-      {/* Main Chat + Proposal Column */}
+      {/* Main Workspace Column */}
       <section className="lg-bot-main">
-        {/* Top Controls Bar */}
+        {/* Crisp Single-Row Header */}
         <div className="lg-bot-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+          <div className="lg-bot-header-left">
             {!compact && !sidebarOpen && (
               <button
                 type="button"
-                className="lg-btn sm"
-                style={{ padding: "0 7px" }}
+                className="lg-bot-icon-btn"
                 title={text(language, "展开对话历史", "Show sessions")}
                 onClick={() => setSidebarOpen(true)}
               >
-                <PanelLeftOpen size={14} />
+                <PanelLeftOpen size={15} />
               </button>
             )}
-            {!compact && (
-              <div className="lg-bot-avatar" style={{ width: 26, height: 26, borderRadius: 8, marginTop: 0 }}>
-                <Bot size={15} />
-              </div>
-            )}
-            <strong style={{ fontSize: 13.5, maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {showMemories
-                ? text(language, "长期安全记忆库", "Security Memory Bank")
-                : !compact && activeSession?.title
-                  ? activeSession.title
-                  : text(language, "AI 安全运维超级管家", "AI Security Butler Bot")}
-            </strong>
+            <div className="lg-bot-header-title-wrap">
+              <strong className="lg-bot-header-title">
+                {viewMode === "approvals"
+                  ? text(language, "待拍板安全提案", "Pending Approvals")
+                  : viewMode === "memory"
+                    ? text(language, "长期安全记忆库", "Security Memory Bank")
+                    : !compact && activeSession?.title
+                      ? activeSession.title
+                      : text(language, "AI 安全运维管家", "AI Security Butler")}
+              </strong>
+              {hideScopeSelect && activeNodeName && (
+                <span className="lg-badge info mono" style={{ fontSize: 10.5, padding: "1px 7px" }}>
+                  <Server size={10} /> {activeNodeName}
+                </span>
+              )}
+            </div>
+
             {compact && (
               <select
                 className="lg-select"
-                style={{ height: 28, fontSize: 12, maxWidth: 145 }}
+                style={{ minHeight: 28, fontSize: 12, maxWidth: 145, padding: "2px 8px" }}
                 value={activeSessionId}
                 onChange={(e) => {
-                  setShowMemories(false);
+                  setViewMode("chat");
                   setActiveSessionId(e.target.value);
                 }}
               >
@@ -957,77 +1322,208 @@ export function AiButlerWorkspace({
                 ))}
               </select>
             )}
-            <select
-              className="lg-select"
-              style={{ height: 28, fontSize: 12, maxWidth: 140 }}
-              value={nodeScope}
-              onChange={(e) => setNodeScope(e.target.value)}
-            >
-              <option value="">{text(language, "全部服务器", "All Servers")}</option>
-              {nodes.map((n) => (
-                <option key={n.node_id} value={n.node_id}>
-                  {n.node_name}
-                </option>
-              ))}
-            </select>
+
+            {!hideScopeSelect && (
+              <select
+                className="lg-select"
+                style={{ minHeight: 28, fontSize: 12, maxWidth: 136, padding: "2px 8px" }}
+                value={nodeScope}
+                onChange={(e) => setNodeScope(e.target.value)}
+              >
+                <option value="">{text(language, "全部服务器", "All Servers")}</option>
+                {nodes.map((n) => (
+                  <option key={n.node_id} value={n.node_id}>
+                    {n.node_name}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+
+          <div className="lg-bot-header-right">
             {compact && canOperate && (
               <button
                 type="button"
-                className="lg-btn sm"
-                onClick={() => {
-                  setShowMemories(false);
-                  void handleNewSession();
-                }}
+                className="lg-bot-icon-btn"
+                onClick={() => void handleNewSession()}
                 title={text(language, "新对话", "New Chat")}
               >
-                <MessageSquarePlus size={13} />
+                <MessageSquarePlus size={14} />
               </button>
             )}
-            <button
-              type="button"
-              className={`lg-btn sm ${showMemories ? "primary" : ""}`}
-              onClick={() => setShowMemories((v) => !v)}
-            >
-              <Brain size={13} /> {text(language, `记忆库 (${memories.length})`, `Memory (${memories.length})`)}
-            </button>
+
+            <div className="lg-bot-mode-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "chat"}
+                className={`lg-bot-mode-btn${viewMode === "chat" ? " active" : ""}`}
+                onClick={() => setViewMode("chat")}
+              >
+                <MessageSquare size={12} />
+                <span>{text(language, "对话", "Chat")}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "approvals"}
+                className={`lg-bot-mode-btn${viewMode === "approvals" ? " active" : ""}`}
+                onClick={() => {
+                  setViewMode("approvals");
+                  void loadPendingQueue();
+                }}
+              >
+                <ClipboardCheck size={12} />
+                <span>{text(language, "待拍板", "Queue")}</span>
+                {pendingQueue.length > 0 && (
+                  <span className="lg-bot-mode-badge warn">{pendingQueue.length}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "memory"}
+                className={`lg-bot-mode-btn${viewMode === "memory" ? " active" : ""}`}
+                onClick={() => setViewMode("memory")}
+              >
+                <Brain size={12} />
+                <span>{text(language, "记忆", "Memory")}</span>
+                {memories.length > 0 && (
+                  <span className="lg-bot-mode-badge">{memories.length}</span>
+                )}
+              </button>
+            </div>
+
             {canOperate && (
               <button
                 type="button"
                 className="lg-btn sm"
                 disabled={patrolling}
                 onClick={() => void handleRunPatrol()}
+                title={text(language, "立即执行一次全盘现场取证巡检", "Run live fleet patrol now")}
               >
                 {patrolling ? <Loader2 size={13} className="lg-spin" /> : <Sparkles size={13} />}
-                {text(language, "立即巡检", "Patrol")}
+                <span>{text(language, "立即巡检", "Patrol")}</span>
               </button>
             )}
           </div>
         </div>
 
         {error && (
-          <div className="lg-notice error" style={{ margin: "8px 14px 0", fontSize: 12, flexShrink: 0 }}>
+          <div className="lg-notice danger" style={{ margin: "10px 16px 0", fontSize: 12, flexShrink: 0 }}>
             {error}
           </div>
         )}
 
-        {/* Memory Panel OR Chat Stream */}
-        {showMemories ? (
+        {/* VIEW 1: Dedicated Pending Approvals Queue */}
+        {viewMode === "approvals" ? (
           <div className="lg-bot-stream">
             <div className="lg-bot-stream-inner" style={{ gap: 12 }}>
-              <div style={{ fontSize: 12.5, color: "var(--lg-muted)", lineHeight: 1.55 }}>
-                {text(
-                  language,
-                  "管家会在对话中自动记住您确认的业务端口、可信程序和运维偏好（跨会话永久生效）；您也可以手动补充或删除。",
-                  "Long-term business facts and security preferences remembered across all conversations.",
-                )}
+              <div className="lg-bot-subview-bar">
+                <div className="lg-bot-filter-pills">
+                  {(["all", "L1", "L2"] as const).map((tier) => {
+                    const count =
+                      tier === "all"
+                        ? pendingQueue.length
+                        : pendingQueue.filter((p) => p.risk_tier === tier).length;
+                    return (
+                      <button
+                        key={tier}
+                        type="button"
+                        className={`lg-probe-pill${approvalFilter === tier ? " active" : ""}`}
+                        onClick={() => setApprovalFilter(tier)}
+                      >
+                        <span>
+                          {tier === "all"
+                            ? text(language, "全部待批", "All Pending")
+                            : tier === "L1"
+                              ? text(language, "L1 低风险", "L1 Low Risk")
+                              : text(language, "L2 高危确认", "L2 High Risk")}
+                        </span>
+                        <span className="lg-probe-pill-count">{count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {pendingL1InQueue.length >= 2 && canOperate && (
+                    <button
+                      type="button"
+                      className="lg-btn sm primary"
+                      onClick={async () => {
+                        try {
+                          await batchApproveBotProposalsV2(pendingL1InQueue.map((p) => p.id));
+                          emitToast(text(language, `已批量执行 ${pendingL1InQueue.length} 项 L1 低风险提案`, "Batch approved L1"), "ok");
+                          await refreshAllAfterAction();
+                        } catch (e) {
+                          setError(e instanceof Error ? e.message : String(e));
+                        }
+                      }}
+                    >
+                      <ShieldCheck size={13} />
+                      {text(language, `一键同意全部 L1 (${pendingL1InQueue.length})`, `Approve All L1 (${pendingL1InQueue.length})`)}
+                    </button>
+                  )}
+                  <button type="button" className="lg-btn sm" onClick={() => void loadPendingQueue()}>
+                    <RefreshCw size={12} /> {text(language, "刷新", "Refresh")}
+                  </button>
+                </div>
+              </div>
+
+              {filteredPendingQueue.length === 0 ? (
+                <div className="lg-bot-empty-state">
+                  <div className="lg-bot-empty-ico ok">
+                    <ShieldCheck size={24} />
+                  </div>
+                  <strong>{text(language, "当前没有待拍板的安全提案", "No pending security proposals")}</strong>
+                  <p>
+                    {text(
+                      language,
+                      "常规低危加固与已证实误报已由管家自主处理完毕；涉及 SSH、防火墙或组网隔离的高危操作会在此处等待您最终拍板。",
+                      "Verified routine fixes are handled autonomously; high-impact changes will queue here for your sign-off.",
+                    )}
+                  </p>
+                  {canOperate && (
+                    <button type="button" className="lg-btn sm primary" disabled={patrolling} onClick={() => void handleRunPatrol()}>
+                      <Sparkles size={13} /> {text(language, "立即执行一次全盘巡检", "Run Full Patrol")}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div style={{ display: "grid", gap: 10 }}>
+                  {filteredPendingQueue.map((p) => (
+                    <AiButlerProposalCard
+                      key={p.id}
+                      proposal={p}
+                      language={language}
+                      canOperate={canOperate}
+                      compact={compact}
+                      onUpdated={() => void refreshAllAfterAction()}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : viewMode === "memory" ? (
+          /* VIEW 2: Long-Term Memory Bank */
+          <div className="lg-bot-stream">
+            <div className="lg-bot-stream-inner" style={{ gap: 14 }}>
+              <div className="lg-bot-subview-desc">
+                <Brain size={15} style={{ color: "var(--lg-accent)", flexShrink: 0 }} />
+                <span>
+                  {text(
+                    language,
+                    "管家会在对话中自动记住您确认过的业务端口、可信程序和运维偏好（跨会话永久生效）；您也可以在此手动补充或删除。",
+                    "Long-term business facts and security preferences remembered across all conversations.",
+                  )}
+                </span>
               </div>
               {canOperate && (
-                <form onSubmit={(e) => void handleAddMemory(e)} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <form onSubmit={(e) => void handleAddMemory(e)} className="lg-inline-input-row">
                   <select
                     className="lg-select"
-                    style={{ width: 140, height: 36 }}
+                    style={{ width: 140 }}
                     value={newMemNode}
                     onChange={(e) => setNewMemNode(e.target.value)}
                   >
@@ -1040,44 +1536,47 @@ export function AiButlerWorkspace({
                   </select>
                   <input
                     className="lg-input"
-                    style={{ flex: 1, minWidth: 200, height: 36 }}
+                    style={{ flex: 1, minWidth: 200 }}
                     placeholder={text(language, "例：dmit.io 的 5029 端口是我自用的 AI 服务，不要禁", "e.g. dmit.io port 5029 is my normal AI service")}
                     value={newMemFact}
                     onChange={(e) => setNewMemFact(e.target.value)}
                   />
-                  <button type="submit" className="lg-btn primary" style={{ height: 36 }}>
+                  <button type="submit" className="lg-btn primary" disabled={!newMemFact.trim()}>
                     {text(language, "记住这条", "Save")}
                   </button>
                 </form>
               )}
               <div style={{ display: "grid", gap: 8 }}>
                 {memories.length === 0 ? (
-                  <div className="lg-empty">{text(language, "暂无已记住的业务偏好。", "No memories yet.")}</div>
+                  <div className="lg-bot-empty-state">
+                    <div className="lg-bot-empty-ico">
+                      <Brain size={22} />
+                    </div>
+                    <strong>{text(language, "暂无已记住的业务偏好", "No saved memories yet")}</strong>
+                    <p>
+                      {text(
+                        language,
+                        "在对话中告诉管家某个端口或服务是自用正常业务，它会自动沉淀到这里，避免以后反复误报。",
+                        "Tell the Butler about your trusted services or ports and it will remember them here.",
+                      )}
+                    </p>
+                  </div>
                 ) : (
                   memories.map((m) => (
-                    <div
-                      key={m.id}
-                      className="lg-evidence-item"
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: 10,
-                        background: "var(--lg-surface)",
-                      }}
-                    >
-                      <div>
-                        <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
-                          <span className="lg-badge unknown">{m.node_name || text(language, "全局", "Global")}</span>
-                          <span className="lg-badge info">{m.category}</span>
+                    <div key={m.id} className="lg-bot-mem-card">
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
+                          <span className="lg-prop-node mono">{m.node_name || text(language, "全局", "Global")}</span>
+                          <span className="lg-badge info" style={{ fontSize: 10.5, padding: "0 6px" }}>{m.category}</span>
                           <span style={{ fontSize: 11, color: "var(--lg-muted)" }}>{formatTime(m.updated_at, language)}</span>
                         </div>
-                        <div style={{ fontSize: 13 }}>{m.fact_text}</div>
+                        <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{m.fact_text}</div>
                       </div>
                       {canOperate && (
                         <button
                           type="button"
-                          className="lg-btn sm"
+                          className="lg-bot-icon-btn danger"
+                          title={text(language, "删除记忆", "Delete")}
                           onClick={async () => {
                             try {
                               await deleteBotMemoryV2(m.id);
@@ -1087,7 +1586,7 @@ export function AiButlerWorkspace({
                             }
                           }}
                         >
-                          <Trash2 size={13} />
+                          <Trash2 size={14} />
                         </button>
                       )}
                     </div>
@@ -1097,27 +1596,16 @@ export function AiButlerWorkspace({
             </div>
           </div>
         ) : (
+          /* VIEW 3: Primary Chat Workspace */
           <>
-            {/* Batch approve bar if multiple pending L1 proposals in session */}
             {pendingL1InSession.length >= 2 && canOperate && (
-              <div
-                style={{
-                  padding: "8px 16px",
-                  borderBottom: "1px solid var(--lg-border-soft)",
-                  background: "var(--lg-accent-soft)",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 8,
-                  fontSize: 12.5,
-                  flexShrink: 0,
-                }}
-              >
-                <span style={{ fontWeight: 500 }}>
+              <div className="lg-bot-batch-strip">
+                <span>
+                  <Radio size={13} style={{ color: "var(--lg-accent)" }} />
                   {text(
                     language,
                     `本会话有 ${pendingL1InSession.length} 项 L1 低风险提案待您拍板`,
-                    `${pendingL1InSession.length} L1 low-risk proposals ready`,
+                    `${pendingL1InSession.length} L1 low-risk proposals awaiting approval`,
                   )}
                 </span>
                 <button
@@ -1127,8 +1615,7 @@ export function AiButlerWorkspace({
                     try {
                       await batchApproveBotProposalsV2(pendingL1InSession.map((p) => p.id));
                       emitToast(text(language, "已批量下发 L1 低风险提案", "Batch approved L1 proposals"), "ok");
-                      await loadActiveSession(activeSessionId);
-                      onDataChanged?.();
+                      await refreshAllAfterAction();
                     } catch (e) {
                       setError(e instanceof Error ? e.message : String(e));
                     }
@@ -1139,40 +1626,37 @@ export function AiButlerWorkspace({
               </div>
             )}
 
-            {/* Chat Message Timeline (Inner Scroll Only) */}
             <div className="lg-bot-stream">
               <div className="lg-bot-stream-inner">
                 {messages.length === 0 && unattachedProposals.length === 0 ? (
-                  <div style={{ display: "grid", gap: 18, padding: compact ? "10px 4px" : "28px 6px", maxWidth: 680, margin: "0 auto", width: "100%" }}>
-                    <div style={{ textAlign: "center", display: "grid", justifyItems: "center", gap: 8 }}>
-                      <div
-                        className="lg-bot-avatar"
-                        style={{ width: 48, height: 48, borderRadius: 15, boxShadow: "0 8px 24px rgba(37, 99, 235, 0.28)" }}
-                      >
-                        <Bot size={26} />
+                  <div className={`lg-bot-welcome${compact ? " compact" : ""}`}>
+                    <div className="lg-bot-welcome-hero">
+                      <div className="lg-bot-avatar lg">
+                        <Bot size={24} />
                       </div>
-                      <div style={{ fontWeight: 700, fontSize: 16.5, letterSpacing: "-0.01em" }}>
-                        {text(language, "LiteGuard AI 安全运维超级管家", "LiteGuard AI Security Butler")}
-                      </div>
-                      <div style={{ fontSize: 13, color: "var(--lg-muted)", maxWidth: 520, lineHeight: 1.6 }}>
+                      <h2>{text(language, "LiteGuard AI 安全运维管家", "LiteGuard AI Security Butler")}</h2>
+                      <p>
                         {text(
                           language,
-                          "支持多轮连续追问与长期业务记忆；自动甄别真假风险并生成清晰的待拍板操作清单，确认后安全下发并复检。",
-                          "Multi-turn context + long-term memory + clear guarded execution cards.",
+                          "自主连线主机现场取证、甄别误报与真实威胁；低危安全项自动修复，高危变更生成清晰提案等您拍板。",
+                          "Live host forensics, false-positive verification, autonomous L1 fixes, and guarded L2 approvals.",
                         )}
-                      </div>
+                      </p>
                     </div>
                     <div className="lg-bot-quick-grid">
-                      {QUICK_PROMPTS.map((q) => (
+                      {STARTER_CARDS.map((card) => (
                         <button
-                          key={q}
+                          key={card.titleZh}
                           type="button"
                           className="lg-bot-quick-card"
                           disabled={!canOperate}
-                          onClick={() => void handleSend(q)}
+                          onClick={() => void handleSend(language === "zh" ? card.promptZh : card.promptEn)}
                         >
-                          <Sparkles size={14} style={{ flexShrink: 0, marginTop: 2, color: "var(--lg-accent)" }} />
-                          <span>{q}</span>
+                          <span className="lg-bot-quick-ico">{card.icon}</span>
+                          <span className="lg-bot-quick-copy">
+                            <strong>{language === "zh" ? card.titleZh : card.titleEn}</strong>
+                            <small>{language === "zh" ? card.descZh : card.descEn}</small>
+                          </span>
                         </button>
                       ))}
                     </div>
@@ -1184,158 +1668,117 @@ export function AiButlerWorkspace({
                         <div key={msg.id} className="lg-bot-receipt">
                           <CheckCircle2 size={13} style={{ color: "var(--lg-ok)", flexShrink: 0 }} />
                           <span style={{ minWidth: 0, wordBreak: "break-word" }}>{msg.content}</span>
-                          <span style={{ flexShrink: 0, fontSize: 11, opacity: 0.78 }}>{formatTime(msg.created_at, language)}</span>
+                          <span className="lg-bot-receipt-time">{formatTime(msg.created_at, language)}</span>
                         </div>
                       );
                     }
                     const isUser = msg.role === "user";
                     const attached = proposalsByMessage.get(msg.id) ?? [];
                     return (
-                      <div
-                        key={msg.id}
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 10,
-                          minWidth: 0,
-                        }}
-                      >
+                      <div key={msg.id} className="lg-bot-turn">
                         {isUser ? (
                           <div className="lg-bot-bubble-user">{msg.content}</div>
                         ) : (
                           <div className="lg-bot-msg-row-ai">
                             {!compact && (
                               <div className="lg-bot-avatar">
-                                <Bot size={16} />
+                                <Bot size={15} />
                               </div>
                             )}
-                            <div className="lg-bot-bubble-ai">
-                              <div
-                                style={{
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                  gap: 8,
-                                  marginBottom: 10,
-                                  paddingBottom: 7,
-                                  borderBottom: "1px solid var(--lg-border-soft)",
-                                  fontSize: 11.5,
-                                  color: "var(--lg-muted)",
-                                }}
-                              >
-                                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
-                                  <strong style={{ color: "var(--lg-text)" }}>{msg.provider_name || "AI 安全管家"}</strong>
+                            <div className="lg-bot-msg-col">
+                              <div className="lg-bot-ai-meta">
+                                <div className="lg-bot-ai-meta-left">
+                                  <strong>{msg.provider_name || text(language, "AI 安全管家", "AI Butler")}</strong>
                                   {msg.model_name && (
-                                    <span className="lg-badge unknown mono" style={{ fontSize: 10.5, padding: "0 6px" }}>
-                                      {msg.model_name}
-                                    </span>
+                                    <span className="lg-bot-model-chip mono">{msg.model_name}</span>
                                   )}
                                   {msg.tool_calls_count > 0 && (
-                                    <span className="lg-badge info" style={{ fontSize: 10.5, padding: "0 6px" }}>
-                                      已现场查证/处置 {msg.tool_calls_count} 步
+                                    <span className="lg-bot-trace-chip">
+                                      <Sparkles size={11} />
+                                      {text(language, `现场查证/处置 ${msg.tool_calls_count} 步`, `${msg.tool_calls_count} live checks`)}
                                     </span>
                                   )}
-                                </span>
-                                <span style={{ flexShrink: 0 }}>{formatTime(msg.created_at, language)}</span>
+                                </div>
+                                <span className="lg-bot-ai-time">{formatTime(msg.created_at, language)}</span>
                               </div>
-                              {Array.isArray(msg.tool_trace) && msg.tool_trace.length > 0 && (
-                                <details
-                                  style={{
-                                    marginBottom: 10,
-                                    borderRadius: 8,
-                                    border: "1px solid var(--lg-border-soft)",
-                                    background: "var(--lg-surface-2, rgba(148,163,184,0.08))",
-                                    padding: "6px 10px",
-                                    fontSize: 12,
-                                  }}
-                                >
-                                  <summary style={{ cursor: "pointer", fontWeight: 600, color: "var(--lg-muted)", userSelect: "none" }}>
-                                    {text(
-                                      language,
-                                      `查看管家现场取证与自主处置轨迹（共 ${msg.tool_trace.length} 步）`,
-                                      `Inspect forensic & autonomous execution trace (${msg.tool_trace.length} steps)`,
-                                    )}
-                                  </summary>
-                                  <div style={{ display: "grid", gap: 5, marginTop: 8 }}>
-                                    {msg.tool_trace.map((st) => (
-                                      <div
-                                        key={`${msg.id}-tr-${st.step}`}
-                                        style={{
-                                          display: "flex",
-                                          alignItems: "center",
-                                          justifyContent: "space-between",
-                                          gap: 8,
-                                          fontSize: 11.5,
-                                          padding: "3px 6px",
-                                          borderRadius: 6,
-                                          background: "var(--lg-surface)",
-                                        }}
-                                      >
-                                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                                          <span
-                                            className={`lg-badge ${
-                                              st.kind === "auto_action"
-                                                ? st.ok
-                                                  ? "low"
-                                                  : "medium"
+
+                              <div className="lg-bot-bubble-ai">
+                                {Array.isArray(msg.tool_trace) && msg.tool_trace.length > 0 && (
+                                  <details className="lg-bot-trace-box">
+                                    <summary>
+                                      <span>
+                                        {text(
+                                          language,
+                                          `查看现场取证与自主处置轨迹（${msg.tool_trace.length} 步）`,
+                                          `Inspect live forensic & execution trace (${msg.tool_trace.length} steps)`,
+                                        )}
+                                      </span>
+                                    </summary>
+                                    <div className="lg-bot-trace-list">
+                                      {msg.tool_trace.map((st) => (
+                                        <div key={`${msg.id}-tr-${st.step}`} className="lg-bot-trace-step">
+                                          <span className="lg-bot-trace-step-main">
+                                            <span
+                                              className={`lg-badge ${
+                                                st.kind === "auto_action"
+                                                  ? st.ok
+                                                    ? "pass"
+                                                    : "warn"
+                                                  : st.kind === "forensic"
+                                                    ? "info"
+                                                    : "unknown"
+                                              }`}
+                                              style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}
+                                            >
+                                              {st.kind === "auto_action"
+                                                ? text(language, "自主处置", "Auto")
                                                 : st.kind === "forensic"
-                                                  ? "info"
-                                                  : "unknown"
-                                            }`}
-                                            style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}
-                                          >
-                                            {st.kind === "auto_action"
-                                              ? "自主处置"
-                                              : st.kind === "forensic"
-                                                ? "现场取证"
-                                                : "查证"}
+                                                  ? text(language, "现场取证", "Forensic")
+                                                  : text(language, "查证", "Check")}
+                                            </span>
+                                            <span className="lg-bot-trace-summary">
+                                              {st.summary}
+                                              {st.target ? ` (${st.target})` : ""}
+                                            </span>
                                           </span>
-                                          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                            {st.summary}
-                                            {st.target ? ` (${st.target})` : ""}
-                                          </span>
-                                        </span>
-                                        <span className="mono" style={{ fontSize: 10.5, color: "var(--lg-muted)", flexShrink: 0 }}>
-                                          {st.duration_ms}ms
-                                        </span>
-                                      </div>
-                                    ))}
-                                  </div>
-                                </details>
+                                          <span className="mono lg-bot-trace-ms">{st.duration_ms}ms</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </details>
+                                )}
+                                <RichMarkdown content={msg.content} language={language} />
+                              </div>
+
+                              {attached.length > 0 && (
+                                <div className="lg-bot-proposals-stack">
+                                  {attached.map((p) => (
+                                    <AiButlerProposalCard
+                                      key={p.id}
+                                      proposal={p}
+                                      language={language}
+                                      canOperate={canOperate}
+                                      compact={compact}
+                                      onUpdated={() => void refreshAllAfterAction()}
+                                    />
+                                  ))}
+                                </div>
                               )}
-                              {renderFormattedReply(msg.content)}
                             </div>
-                          </div>
-                        )}
-                        {attached.length > 0 && (
-                          <div style={{ display: "grid", gap: 8, paddingLeft: compact ? 0 : 40 }}>
-                            {attached.map((p) => (
-                              <AiButlerProposalCard
-                                key={p.id}
-                                proposal={p}
-                                language={language}
-                                canOperate={canOperate}
-                                compact={compact}
-                                onUpdated={() => {
-                                  void loadActiveSession(activeSessionId);
-                                  void loadSessions();
-                                  onDataChanged?.();
-                                }}
-                              />
-                            ))}
                           </div>
                         )}
                       </div>
                     );
                   })
                 )}
+
                 {unattachedProposals.length > 0 && (
-                  <div style={{ display: "grid", gap: 8, paddingLeft: compact ? 0 : 40 }}>
-                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--lg-muted)" }}>
+                  <div className="lg-bot-proposals-stack" style={{ paddingLeft: compact ? 0 : 40 }}>
+                    <div className="lg-bot-section-caption">
                       {text(
                         language,
-                        `本会话自主执行记录与独立提案（${unattachedProposals.length}）`,
-                        `Autonomous actions & session proposals (${unattachedProposals.length})`,
+                        `自主执行记录与独立提案（${unattachedProposals.length}）`,
+                        `Autonomous records & proposals (${unattachedProposals.length})`,
                       )}
                     </div>
                     {unattachedProposals.map((p) => (
@@ -1345,32 +1788,28 @@ export function AiButlerWorkspace({
                         language={language}
                         canOperate={canOperate}
                         compact={compact}
-                        onUpdated={() => {
-                          void loadActiveSession(activeSessionId);
-                          void loadSessions();
-                          onDataChanged?.();
-                        }}
+                        onUpdated={() => void refreshAllAfterAction()}
                       />
                     ))}
                   </div>
                 )}
+
                 {sending && (
                   <div className="lg-bot-msg-row-ai">
                     {!compact && (
                       <div className="lg-bot-avatar">
-                        <Bot size={16} />
+                        <Bot size={15} />
                       </div>
                     )}
-                    <div
-                      className="lg-bot-bubble-ai"
-                      style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--lg-muted)", flex: "0 1 auto" }}
-                    >
+                    <div className="lg-bot-thinking">
                       <Loader2 size={14} className="lg-spin" style={{ color: "var(--lg-accent)" }} />
-                      {text(
-                        language,
-                        "管家正在并发现场取证（日志/进程/Docker/Tailscale）并自主处理低风险隐患…",
-                        "Butler is running live forensics and autonomous L1 verification...",
-                      )}
+                      <span>
+                        {text(
+                          language,
+                          "管家正在并发现场取证（日志 / 进程 / Docker / Tailscale）并核验低危隐患…",
+                          "Butler is running live host forensics and autonomous verification...",
+                        )}
+                      </span>
                     </div>
                   </div>
                 )}
@@ -1378,22 +1817,22 @@ export function AiButlerWorkspace({
               </div>
             </div>
 
-            {/* Modern Unified Bottom Composer */}
+            {/* Clean Elevated Bottom Composer */}
             <div className="lg-bot-composer">
               <div className="lg-bot-composer-inner">
                 <div className="lg-bot-composer-box">
                   <textarea
                     className="lg-bot-textarea"
-                    rows={compact ? 2 : 2}
+                    rows={2}
                     disabled={!canOperate || sending}
                     placeholder={
                       canOperate
                         ? text(
                             language,
-                            "直接交代任务或追问，例如：“把 dmit.io 的 5029 加入白名单，并把几台机器异常权限修了”",
+                            "直接向安全管家提问或下达排查任务（例如：“排查 aliyun-shanghai 最近的告警是不是误报”）",
                             "Ask or instruct your Security Butler...",
                           )
-                        : text(language, "当前只读账号仅可查看对话与提案记录", "Read-only account cannot send Bot commands")
+                        : text(language, "当前只读账号仅可查看对话与提案记录", "Read-only account cannot send commands")
                     }
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
@@ -1405,24 +1844,23 @@ export function AiButlerWorkspace({
                     }}
                   />
                   <div className="lg-bot-composer-foot">
-                    <div style={{ fontSize: 11, color: "var(--lg-muted)", display: "flex", alignItems: "center", gap: 8, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <div className="lg-bot-composer-hint">
                       <span>
                         {text(
                           language,
-                          "Enter 发送 · Shift+Enter 换行 · L1 一键直执 / L2 二次确认",
+                          "Enter 发送 · Shift+Enter 换行 · L1/L2 防失联护栏生效中",
                           "Enter to send · Guarded L1/L2 execution",
                         )}
                       </span>
                       {hasExecuting && (
-                        <span style={{ color: "var(--lg-accent)", fontWeight: 600 }}>
+                        <span className="lg-bot-syncing">
                           · {text(language, "同步节点回执中…", "Syncing receipts...")}
                         </span>
                       )}
                     </div>
                     <button
                       type="button"
-                      className="lg-btn sm primary"
-                      style={{ height: 30, padding: "0 12px", borderRadius: 9, flexShrink: 0 }}
+                      className="lg-btn sm primary lg-bot-send-btn"
                       disabled={!canOperate || sending || !draft.trim()}
                       onClick={() => void handleSend()}
                     >
