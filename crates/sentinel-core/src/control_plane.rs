@@ -905,8 +905,48 @@ fn validate_inspect_forensics_args(args: &Value) -> Result<(), String> {
             }
             Ok(())
         }
+        "network_docker" => {
+            if let Some(p) = obj.get("port").and_then(Value::as_u64) {
+                if p == 0 || p > 65535 {
+                    return Err("inspect_forensics network_docker port must be 1..=65535".to_string());
+                }
+            }
+            if let Some(c) = obj.get("container").and_then(Value::as_str) {
+                if c.len() > 96 {
+                    return Err("inspect_forensics network_docker container filter too long".to_string());
+                }
+            }
+            Ok(())
+        }
+        "service_auth" => {
+            if let Some(svc) = obj.get("service").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if svc.len() > 64
+                    || !svc
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+                {
+                    return Err("inspect_forensics service_auth service name invalid".to_string());
+                }
+            }
+            if let Some(kw) = obj
+                .get("keyword")
+                .or_else(|| obj.get("query"))
+                .and_then(Value::as_str)
+            {
+                if kw.len() > 128 {
+                    return Err("inspect_forensics service_auth keyword too long".to_string());
+                }
+            }
+            if let Some(m) = obj.get("max_lines").and_then(Value::as_u64) {
+                if m == 0 || m > 80 {
+                    return Err("inspect_forensics service_auth max_lines must be 1..=80".to_string());
+                }
+            }
+            Ok(())
+        }
+        "tailscale_mesh" => Ok(()),
         _ => Err(format!(
-            "inspect_forensics mode '{mode}' must be one of web_logs|process_context|file_summary"
+            "inspect_forensics mode '{mode}' must be one of web_logs|process_context|file_summary|network_docker|service_auth|tailscale_mesh"
         )),
     }
 }
@@ -1308,6 +1348,34 @@ mod tests {
                 "path must be rejected: {blocked}"
             );
         }
+        assert!(validate_remote_command(
+            "inspect_forensics",
+            &serde_json::json!({ "mode": "network_docker", "port": 10056 }),
+            &[],
+            3600
+        )
+        .is_ok());
+        assert!(validate_remote_command(
+            "inspect_forensics",
+            &serde_json::json!({ "mode": "service_auth", "service": "ssh.service", "keyword": "Failed" }),
+            &[],
+            3600
+        )
+        .is_ok());
+        assert!(validate_remote_command(
+            "inspect_forensics",
+            &serde_json::json!({ "mode": "service_auth", "service": "ssh;rm -rf /" }),
+            &[],
+            3600
+        )
+        .is_err());
+        assert!(validate_remote_command(
+            "inspect_forensics",
+            &serde_json::json!({ "mode": "tailscale_mesh" }),
+            &[],
+            3600
+        )
+        .is_ok());
         assert!(validate_remote_command(
             "inspect_forensics",
             &serde_json::json!({ "mode": "shell_exec", "cmd": "id" }),

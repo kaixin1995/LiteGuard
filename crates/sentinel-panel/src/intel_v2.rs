@@ -557,6 +557,7 @@ fn normalize_provider_kind(raw: &str, request_id: &str) -> Result<String, V2ApiE
             | "crowdsec_blocklist"
             | "spamhaus_drop"
             | "emerging_threats"
+            | "ai_butler_kb"
             | "manual"
             | "custom_cidr_list"
     ) {
@@ -578,7 +579,7 @@ pub(super) async fn intel_summary(
     let request_id = request_id_from_headers(&headers);
     let _ = require_session(&state, &headers, &request_id).await?;
 
-    let (feed_count, enabled_feeds, indicator_count, top_scenarios, recent_hits) = {
+    let (feed_count, enabled_feeds, indicator_count, top_scenarios, recent_hits, kb_entries) = {
         let conn = state
             .repo
             .connection
@@ -663,12 +664,14 @@ pub(super) async fn intel_summary(
             }
         }
 
+        let kb_entries = list_ai_threat_kb_entries(&conn, 30);
         (
             feed_count,
             enabled_feeds,
             indicator_count,
             top_scenarios,
             recent_hits,
+            kb_entries,
         )
     };
 
@@ -680,6 +683,7 @@ pub(super) async fn intel_summary(
             "indicator_count": indicator_count,
             "top_scenarios": top_scenarios,
             "recent_hits": recent_hits,
+            "kb_entries": kb_entries,
             "presets": preset_feed_catalog(),
         }),
     ))
@@ -1323,4 +1327,497 @@ pub(super) async fn intel_lookup(
             "plain_advice": plain_advice,
         }),
     ))
+}
+
+pub(super) const AI_BUTLER_KB_FEED_ID: &str = "ai-butler-threat-kb";
+
+pub(super) fn list_ai_threat_kb_entries(conn: &Connection, limit: i64) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, pattern_key, category, scenario, risk_level, title, summary_plain,
+                indicators_json, countermeasure, confidence, source, hit_count, updated_at
+         FROM ai_threat_kb_entries
+         ORDER BY updated_at DESC
+         LIMIT ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![limit.clamp(1, 100)], |r| {
+            let ind_raw: String = r.get(7)?;
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "pattern_key": r.get::<_, String>(1)?,
+                "category": r.get::<_, String>(2)?,
+                "scenario": r.get::<_, String>(3)?,
+                "risk_level": r.get::<_, String>(4)?,
+                "title": r.get::<_, String>(5)?,
+                "summary_plain": r.get::<_, String>(6)?,
+                "indicators": serde_json::from_str::<Value>(&ind_raw).unwrap_or_else(|_| json!([])),
+                "countermeasure": r.get::<_, String>(8)?,
+                "confidence": r.get::<_, String>(9)?,
+                "source": r.get::<_, String>(10)?,
+                "hit_count": r.get::<_, i64>(11)?,
+                "updated_at": r.get::<_, String>(12)?,
+            }))
+        }) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
+}
+
+fn collect_protected_ips_for_kb(conn: &Connection) -> BTreeSet<String> {
+    let mut protected = BTreeSet::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT cidr FROM whitelist_entries LIMIT 500") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for c in rows.flatten() {
+                protected.insert(c.trim().to_string());
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT COALESCE(rescue_ips_json, '[]'), COALESCE(capabilities_json, '{}') FROM node_meta",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (rj, cj) in rows.flatten() {
+                if let Ok(arr) = serde_json::from_str::<Vec<String>>(&rj) {
+                    for ip in arr {
+                        protected.insert(ip.trim().to_string());
+                    }
+                }
+                if let Ok(caps) = serde_json::from_str::<Value>(&cj) {
+                    if let Some(peers) = caps["anti_lockout"]["active_ssh_peers"].as_array() {
+                        for p in peers {
+                            if let Some(s) = p.as_str() {
+                                protected.insert(s.trim().to_string());
+                            }
+                        }
+                    }
+                    if let Some(gw) = caps["anti_lockout"]["default_gateway"].as_str() {
+                        protected.insert(gw.trim().to_string());
+                    }
+                    if let Some(panel_ip) = caps["anti_lockout"]["panel_control_ip"].as_str() {
+                        protected.insert(panel_ip.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    protected
+}
+
+fn is_protected_against_kb(ip: IpAddr, protected_entries: &BTreeSet<String>) -> bool {
+    let norm = unwrap_mapped_ip(ip);
+    if is_non_public_ip(norm)
+        || is_cloud_metadata_ip(norm)
+        || sentinel_core::control_plane::is_tailscale_or_mesh_ip(norm)
+        || norm.is_unspecified()
+        || norm.is_multicast()
+    {
+        return true;
+    }
+    let ip_str = norm.to_string();
+    if protected_entries.contains(&ip_str) {
+        return true;
+    }
+    protected_entries.iter().any(|entry| {
+        safe_cidr_network_and_prefix(entry)
+            .is_some_and(|(_, net, pref)| ip_matches_cidr_parts(norm, net, pref))
+    })
+}
+
+/// Upsert AI-verified public attacker indicators & threat knowledge cards into the built-in
+/// `AI 安全管家危险知识库` feed. Strictly vetoes private/Tailscale/SSH/gateway/rescue/whitelist IPs.
+pub(super) fn upsert_ai_threat_kb_internal(
+    state: &AppState,
+    indicators: &[Value],
+    kb_entries: &[Value],
+) -> Result<Value, String> {
+    let mut conn = state
+        .repo
+        .connection
+        .lock()
+        .map_err(|e| format!("db lock error: {e}"))?;
+    let protected = collect_protected_ips_for_kb(&conn);
+    let now = Utc::now().to_rfc3339();
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO threat_intel_feeds
+         (id, name, provider_kind, url, api_key_cipher, allow_private_network, enabled, sync_interval_seconds,
+          last_sync_at, last_status, last_error, indicator_count, created_at, updated_at)
+         VALUES (?1, 'AI 安全管家危险知识库', 'ai_butler_kb', '', '', 0, 1, 3600, ?2, 'synced', '', 0, ?2, ?2)
+         ON CONFLICT(id) DO UPDATE SET
+           enabled = 1,
+           last_sync_at = excluded.last_sync_at,
+           last_status = 'synced',
+           last_error = '',
+           updated_at = excluded.updated_at",
+        params![AI_BUTLER_KB_FEED_ID, now],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut added_indicators = 0usize;
+    let mut skipped_protected: Vec<String> = Vec::new();
+    for item in indicators.iter().take(100) {
+        let raw_val = item["value"]
+            .as_str()
+            .or_else(|| item["ip"].as_str())
+            .or_else(|| item.as_str())
+            .unwrap_or("")
+            .trim();
+        if raw_val.is_empty() {
+            continue;
+        }
+        let scenario: String = item["scenario"]
+            .as_str()
+            .unwrap_or("ai-butler/verified-threat")
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        let reason: String = item["reason"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().chars().take(240).collect())
+            .unwrap_or_else(|| humanize_crowdsec_scenario(&scenario).to_string());
+        let confidence = match item["confidence"].as_str().unwrap_or("high") {
+            "medium" => "medium",
+            "low" => "low",
+            _ => "high",
+        };
+
+        if raw_val.contains('/') {
+            if let Some((norm_cidr, net_ip, _)) = safe_cidr_network_and_prefix(raw_val) {
+                if is_protected_against_kb(net_ip, &protected) {
+                    skipped_protected.push(raw_val.to_string());
+                    continue;
+                }
+                let _ = tx.execute(
+                    "DELETE FROM threat_intel_indicators WHERE feed_id = ?1 AND value = ?2",
+                    params![AI_BUTLER_KB_FEED_ID, norm_cidr],
+                );
+                tx.execute(
+                    "INSERT INTO threat_intel_indicators
+                     (id, feed_id, indicator_type, value, network_cidr, scenario, reason, confidence, updated_at)
+                     VALUES (?1, ?2, 'cidr', ?3, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        AI_BUTLER_KB_FEED_ID,
+                        norm_cidr,
+                        scenario,
+                        reason,
+                        confidence,
+                        now
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                added_indicators += 1;
+            }
+        } else if let Ok(ip) = raw_val.parse::<IpAddr>() {
+            let norm = unwrap_mapped_ip(ip);
+            if is_protected_against_kb(norm, &protected) {
+                skipped_protected.push(raw_val.to_string());
+                continue;
+            }
+            let ip_str = norm.to_string();
+            let _ = tx.execute(
+                "DELETE FROM threat_intel_indicators WHERE feed_id = ?1 AND value = ?2",
+                params![AI_BUTLER_KB_FEED_ID, ip_str],
+            );
+            tx.execute(
+                "INSERT INTO threat_intel_indicators
+                 (id, feed_id, indicator_type, value, network_cidr, scenario, reason, confidence, updated_at)
+                 VALUES (?1, ?2, 'ip', ?3, '', ?4, ?5, ?6, ?7)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    AI_BUTLER_KB_FEED_ID,
+                    ip_str,
+                    scenario,
+                    reason,
+                    confidence,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            added_indicators += 1;
+        }
+    }
+
+    let mut upserted_entries = 0usize;
+    for entry in kb_entries.iter().take(25) {
+        let title: String = entry["title"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        if title.is_empty() {
+            continue;
+        }
+        let pattern_key: String = entry["pattern_key"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().chars().take(96).collect())
+            .unwrap_or_else(|| {
+                let slug: String = title
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                    .take(48)
+                    .collect();
+                if slug.is_empty() {
+                    format!("kb-{}", Uuid::new_v4())
+                } else {
+                    format!("kb-{}", slug.to_ascii_lowercase())
+                }
+            });
+        let category: String = entry["category"]
+            .as_str()
+            .unwrap_or("threat")
+            .trim()
+            .chars()
+            .take(40)
+            .collect();
+        let scenario: String = entry["scenario"]
+            .as_str()
+            .unwrap_or("ai-butler/knowledge")
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        let risk_level = match entry["risk_level"].as_str().unwrap_or("high") {
+            "critical" => "critical",
+            "medium" => "medium",
+            "low" => "low",
+            _ => "high",
+        };
+        let summary_plain: String = entry["summary_plain"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(500)
+            .collect();
+        let countermeasure: String = entry["countermeasure"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(400)
+            .collect();
+        let confidence = match entry["confidence"].as_str().unwrap_or("high") {
+            "medium" => "medium",
+            "low" => "low",
+            _ => "high",
+        };
+        let source: String = entry["source"]
+            .as_str()
+            .unwrap_or("ai_butler")
+            .trim()
+            .chars()
+            .take(48)
+            .collect();
+        let ind_json = serde_json::to_string(
+            entry
+                .get("indicators")
+                .filter(|v| v.is_array())
+                .unwrap_or(&json!([])),
+        )
+        .unwrap_or_else(|_| "[]".to_string());
+        let hit_count = entry["hit_count"].as_i64().unwrap_or(1).max(0);
+
+        tx.execute(
+            "INSERT INTO ai_threat_kb_entries
+             (id, pattern_key, category, scenario, risk_level, title, summary_plain,
+              indicators_json, countermeasure, confidence, source, hit_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(pattern_key) DO UPDATE SET
+               category = excluded.category,
+               scenario = excluded.scenario,
+               risk_level = excluded.risk_level,
+               title = excluded.title,
+               summary_plain = excluded.summary_plain,
+               indicators_json = excluded.indicators_json,
+               countermeasure = excluded.countermeasure,
+               confidence = excluded.confidence,
+               source = excluded.source,
+               hit_count = MAX(ai_threat_kb_entries.hit_count, excluded.hit_count),
+               updated_at = excluded.updated_at",
+            params![
+                Uuid::new_v4().to_string(),
+                pattern_key,
+                category,
+                scenario,
+                risk_level,
+                title,
+                summary_plain,
+                ind_json,
+                countermeasure,
+                confidence,
+                source,
+                hit_count,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        upserted_entries += 1;
+    }
+
+    let total_kb_indicators: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM threat_intel_indicators WHERE feed_id = ?1",
+            params![AI_BUTLER_KB_FEED_ID],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    tx.execute(
+        "UPDATE threat_intel_feeds SET indicator_count = ?1, updated_at = ?2 WHERE id = ?3",
+        params![total_kb_indicators, now, AI_BUTLER_KB_FEED_ID],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "ok": true,
+        "added_indicators": added_indicators,
+        "total_kb_indicators": total_kb_indicators,
+        "upserted_kb_entries": upserted_entries,
+        "skipped_protected_ips": skipped_protected,
+        "updated_at": now,
+    }))
+}
+
+/// Sync all enabled remote threat intelligence feeds (CrowdSec LAPI, Spamhaus DROP, EmergingThreats, etc.).
+pub(super) async fn sync_all_enabled_feeds_internal(state: &AppState) -> Value {
+    let feeds: Vec<(String, String, String, String, String, bool)> = {
+        let Ok(conn) = state.repo.connection.lock() else {
+            return json!({ "ok": false, "error": "db_lock" });
+        };
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, provider_kind, url, api_key_cipher, allow_private_network
+             FROM threat_intel_feeds
+             WHERE enabled = 1 AND provider_kind NOT IN ('manual', 'ai_butler_kb') AND url != ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
+    };
+
+    let mut results = Vec::new();
+    let mut synced_total = 0i64;
+    for (feed_id, name, kind, url, cipher, allow_private) in feeds {
+        let api_key = if cipher.is_empty() {
+            None
+        } else {
+            state
+                .master_key
+                .decrypt_with_aad(&format!("intel-feed:{feed_id}"), &cipher)
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+        };
+        let validated = validate_intel_or_ai_url_and_resolve(
+            &url,
+            allow_private,
+            "ssrf_blocked_intel_url",
+            "intel_dns_failed",
+        )
+        .await;
+        let Ok((parsed_url, addrs)) = validated else {
+            let msg = "URL 校验或 DNS 解析失败".to_string();
+            let _ = record_feed_sync_error(state, &feed_id, &msg);
+            results.push(json!({ "feed_id": feed_id, "name": name, "ok": false, "error": msg }));
+            continue;
+        };
+        let Ok(client) = build_pinned_http_client(&parsed_url, &addrs, 15) else {
+            continue;
+        };
+        let mut req = client.get(parsed_url);
+        if let Some(key) = api_key {
+            if kind == "crowdsec_lapi" || url.contains("/v1/decisions") {
+                req = req.header("X-Api-Key", key);
+            } else {
+                req = req.bearer_auth(key);
+            }
+        }
+        let resp = match req.send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                let msg = format!("HTTP {}", r.status().as_u16());
+                let _ = record_feed_sync_error(state, &feed_id, &msg);
+                results.push(json!({ "feed_id": feed_id, "name": name, "ok": false, "error": msg }));
+                continue;
+            }
+            Err(err) => {
+                let msg = format!("拉取失败: {err}");
+                let _ = record_feed_sync_error(state, &feed_id, &msg);
+                results.push(json!({ "feed_id": feed_id, "name": name, "ok": false, "error": msg }));
+                continue;
+            }
+        };
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        if bytes.len() > MAX_FEED_BODY_BYTES {
+            let _ = record_feed_sync_error(state, &feed_id, "响应超过 4 MiB 上限");
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        let parsed = parse_feed_indicators(&raw, &kind);
+        let count = parsed.len() as i64;
+        let now = Utc::now().to_rfc3339();
+        if let Ok(mut conn) = state.repo.connection.lock() {
+            if let Ok(tx) = conn.transaction() {
+                let _ = tx.execute(
+                    "DELETE FROM threat_intel_indicators WHERE feed_id = ?1",
+                    params![feed_id],
+                );
+                for item in &parsed {
+                    let _ = tx.execute(
+                        "INSERT INTO threat_intel_indicators
+                         (id, feed_id, indicator_type, value, network_cidr, scenario, reason, confidence, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            feed_id,
+                            item.indicator_type,
+                            item.value,
+                            item.network_cidr,
+                            item.scenario,
+                            item.reason,
+                            item.confidence,
+                            now
+                        ],
+                    );
+                }
+                let _ = tx.execute(
+                    "UPDATE threat_intel_feeds
+                     SET last_sync_at = ?1, last_status = 'synced', last_error = '', indicator_count = ?2, updated_at = ?1
+                     WHERE id = ?3",
+                    params![now, count, feed_id],
+                );
+                let _ = tx.commit();
+            }
+        }
+        synced_total += count;
+        results.push(json!({ "feed_id": feed_id, "name": name, "ok": true, "indicator_count": count }));
+    }
+
+    json!({
+        "ok": true,
+        "feeds_synced": results.len(),
+        "total_indicators": synced_total,
+        "results": results,
+    })
 }

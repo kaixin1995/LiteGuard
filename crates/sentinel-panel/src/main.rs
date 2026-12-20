@@ -1190,7 +1190,15 @@ fn build_router(
             post(intel_v2::intel_feeds_sync).layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route("/api/v2/intel/lookup", get(intel_v2::intel_lookup))
+        .route(
+            "/api/v2/intel/ai-refresh",
+            post(ai_bot::intel_ai_refresh).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
         .route("/api/v2/mesh/summary", get(ai_pi::mesh_summary))
+        .route(
+            "/api/v2/mesh/ai-audit",
+            post(ai_bot::mesh_ai_audit).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
         .route(
             "/api/v2/ai/providers",
             get(ai_pi::ai_providers_list)

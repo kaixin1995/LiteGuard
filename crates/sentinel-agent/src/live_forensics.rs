@@ -29,6 +29,9 @@ pub fn execute_live_forensic_inspection(
         "web_logs" => inspect_web_logs(config, args),
         "process_context" => inspect_process_context(args),
         "file_summary" => inspect_file_summary(args),
+        "network_docker" => inspect_network_docker(args),
+        "service_auth" => inspect_service_auth(args),
+        "tailscale_mesh" => inspect_tailscale_mesh(),
         _ => Err(SentinelError::Config(format!(
             "unsupported forensic inspection mode: {mode}"
         ))),
@@ -575,6 +578,362 @@ fn try_decode_printable_b64(token: &str) -> Option<String> {
     }
     let s = String::from_utf8_lossy(&bytes);
     Some(truncate_chars(s.trim(), 220))
+}
+
+fn run_readonly_cmd(program: &str, args: &[&str], max_bytes: usize) -> Option<String> {
+    let output = std::process::Command::new(program).args(args).output().ok()?;
+    let mut combined = output.stdout;
+    if combined.is_empty() && !output.stderr.is_empty() {
+        combined = output.stderr;
+    }
+    if combined.len() > max_bytes {
+        combined.truncate(max_bytes);
+    }
+    Some(String::from_utf8_lossy(&combined).into_owned())
+}
+
+fn inspect_network_docker(args: &Value) -> SentinelResult<Value> {
+    let port_filter = args.get("port").and_then(Value::as_u64).map(|p| format!(":{p}"));
+    let container_filter = args
+        .get("container")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut listeners: Vec<String> = Vec::new();
+    if let Some(out) = run_readonly_cmd("ss", &["-tulnp"], 256 * 1024) {
+        for line in out.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ref pf) = port_filter {
+                if !trimmed.contains(pf) {
+                    continue;
+                }
+            }
+            listeners.push(truncate_chars(trimmed, MAX_LINE_CHARS));
+            if listeners.len() >= 60 {
+                break;
+            }
+        }
+    }
+
+    let mut active_conns: Vec<String> = Vec::new();
+    if let Some(out) = run_readonly_cmd("ss", &["-tnp", "state", "established"], 256 * 1024) {
+        for line in out.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ref pf) = port_filter {
+                if !trimmed.contains(pf) {
+                    continue;
+                }
+            }
+            active_conns.push(truncate_chars(trimmed, MAX_LINE_CHARS));
+            if active_conns.len() >= 45 {
+                break;
+            }
+        }
+    }
+
+    let mut containers: Vec<Value> = Vec::new();
+    if let Some(ps_out) = run_readonly_cmd(
+        "docker",
+        &[
+            "ps",
+            "-a",
+            "--format",
+            "{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}",
+        ],
+        128 * 1024,
+    ) {
+        for line in ps_out.lines() {
+            let parts: Vec<&str> = line.split('|').collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            let cid = parts[0].trim();
+            let name = parts[1].trim();
+            let image = parts[2].trim();
+            let status = parts[3].trim();
+            let ports = parts[4].trim();
+            if !container_filter.is_empty()
+                && !name.to_ascii_lowercase().contains(&container_filter)
+                && !image.to_ascii_lowercase().contains(&container_filter)
+            {
+                continue;
+            }
+            if let Some(ref pf) = port_filter {
+                let port_num = pf.trim_start_matches(':');
+                if !ports.contains(port_num) && !name.to_ascii_lowercase().contains(port_num) {
+                    continue;
+                }
+            }
+            let mut network_mode = String::new();
+            let mut privileged = false;
+            let mut docker_sock_mounted = false;
+            if let Some(ins) = run_readonly_cmd(
+                "docker",
+                &[
+                    "inspect",
+                    "--format",
+                    "{{.HostConfig.NetworkMode}}|{{.HostConfig.Privileged}}|{{json .HostConfig.Binds}}",
+                    cid,
+                ],
+                16 * 1024,
+            ) {
+                let iparts: Vec<&str> = ins.trim().splitn(3, '|').collect();
+                if let Some(nm) = iparts.first() {
+                    network_mode = nm.trim().to_string();
+                }
+                if let Some(pr) = iparts.get(1) {
+                    privileged = pr.trim() == "true";
+                }
+                if let Some(binds) = iparts.get(2) {
+                    docker_sock_mounted = binds.contains("docker.sock");
+                }
+            }
+            containers.push(json!({
+                "name": name,
+                "image": truncate_chars(image, 96),
+                "status": truncate_chars(status, 64),
+                "ports": truncate_chars(ports, 180),
+                "network_mode": network_mode,
+                "privileged": privileged,
+                "docker_sock_mounted": docker_sock_mounted,
+            }));
+            if containers.len() >= 30 {
+                break;
+            }
+        }
+    }
+
+    Ok(json!({
+        "mode": "network_docker",
+        "port_filter": args.get("port").and_then(Value::as_u64),
+        "container_filter": container_filter,
+        "listeners": listeners,
+        "active_connections": active_conns,
+        "docker_containers": containers,
+    }))
+}
+
+fn inspect_service_auth(args: &Value) -> SentinelResult<Value> {
+    let service = args
+        .get("service")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let keyword = args
+        .get("keyword")
+        .or_else(|| args.get("query"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let max_lines = args
+        .get("max_lines")
+        .and_then(Value::as_u64)
+        .unwrap_or(40)
+        .clamp(5, 80) as usize;
+
+    let mut service_status: Vec<String> = Vec::new();
+    let mut service_unit_preview: Vec<String> = Vec::new();
+    if !service.is_empty() {
+        if let Some(out) = run_readonly_cmd(
+            "systemctl",
+            &["status", service, "--no-pager", "-n", "25"],
+            64 * 1024,
+        ) {
+            for line in out.lines().take(35) {
+                service_status.push(mask_inline_secrets(line));
+            }
+        }
+        if let Some(out) = run_readonly_cmd("systemctl", &["cat", service, "--no-pager"], 32 * 1024)
+        {
+            for line in out.lines().take(45) {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("environment=") || lower.contains("environmentfile") {
+                    service_unit_preview
+                        .push("[line masked: systemd Environment config]".to_string());
+                } else {
+                    service_unit_preview.push(mask_inline_secrets(line));
+                }
+            }
+        }
+    }
+
+    let mut auth_lines: Vec<String> = Vec::new();
+    let auth_raw = run_readonly_cmd(
+        "journalctl",
+        &["-u", "ssh", "-u", "sshd", "-n", "120", "--no-pager"],
+        128 * 1024,
+    )
+    .filter(|s| !s.trim().is_empty())
+    .or_else(|| read_tail_text(Path::new("/var/log/auth.log"), 512 * 1024))
+    .or_else(|| read_tail_text(Path::new("/var/log/secure"), 512 * 1024));
+    if let Some(raw) = auth_raw {
+        for line in raw.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !keyword.is_empty() && !trimmed.to_ascii_lowercase().contains(&keyword) {
+                continue;
+            }
+            auth_lines.push(mask_inline_secrets(trimmed));
+            if auth_lines.len() >= max_lines {
+                break;
+            }
+        }
+        auth_lines.reverse();
+    }
+
+    let mut cron_entries: Vec<String> = Vec::new();
+    for dir in ["/etc/cron.d", "/var/spool/cron/crontabs"] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten().take(20) {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Ok(text) = fs::read_to_string(&p) {
+                    for line in text.lines() {
+                        let t = line.trim();
+                        if t.is_empty() || t.starts_with('#') {
+                            continue;
+                        }
+                        if !keyword.is_empty()
+                            && !t.to_ascii_lowercase().contains(&keyword)
+                            && !p.display().to_string().to_ascii_lowercase().contains(&keyword)
+                        {
+                            continue;
+                        }
+                        cron_entries.push(format!("{}: {}", p.display(), mask_inline_secrets(t)));
+                        if cron_entries.len() >= 30 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "mode": "service_auth",
+        "service": service,
+        "keyword": keyword,
+        "service_status": service_status,
+        "service_unit_preview": service_unit_preview,
+        "recent_auth_logs": auth_lines,
+        "cron_entries": cron_entries,
+    }))
+}
+
+fn inspect_tailscale_mesh() -> SentinelResult<Value> {
+    let ip_forward = fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+        .ok()
+        .map(|s| s.trim() == "1");
+
+    let mut ts_self = Value::Null;
+    let mut ts_peers: Vec<Value> = Vec::new();
+    let mut ts_available = false;
+    if let Some(raw) = run_readonly_cmd("tailscale", &["status", "--json"], 256 * 1024) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            ts_available = true;
+            if let Some(s) = v.get("Self") {
+                ts_self = json!({
+                    "hostname": s["HostName"],
+                    "dns_name": s["DNSName"],
+                    "os": s["OS"],
+                    "tailscale_ips": s["TailscaleIPs"],
+                    "online": s["Online"],
+                    "exit_node_option": s["ExitNodeOption"],
+                    "primary_routes": s["PrimaryRoutes"],
+                });
+            }
+            if let Some(peers) = v.get("Peer").and_then(Value::as_object) {
+                for (_, p) in peers.iter().take(40) {
+                    ts_peers.push(json!({
+                        "hostname": p["HostName"],
+                        "os": p["OS"],
+                        "tailscale_ips": p["TailscaleIPs"],
+                        "online": p["Online"],
+                        "active": p["Active"],
+                        "relay": p["Relay"],
+                        "exit_node": p["ExitNode"],
+                    }));
+                }
+            }
+        }
+    }
+
+    let sensitive_ports = [
+        ":22 ", ":445 ", ":2049 ", ":2375 ", ":3306 ", ":5000 ", ":5001 ", ":5244 ", ":5432 ",
+        ":5700 ", ":6379 ", ":8006 ", ":9000 ",
+    ];
+    let mut mesh_exposed_listeners: Vec<String> = Vec::new();
+    if let Some(out) = run_readonly_cmd("ss", &["-tulnp"], 128 * 1024) {
+        for line in out.lines().skip(1) {
+            let t = line.trim();
+            let on_wildcard_or_mesh = t.contains("0.0.0.0:")
+                || t.contains("[::]:")
+                || t.contains("*:")
+                || t.contains("100.");
+            if on_wildcard_or_mesh && sensitive_ports.iter().any(|p| t.contains(p)) {
+                mesh_exposed_listeners.push(truncate_chars(t, MAX_LINE_CHARS));
+                if mesh_exposed_listeners.len() >= 35 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut active_ssh_sessions: Vec<String> = Vec::new();
+    if let Some(out) = run_readonly_cmd("who", &[], 16 * 1024) {
+        for line in out.lines().take(15) {
+            let t = line.trim();
+            if !t.is_empty() {
+                active_ssh_sessions.push(truncate_chars(t, 120));
+            }
+        }
+    }
+
+    let mut non_root_ssh_key_users: Vec<Value> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/home") {
+        for entry in entries.flatten().take(20) {
+            let ak = entry.path().join(".ssh/authorized_keys");
+            if let Ok(text) = fs::read_to_string(&ak) {
+                let count = text
+                    .lines()
+                    .filter(|l| {
+                        let t = l.trim();
+                        !t.is_empty() && !t.starts_with('#')
+                    })
+                    .count();
+                if count > 0 {
+                    non_root_ssh_key_users.push(json!({
+                        "user": entry.file_name().to_string_lossy(),
+                        "authorized_key_count": count,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "mode": "tailscale_mesh",
+        "tailscale_available": ts_available,
+        "ip_forward_enabled": ip_forward,
+        "self": ts_self,
+        "peers": ts_peers,
+        "sensitive_wildcard_or_mesh_listeners": mesh_exposed_listeners,
+        "active_ssh_sessions": active_ssh_sessions,
+        "non_root_ssh_key_users": non_root_ssh_key_users,
+    }))
 }
 
 #[cfg(test)]

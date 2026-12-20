@@ -18,7 +18,7 @@ import {
   Waypoints,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { AiButlerWorkspace } from "@/components/AiButlerBot";
+import { AiButlerProposalCard, AiButlerWorkspace } from "@/components/AiButlerBot";
 import { copyTextToClipboard, SeverityBadge, text } from "@/components/ConsoleCommon";
 import { RecommendedActionsCard } from "@/components/SecurityActions";
 import {
@@ -35,6 +35,8 @@ import {
   fetchNodesV2,
   lookupIntelIpV2,
   recommendPolicyAiV2,
+  refreshIntelAiKbV2,
+  runMeshAiAuditV2,
   syncIntelFeedV2,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
@@ -46,10 +48,12 @@ import type {
   V2AiProvider,
   V2CopilotBatchReviewPlan,
   V2CopilotGuardrailBlock,
+  V2IntelAiRefreshResponse,
   V2IntelFeed,
   V2IntelLookup,
   V2IntelPreset,
   V2IntelSummary,
+  V2MeshAiAuditResponse,
   V2MeshSummary,
   V2NodeRow,
 } from "@/types";
@@ -150,6 +154,8 @@ export function AiIntelView({
 
   const [meshSummary, setMeshSummary] = useState<V2MeshSummary | null>(null);
   const [copiedAcl, setCopiedAcl] = useState(false);
+  const [intelAiResult, setIntelAiResult] = useState<V2IntelAiRefreshResponse | null>(null);
+  const [meshAiResult, setMeshAiResult] = useState<V2MeshAiAuditResponse | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -412,10 +418,60 @@ export function AiIntelView({
   }
 
   async function copyTailscaleAcl() {
-    if (!meshSummary?.tailscale_acl_template) return;
-    if (await copyTextToClipboard(meshSummary.tailscale_acl_template)) {
+    const aclText = meshAiResult?.tailscale_acl_json || meshSummary?.tailscale_acl_template;
+    if (!aclText) return;
+    if (await copyTextToClipboard(aclText)) {
       setCopiedAcl(true);
       setTimeout(() => setCopiedAcl(false), 2000);
+    }
+  }
+
+  async function handleIntelAiRefresh() {
+    setBusyMsg(text(language, "AI 正在同步上游威胁情报并提炼全网危险知识库...", "AI is syncing threat intel & updating KB..."));
+    setError("");
+    setNotice("");
+    try {
+      const res = await refreshIntelAiKbV2({
+        provider_id: selectedProviderId && selectedProviderId !== "offline-rule-engine" ? selectedProviderId : undefined,
+      });
+      setIntelAiResult(res);
+      setNotice(
+        text(
+          language,
+          `AI 危险知识库已更新：同步 ${res.feed_sync?.feeds_synced ?? 0} 个情报源，知识库新增 ${res.kb_update?.added_indicators ?? 0} 条公网威胁指标、${res.kb_update?.upserted_kb_entries ?? 0} 条威胁知识卡片。`,
+          `Threat KB refreshed (${res.kb_update?.added_indicators ?? 0} indicators, ${res.kb_update?.upserted_kb_entries ?? 0} KB entries).`,
+        ),
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyMsg("");
+    }
+  }
+
+  async function handleMeshAiAudit() {
+    setBusyMsg(text(language, "AI 正在实时连线各在线节点核查 Tailscale 拓扑、暴露端口与防失联底线...", "AI is running live Tailscale & anti-lockout forensic audit..."));
+    setError("");
+    setNotice("");
+    try {
+      const res = await runMeshAiAuditV2({
+        node_id: selectedNode || undefined,
+        provider_id: selectedProviderId && selectedProviderId !== "offline-rule-engine" ? selectedProviderId : undefined,
+      });
+      setMeshAiResult(res);
+      setNotice(
+        text(
+          language,
+          `已完成 ${res.audited_nodes} 台在线节点的 Tailscale 防连锁与防失联深度体检！`,
+          `Completed live Tailscale & anti-lockout audit across ${res.audited_nodes} online nodes.`,
+        ),
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyMsg("");
     }
   }
 
@@ -984,6 +1040,71 @@ export function AiIntelView({
 
           <div className="lg-card">
             <div className="lg-card-head">
+              <h3>{text(language, "AI 自动更新危险知识库 & 上游情报联动", "AI Threat Knowledge Base Auto-Enrichment")}</h3>
+              {canOperate && (
+                <button
+                  type="button"
+                  className="lg-btn sm primary"
+                  disabled={Boolean(busyMsg)}
+                  onClick={() => void handleIntelAiRefresh()}
+                >
+                  <Sparkles size={13} /> {text(language, "AI 同步情报并更新危险知识库", "AI Sync & Enrich Threat KB")}
+                </button>
+              )}
+            </div>
+            <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
+              <div style={{ fontSize: 12.5, color: "var(--lg-muted)", lineHeight: 1.55 }}>
+                {text(
+                  language,
+                  "AI 管家会在定时巡检或您点击按钮时，自动同步 CrowdSec / Spamhaus / EmergingThreats，并结合全网真实拦截与高频探测特征提炼中文威胁知识库；底层自动豁免私网、Tailscale、SSH 与逃生 IP，绝不误伤管理通道。",
+                  "Automatically syncs external feeds and distills real fleet attack patterns into the Threat Knowledge Base while hard-vetoing private, Tailscale, SSH, and rescue IPs.",
+                )}
+              </div>
+              {intelAiResult && (
+                <div className="lg-notice success" style={{ fontSize: 12.5 }}>
+                  <strong>{intelAiResult.provider_used}：</strong> {intelAiResult.summary}
+                </div>
+              )}
+              {intelSummary?.kb_entries && intelSummary.kb_entries.length > 0 ? (
+                <div style={{ display: "grid", gap: 8 }}>
+                  {intelSummary.kb_entries.slice(0, 10).map((kb) => (
+                    <div
+                      key={kb.id}
+                      style={{
+                        border: "1px solid var(--lg-border-soft)",
+                        borderRadius: 10,
+                        padding: "10px 12px",
+                        background: "var(--lg-surface)",
+                        display: "grid",
+                        gap: 5,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <SeverityBadge severity={kb.risk_level} language={language} />
+                          <strong style={{ fontSize: 13 }}>{kb.title}</strong>
+                          <span className="lg-badge unknown mono" style={{ fontSize: 10.5 }}>{kb.scenario || kb.category}</span>
+                        </div>
+                        <span style={{ fontSize: 11, color: "var(--lg-muted)" }}>{formatTime(kb.updated_at, language)}</span>
+                      </div>
+                      <div style={{ fontSize: 12.5, lineHeight: 1.55 }}>{kb.summary_plain}</div>
+                      {kb.countermeasure && (
+                        <div style={{ fontSize: 12, color: "var(--lg-muted)" }}>
+                          <strong>{text(language, "建议处置：", "Countermeasure: ")}</strong>
+                          {kb.countermeasure}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="lg-notice">{text(language, "点击右上角「AI 同步情报并更新危险知识库」，立即生成贴合您全网环境的威胁知识库。", "Click 'AI Sync & Enrich Threat KB' to initialize the AI Threat Knowledge Base.")}</div>
+              )}
+            </div>
+          </div>
+
+          <div className="lg-card">
+            <div className="lg-card-head">
               <h3>{text(language, "一键查 IP：它是不是 CrowdSec 已知坏人？", "IP Threat Intel Lookup")}</h3>
             </div>
             <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
@@ -1176,6 +1297,71 @@ export function AiIntelView({
         <div className="lg-stack">
           <div className="lg-card">
             <div className="lg-card-head">
+              <h3>{text(language, "AI 现场深度体检：Tailscale 防连锁 & 防失联底线", "AI Live Tailscale & Anti-Lockout Deep Audit")}</h3>
+              {canOperate && (
+                <button
+                  type="button"
+                  className="lg-btn sm primary"
+                  disabled={Boolean(busyMsg)}
+                  onClick={() => void handleMeshAiAudit()}
+                >
+                  <Sparkles size={13} /> {text(language, "AI 现场深度体检并生成定制 ACL", "Run Live AI Mesh Audit")}
+                </button>
+              )}
+            </div>
+            <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
+              <div style={{ fontSize: 12.5, color: "var(--lg-muted)", lineHeight: 1.55 }}>
+                {text(
+                  language,
+                  "直连各在线节点实时采集 tailscale status 拓扑、ip_forward、暴露在 0.0.0.0/tailscale0 的敏感端口、活跃 SSH 会话与非 root 公钥备份情况，由 AI 评估防失联底线并生成贴合您真实节点的 Tailscale ACL；涉及断网/隔离的 L2 动作会生成待拍板提案交由您最终确认。",
+                  "Collects live Tailscale topology, ip_forward, mesh-exposed ports, active SSH sessions, and non-root key readiness across online nodes to generate tailored ACLs and safe L2 proposals.",
+                )}
+              </div>
+              {meshAiResult && (
+                <div style={{ display: "grid", gap: 10 }}>
+                  <div className="lg-notice info" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                      <SeverityBadge severity={meshAiResult.risk_level} language={language} />
+                      <strong>{meshAiResult.provider_used}</strong> · {text(language, `已现场核查 ${meshAiResult.audited_nodes} 台在线节点`, `Audited ${meshAiResult.audited_nodes} online nodes`)}
+                    </span>
+                    <span style={{ fontSize: 11.5 }}>{formatTime(meshAiResult.audited_at, language)}</span>
+                  </div>
+                  <div
+                    style={{
+                      border: "1px solid var(--lg-border-soft)",
+                      borderRadius: 10,
+                      padding: "12px 14px",
+                      background: "var(--lg-surface)",
+                      whiteSpace: "pre-wrap",
+                      fontSize: 13,
+                      lineHeight: 1.65,
+                    }}
+                  >
+                    {meshAiResult.report_markdown}
+                  </div>
+                  {meshAiResult.proposals && meshAiResult.proposals.length > 0 && (
+                    <div style={{ display: "grid", gap: 8 }}>
+                      <strong style={{ fontSize: 13 }}>
+                        {text(language, "高危/防连锁加固提案（需您确认后执行）：", "High-Risk Mesh Hardening Proposals (Approval Required):")}
+                      </strong>
+                      {meshAiResult.proposals.map((p) => (
+                        <AiButlerProposalCard
+                          key={p.id}
+                          proposal={p}
+                          language={language}
+                          canOperate={canOperate}
+                          onUpdated={() => void loadAll()}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="lg-card">
+            <div className="lg-card-head">
               <h3>{text(language, "防失联底线保护实时状态（绝对不会把你自己的管理入口锁死）", "Anti-Lockout Shield Status")}</h3>
               <ShieldCheck size={18} />
             </div>
@@ -1317,7 +1503,7 @@ export function AiIntelView({
                     overflowX: "auto",
                   }}
                 >
-                  {meshSummary?.tailscale_acl_template || "{}"}
+                  {meshAiResult?.tailscale_acl_json || meshSummary?.tailscale_acl_template || "{}"}
                 </pre>
               </div>
             </div>

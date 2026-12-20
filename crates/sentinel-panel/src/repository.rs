@@ -149,6 +149,12 @@ impl Repository {
         self.ensure_table_panel_settings().await?;
         self.ensure_table_review_suppressions().await?;
         self.ensure_table_ai_bot_tables().await?;
+        self.ensure_column(
+            "ai_bot_messages",
+            "tool_trace_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )
+        .await?;
         self.migrate_commands_check_constraint().await?;
         Ok(())
     }
@@ -263,7 +269,25 @@ impl Repository {
                updated_at TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_ai_bot_memories_node
-               ON ai_bot_memories(node_id, updated_at DESC);",
+               ON ai_bot_memories(node_id, updated_at DESC);
+
+             CREATE TABLE IF NOT EXISTS ai_threat_kb_entries (
+               id TEXT PRIMARY KEY,
+               pattern_key TEXT NOT NULL UNIQUE,
+               category TEXT NOT NULL DEFAULT 'general',
+               scenario TEXT NOT NULL DEFAULT '',
+               risk_level TEXT NOT NULL DEFAULT 'high',
+               title TEXT NOT NULL,
+               summary_plain TEXT NOT NULL DEFAULT '',
+               indicators_json TEXT NOT NULL DEFAULT '[]',
+               countermeasure TEXT NOT NULL DEFAULT '',
+               confidence TEXT NOT NULL DEFAULT 'high',
+               source TEXT NOT NULL DEFAULT 'ai_butler',
+               hit_count INTEGER NOT NULL DEFAULT 0,
+               updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_threat_kb_updated
+               ON ai_threat_kb_entries(updated_at DESC);",
         )?;
         Ok(())
     }

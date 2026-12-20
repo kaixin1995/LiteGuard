@@ -1735,7 +1735,7 @@ async fn validate_provider_input(
         1.0
     };
     let timeout_seconds = req.timeout_seconds.clamp(10, 600);
-    let max_tool_turns = req.max_tool_turns.clamp(0, 6);
+    let max_tool_turns = req.max_tool_turns.clamp(0, 12);
     let system_prompt: String = req.system_prompt.trim().chars().take(2000).collect();
 
     Ok(NormalizedProviderInput {
@@ -2498,21 +2498,275 @@ fn pi_tool_schemas() -> Vec<Value> {
                 "required": ["node_id", "path"]
             }
         }),
+        json!({
+            "name": "forensic_inspect_network_and_docker",
+            "description": "Live read-only forensic inspection on an online node: list active listening ports (ss -tulnp), established connections, and Docker containers with port mappings, network_mode (host/bridge), privileged flag, and docker.sock mounts (secrets never exposed).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Target node UUID or node_name" },
+                    "port": { "type": "integer", "description": "Optional port filter (1..65535)" },
+                    "container": { "type": "string", "description": "Optional container name/image substring filter" }
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
+            "name": "forensic_inspect_service_and_cron",
+            "description": "Live read-only forensic inspection on an online node: inspect systemd unit status/definition (secrets masked), recent SSH authentication logs, and cron/crontab entries to verify persistence, SSH brute-force, or service drift alerts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Target node UUID or node_name" },
+                    "service": { "type": "string", "description": "Optional systemd unit name (e.g. 'ssh.service', 'nginx.service')" },
+                    "keyword": { "type": "string", "description": "Optional log/cron filter keyword (e.g. IP, username, script name)" },
+                    "max_lines": { "type": "integer", "description": "Max auth log lines (default 40, max 80)" }
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
+            "name": "forensic_inspect_tailscale_mesh",
+            "description": "Live read-only Tailscale & anti-lockout inspection on an online node: fetches live tailscale status peers/routes/exit-nodes, ip_forward flag, sensitive ports exposed on 0.0.0.0 or tailscale0, active SSH sessions, and non-root SSH key user count.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Target node UUID or node_name" }
+                },
+                "required": ["node_id"]
+            }
+        }),
     ]
 }
 
-pub(super) struct PiToolContext<'a> {
-    pub actor_name: &'a str,
-    pub allowed_nodes: Option<&'a [String]>,
+fn pi_autonomous_l1_tool_schemas() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "auto_triage_verified_events",
+            "description": "AUTONOMOUS L1 ACTION: After verifying an alert with forensic/panel evidence, immediately archive confirmed false positives or accepted normal business events (or mark real threats as confirmed/investigating). Hard-blocks auto-dismissing critical intrusion chains (CHAIN-001/PERSIST-001).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Target node UUID or node_name" },
+                    "rule_id": { "type": "string", "description": "Rule ID such as FILE-002, NET-001, PORT-001, SERVICE-002" },
+                    "subject": { "type": "string", "description": "Exact subject string from pending events (optional if matching all subjects of rule)" },
+                    "state": { "type": "string", "enum": ["false_positive", "accepted", "confirmed", "investigating", "closed"] },
+                    "remember_rule": { "type": "boolean", "description": "Write reversible suppression rule so identical benign noise won't re-alert (default true for false_positive/accepted)" },
+                    "forensic_proof": { "type": "string", "description": "Concise Chinese summary of the verified forensic evidence justifying this decision (required, >=10 chars)" }
+                },
+                "required": ["node_id", "rule_id", "state", "forensic_proof"]
+            }
+        }),
+        json!({
+            "name": "auto_execute_l1_remediation",
+            "description": "AUTONOMOUS L1 ACTION: Immediately execute a strictly safe, reversible, non-lockout L1 fix on an online node via Ed25519 signed command and wait for the real receipt. ONLY allows: run_checks, fix_all_improper_permissions, fix_path_permission, fix_ssh_key_permissions, harden_sshd_log_level, vacuum_agent_db, enable_dangerous_cmd_guard, enable_nginx_access_log, harden_mysql_secure_file_priv, allowlist_add_port, allowlist_remove_port. Any L2/lockout action (firewall/SSH auth/IP ban/mesh isolation) is hard-rejected and MUST be placed in proposals instead.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Target online node UUID or node_name" },
+                    "command_type": { "type": "string", "enum": ["remediate_risk", "run_checks"] },
+                    "args": { "type": "object", "description": "For remediate_risk: {\"action\":\"...\", ...}; for run_checks: {}" },
+                    "reason": { "type": "string", "description": "Brief Chinese reason recorded in audit log" }
+                },
+                "required": ["node_id", "command_type", "args", "reason"]
+            }
+        }),
+        json!({
+            "name": "save_security_memory",
+            "description": "AUTONOMOUS L1 ACTION: Persist a verified long-term business fact, port purpose, or false-positive root cause into cross-session Butler memory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Target node UUID/name or empty string for global memory" },
+                    "category": { "type": "string", "description": "Category such as port_business, false_positive, mesh_policy, general" },
+                    "fact_text": { "type": "string", "description": "Concise factual Chinese note to remember" }
+                },
+                "required": ["fact_text"]
+            }
+        }),
+        json!({
+            "name": "upsert_threat_intel_kb",
+            "description": "AUTONOMOUS L1 ACTION: Update LiteGuard's AI Threat Knowledge Base (AI 安全管家危险知识库) with verified malicious public attacker IPs/CIDRs (private/Tailscale/SSH/gateway/rescue IPs are hard-vetoed) and structured attack knowledge cards.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "indicators": {
+                        "type": "array",
+                        "description": "Verified malicious PUBLIC IPs or CIDRs",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "value": { "type": "string" },
+                                "scenario": { "type": "string" },
+                                "reason": { "type": "string" },
+                                "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+                            },
+                            "required": ["value"]
+                        }
+                    },
+                    "kb_entries": {
+                        "type": "array",
+                        "description": "Structured dangerous threat pattern knowledge cards",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "pattern_key": { "type": "string" },
+                                "category": { "type": "string" },
+                                "scenario": { "type": "string" },
+                                "risk_level": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+                                "title": { "type": "string" },
+                                "summary_plain": { "type": "string" },
+                                "indicators": { "type": "array", "items": { "type": "string" } },
+                                "countermeasure": { "type": "string" },
+                                "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+                            },
+                            "required": ["title", "summary_plain"]
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "sync_threat_intel_feeds",
+            "description": "AUTONOMOUS L1 ACTION: Refresh all enabled external CrowdSec / Spamhaus DROP / EmergingThreats threat intelligence feeds immediately.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+    ]
 }
 
-impl Default for PiToolContext<'_> {
+fn pi_tool_schemas_for_mode(autonomy_mode: &str) -> Vec<Value> {
+    let mut schemas = pi_tool_schemas();
+    if autonomy_mode == "autonomous_l1" {
+        schemas.extend(pi_autonomous_l1_tool_schemas());
+    }
+    schemas
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct PiToolTraceEntry {
+    pub step: usize,
+    pub tool: String,
+    pub kind: String,
+    pub target: String,
+    pub ok: bool,
+    pub summary: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PiToolContext {
+    pub actor_name: String,
+    pub allowed_nodes: Option<Vec<String>>,
+    pub autonomy_mode: String,
+    pub session_id: String,
+}
+
+impl Default for PiToolContext {
     fn default() -> Self {
         Self {
-            actor_name: "ai-butler",
+            actor_name: "ai-butler".to_string(),
             allowed_nodes: None,
+            autonomy_mode: "approval_only".to_string(),
+            session_id: String::new(),
         }
     }
+}
+
+fn classify_pi_tool_kind(name: &str) -> &'static str {
+    if name.starts_with("forensic_") {
+        "forensic"
+    } else if matches!(
+        name,
+        "auto_triage_verified_events"
+            | "auto_execute_l1_remediation"
+            | "save_security_memory"
+            | "upsert_threat_intel_kb"
+            | "sync_threat_intel_feeds"
+    ) {
+        "auto_action"
+    } else {
+        "inspect"
+    }
+}
+
+fn summarize_pi_tool_call(name: &str, args: &Value, output_str: &str) -> (String, bool, String) {
+    let parsed: Value = serde_json::from_str(output_str).unwrap_or_else(|_| json!({}));
+    let ok = parsed["ok"].as_bool().unwrap_or_else(|| parsed.get("error").is_none());
+    let target = args["node_id"]
+        .as_str()
+        .or_else(|| args["path"].as_str())
+        .or_else(|| args["rule_id"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let summary = match name {
+        "inspect_pending_events" => {
+            let n = parsed["pending_groups"].as_array().map(|a| a.len()).unwrap_or(0);
+            format!("查证待处理告警分组（共 {n} 组）")
+        }
+        "inspect_fleet_overview" => "读取全网安全总览与规则分布".to_string(),
+        "inspect_node_posture" => format!("读取节点 {} 态势与基线配置", if target.is_empty() { "目标" } else { &target }),
+        "inspect_event_context" => "读取告警详情与关联上下文".to_string(),
+        "inspect_mesh_exposure" => "检查 Tailscale 防连锁与防失联状态".to_string(),
+        "inspect_live_network" => "查询实时网络外联与监听快照".to_string(),
+        "inspect_security_checks" => "读取全盘安全检查失败项".to_string(),
+        "inspect_security_memories" => "读取管理员长期业务记忆".to_string(),
+        "forensic_query_web_logs" => {
+            let cnt = parsed["forensic"]["matched_count"].as_u64().unwrap_or(0);
+            format!("现场取证 Web 日志（命中 {cnt} 条）")
+        }
+        "forensic_inspect_process" => {
+            let cnt = parsed["forensic"]["matched_processes"].as_array().map(|a| a.len()).unwrap_or(0);
+            format!("现场核查进程与站点（匹配 {cnt} 个进程）")
+        }
+        "forensic_inspect_file" => {
+            let p = args["path"].as_str().unwrap_or("");
+            format!("现场安全预览可疑文件 {}", truncate_str(p, 48))
+        }
+        "forensic_inspect_network_and_docker" => {
+            let dc = parsed["forensic"]["docker_containers"].as_array().map(|a| a.len()).unwrap_or(0);
+            format!("现场核查实时端口与 Docker 容器（{dc} 个容器）")
+        }
+        "forensic_inspect_service_and_cron" => "现场核查 Systemd 服务、SSH 认证日志与定时任务".to_string(),
+        "forensic_inspect_tailscale_mesh" => "现场核查 Tailscale 组网拓扑与防失联会话".to_string(),
+        "auto_triage_verified_events" => {
+            let rule = args["rule_id"].as_str().unwrap_or("");
+            let st = args["state"].as_str().unwrap_or("");
+            let cnt = parsed["updated_count"].as_u64().unwrap_or(0);
+            if ok {
+                format!("自主归档已核实告警 {rule} -> {st}（处理 {cnt} 条）")
+            } else {
+                format!("告警处置受护栏拦截：{rule}")
+            }
+        }
+        "auto_execute_l1_remediation" => {
+            let act = args["args"]["action"]
+                .as_str()
+                .or_else(|| args["command_type"].as_str())
+                .unwrap_or("L1");
+            if ok {
+                format!("自主执行 L1 安全操作 {act}（已回执）")
+            } else {
+                format!("动作 {act} 触发 L2 护栏，转交人工拍板")
+            }
+        }
+        "save_security_memory" => "自动写入跨会话长期安全记忆".to_string(),
+        "upsert_threat_intel_kb" => {
+            let ind = parsed["added_indicators"].as_u64().unwrap_or(0);
+            let kb = parsed["upserted_kb_entries"].as_u64().unwrap_or(0);
+            format!("自动更新 AI 危险知识库（+{ind} 指标 / {kb} 条威胁条目）")
+        }
+        "sync_threat_intel_feeds" => {
+            let f = parsed["feeds_synced"].as_u64().unwrap_or(0);
+            let t = parsed["total_indicators"].as_u64().unwrap_or(0);
+            format!("同步上游威胁情报源（{f} 个源 / {t} 条指标）")
+        }
+        _ => format!("调用工具 {name}"),
+    };
+    (target, ok, summary)
 }
 
 pub(super) fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -2524,13 +2778,78 @@ pub(super) fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
+async fn execute_pi_tool_batch(
+    state: &AppState,
+    tool_ctx: &PiToolContext,
+    calls: Vec<(String, String, Value)>,
+    tool_limit: usize,
+    trace: &mut Vec<PiToolTraceEntry>,
+) -> Vec<(String, String)> {
+    let mut set = tokio::task::JoinSet::new();
+    let total = calls.len().min(8);
+    for (idx, (call_id, fname, fargs)) in calls.into_iter().take(8).enumerate() {
+        let st = state.clone();
+        let ctx = tool_ctx.clone();
+        set.spawn(async move {
+            let started = std::time::Instant::now();
+            let output = execute_readonly_security_tool(&st, &ctx, &fname, &fargs, tool_limit).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            (idx, call_id, fname, fargs, output, duration_ms)
+        });
+    }
+    struct ToolBatchOutcome {
+        call_id: String,
+        output: String,
+        fname: String,
+        fargs: Value,
+        duration_ms: u64,
+    }
+    let mut collected: Vec<Option<ToolBatchOutcome>> = (0..total).map(|_| None).collect();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, call_id, fname, fargs, output, duration_ms)) = joined {
+            if idx < collected.len() {
+                collected[idx] = Some(ToolBatchOutcome {
+                    call_id,
+                    output,
+                    fname,
+                    fargs,
+                    duration_ms,
+                });
+            }
+        }
+    }
+    let mut ordered_outputs = Vec::with_capacity(total);
+    for item in collected.into_iter().flatten() {
+        let ToolBatchOutcome {
+            call_id,
+            output,
+            fname,
+            fargs,
+            duration_ms,
+        } = item;
+        let (target, ok, summary) = summarize_pi_tool_call(&fname, &fargs, &output);
+        trace.push(PiToolTraceEntry {
+            step: trace.len() + 1,
+            tool: fname.clone(),
+            kind: classify_pi_tool_kind(&fname).to_string(),
+            target,
+            ok,
+            summary,
+            duration_ms,
+        });
+        ordered_outputs.push((call_id, output));
+    }
+    ordered_outputs
+}
+
 async fn execute_readonly_security_tool(
     state: &AppState,
-    tool_ctx: &PiToolContext<'_>,
+    tool_ctx: &PiToolContext,
     name: &str,
     args: &Value,
     tool_output_limit: usize,
 ) -> String {
+    let allowed_slice = tool_ctx.allowed_nodes.as_deref();
     match name {
         "forensic_query_web_logs" => {
             let node_ref = args["node_id"].as_str().unwrap_or("");
@@ -2555,9 +2874,9 @@ async fn execute_readonly_security_tool(
                 state,
                 node_ref,
                 fargs,
-                tool_ctx.actor_name,
-                tool_ctx.allowed_nodes,
-                14,
+                &tool_ctx.actor_name,
+                allowed_slice,
+                15,
             )
             .await;
             return truncate_str(&val.to_string(), tool_output_limit);
@@ -2578,9 +2897,9 @@ async fn execute_readonly_security_tool(
                 state,
                 node_ref,
                 fargs,
-                tool_ctx.actor_name,
-                tool_ctx.allowed_nodes,
-                14,
+                &tool_ctx.actor_name,
+                allowed_slice,
+                15,
             )
             .await;
             return truncate_str(&val.to_string(), tool_output_limit);
@@ -2596,11 +2915,353 @@ async fn execute_readonly_security_tool(
                 state,
                 node_ref,
                 fargs,
-                tool_ctx.actor_name,
-                tool_ctx.allowed_nodes,
-                14,
+                &tool_ctx.actor_name,
+                allowed_slice,
+                15,
             )
             .await;
+            return truncate_str(&val.to_string(), tool_output_limit);
+        }
+        "forensic_inspect_network_and_docker" => {
+            let node_ref = args["node_id"].as_str().unwrap_or("");
+            let mut fargs = json!({ "mode": "network_docker" });
+            if let Some(p) = args["port"].as_u64().filter(|&p| p > 0 && p <= 65535) {
+                fargs["port"] = json!(p);
+            }
+            if let Some(c) = args["container"].as_str().filter(|s| !s.trim().is_empty()) {
+                fargs["container"] = json!(c.trim());
+            }
+            let val = super::policy_v2::dispatch_readonly_forensic_command(
+                state,
+                node_ref,
+                fargs,
+                &tool_ctx.actor_name,
+                allowed_slice,
+                15,
+            )
+            .await;
+            return truncate_str(&val.to_string(), tool_output_limit);
+        }
+        "forensic_inspect_service_and_cron" => {
+            let node_ref = args["node_id"].as_str().unwrap_or("");
+            let mut fargs = json!({ "mode": "service_auth" });
+            if let Some(s) = args["service"].as_str().filter(|s| !s.trim().is_empty()) {
+                fargs["service"] = json!(s.trim());
+            }
+            if let Some(k) = args["keyword"]
+                .as_str()
+                .or_else(|| args["query"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                fargs["keyword"] = json!(k.trim());
+            }
+            if let Some(m) = args["max_lines"].as_u64() {
+                fargs["max_lines"] = json!(m.clamp(5, 80));
+            }
+            let val = super::policy_v2::dispatch_readonly_forensic_command(
+                state,
+                node_ref,
+                fargs,
+                &tool_ctx.actor_name,
+                allowed_slice,
+                15,
+            )
+            .await;
+            return truncate_str(&val.to_string(), tool_output_limit);
+        }
+        "forensic_inspect_tailscale_mesh" => {
+            let node_ref = args["node_id"].as_str().unwrap_or("");
+            let fargs = json!({ "mode": "tailscale_mesh" });
+            let val = super::policy_v2::dispatch_readonly_forensic_command(
+                state,
+                node_ref,
+                fargs,
+                &tool_ctx.actor_name,
+                allowed_slice,
+                15,
+            )
+            .await;
+            return truncate_str(&val.to_string(), tool_output_limit);
+        }
+        "auto_execute_l1_remediation" => {
+            if tool_ctx.autonomy_mode != "autonomous_l1" {
+                return json!({
+                    "ok": false,
+                    "error": "autonomy_disabled",
+                    "detail": "当前管家处于「全部人工拍板」模式，禁止自动执行；请将该操作写入 proposals 待管理员批准。"
+                })
+                .to_string();
+            }
+            let node_ref = args["node_id"].as_str().unwrap_or("");
+            let cmd_type = args["command_type"].as_str().unwrap_or("remediate_risk");
+            let cmd_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+            let reason = args["reason"].as_str().unwrap_or("AI 安全管家自主安全修复");
+            let val = super::policy_v2::dispatch_autonomous_l1_command(
+                state,
+                node_ref,
+                cmd_type,
+                cmd_args.clone(),
+                &tool_ctx.actor_name,
+                allowed_slice,
+                16,
+            )
+            .await;
+            if val["ok"].as_bool() == Some(true) {
+                if let Ok(conn) = state.repo.connection.lock() {
+                    let now = Utc::now().to_rfc3339();
+                    let act_label = cmd_args["action"].as_str().unwrap_or(cmd_type);
+                    let node_name = val["node_name"].as_str().unwrap_or(node_ref);
+                    let node_id = val["node_id"].as_str().unwrap_or("");
+                    let cmd_id = val["command_id"].as_str().unwrap_or("");
+                    let detail = val["detail"].as_str().unwrap_or("已自主执行完成");
+                    let st = if val["state"].as_str() == Some("succeeded") {
+                        "succeeded"
+                    } else {
+                        "executing"
+                    };
+                    let _ = conn.execute(
+                        "INSERT INTO ai_bot_proposals
+                         (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
+                          impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
+                          status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+                         VALUES (?1, ?2, '', 'auto_l1', ?3, ?4, ?5, ?6, 'L1 低风险可逆安全动作，已由 AI 管家自主核查执行', '可随时通过控制台或白名单反向恢复', 'L1', 'node_command', ?7, ?8, ?9, ?10, ?11, 'ai-butler-auto', ?12, ?12, ?12)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            tool_ctx.session_id,
+                            node_id,
+                            node_name,
+                            format!("[AI 自主修复] {node_name} · {act_label}"),
+                            truncate_str(reason, 240),
+                            cmd_type,
+                            cmd_args.to_string(),
+                            st,
+                            cmd_id,
+                            truncate_str(detail, 240),
+                            now,
+                        ],
+                    );
+                }
+            }
+            return truncate_str(&val.to_string(), tool_output_limit);
+        }
+        "auto_triage_verified_events" => {
+            if tool_ctx.autonomy_mode != "autonomous_l1" {
+                return json!({
+                    "ok": false,
+                    "error": "autonomy_disabled",
+                    "detail": "当前管家处于「全部人工拍板」模式，禁止自动归档；请写入 proposals 待管理员批准。"
+                })
+                .to_string();
+            }
+            let node_ref = args["node_id"].as_str().unwrap_or("").trim();
+            let rule_id = args["rule_id"].as_str().unwrap_or("").trim();
+            let subject = args["subject"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_state = args["state"].as_str().unwrap_or("false_positive").trim();
+            let proof = args["forensic_proof"].as_str().unwrap_or("").trim();
+            let remember_rule = args["remember_rule"]
+                .as_bool()
+                .unwrap_or(matches!(target_state, "false_positive" | "accepted"));
+            if rule_id.is_empty() {
+                return json!({ "ok": false, "error": "missing_rule_id", "detail": "必须提供 rule_id" }).to_string();
+            }
+            if matches!(target_state, "false_positive" | "accepted" | "closed") {
+                if proof.chars().count() < 10 {
+                    return json!({
+                        "ok": false,
+                        "error": "missing_forensic_proof",
+                        "detail": "自主静默/归档误报必须提供至少 10 字的现场查证依据（forensic_proof）"
+                    })
+                    .to_string();
+                }
+                if matches!(rule_id.to_ascii_uppercase().as_str(), "CHAIN-001" | "PERSIST-001") {
+                    return json!({
+                        "ok": false,
+                        "must_escalate_to_proposal": true,
+                        "error": "critical_rule_requires_human_review",
+                        "detail": "多阶段入侵链 (CHAIN-001) 与持久化后门 (PERSIST-001) 严禁 AI 自动静默，请标记为 investigating/confirmed 或放入 proposals 由管理员拍板。"
+                    })
+                    .to_string();
+                }
+            }
+            let resolved_node: Option<(String, String)> = if node_ref.is_empty() {
+                None
+            } else {
+                state.repo.connection.lock().ok().and_then(|conn| {
+                    conn.query_row(
+                        "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name)
+                         FROM nodes n LEFT JOIN node_meta m ON m.node_id = n.node_id
+                         WHERE n.node_id = ?1 OR LOWER(n.node_name) = LOWER(?1) OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+                         LIMIT 1",
+                        params![node_ref],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+            };
+            if !node_ref.is_empty() && resolved_node.is_none() {
+                return json!({ "ok": false, "error": "node_not_found", "detail": format!("未找到节点 {node_ref}") }).to_string();
+            }
+            let resolved_nid = resolved_node.as_ref().map(|(id, _)| id.as_str());
+            let resolved_name = resolved_node.as_ref().map(|(_, n)| n.as_str()).unwrap_or("全局");
+            let res = state
+                .repo
+                .triage_event_group(
+                    super::v2_repo::EventGroupTriageInput {
+                        node_id: resolved_nid,
+                        rule_id,
+                        subject,
+                        state: target_state,
+                        reason: &format!("[AI 管家自动核实] {proof}"),
+                        remember_rule,
+                        all_nodes: resolved_nid.is_none(),
+                        match_all_subjects: subject.is_none(),
+                        reviewer_user_id: None,
+                        reviewer_name: "ai-butler-auto",
+                    },
+                    allowed_slice,
+                )
+                .await;
+            match res {
+                Ok(v) => {
+                    let updated_cnt = v["updated_count"].as_u64().unwrap_or(0);
+                    let _ = state
+                        .repo
+                        .append_audit_log(AuditLogEntry {
+                            actor_user_id: None,
+                            actor: &tool_ctx.actor_name,
+                            action: "ai_butler_auto_triage",
+                            target_type: "finding_group",
+                            target_id: rule_id,
+                            result: "success",
+                            detail: json!({
+                                "node_id": resolved_nid.unwrap_or(""),
+                                "rule_id": rule_id,
+                                "subject": subject.unwrap_or("*"),
+                                "state": target_state,
+                                "remember_rule": remember_rule,
+                                "updated_count": updated_cnt,
+                                "proof": truncate_str(proof, 240),
+                            }),
+                            source_ip: "127.0.0.1",
+                            request_id: &Uuid::new_v4().to_string(),
+                        })
+                        .await;
+                    if let Ok(conn) = state.repo.connection.lock() {
+                        let now = Utc::now().to_rfc3339();
+                        let _ = conn.execute(
+                            "INSERT INTO ai_bot_proposals
+                             (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
+                              impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
+                              status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+                             VALUES (?1, ?2, '', 'auto_l1', ?3, ?4, ?5, ?6, '仅更新面板侧告警归档状态，未修改服务器配置，未关闭检测规则', '可随时在「安全事件 -> 已静默规则」撤销', 'L1', 'triage_events', '', ?7, 'succeeded', '', ?8, 'ai-butler-auto', ?9, ?9, ?9)",
+                            params![
+                                Uuid::new_v4().to_string(),
+                                tool_ctx.session_id,
+                                resolved_nid.unwrap_or(""),
+                                resolved_name,
+                                format!("[AI 自主归档] {resolved_name} · {rule_id} ({target_state})"),
+                                truncate_str(proof, 260),
+                                json!({ "rule_id": rule_id, "subject": subject.unwrap_or(""), "state": target_state, "remember_rule": remember_rule }).to_string(),
+                                format!("已自主归档 {updated_cnt} 条同类告警（静默规则={remember_rule}）"),
+                                now,
+                            ],
+                        );
+                    }
+                    return truncate_str(
+                        &json!({ "ok": true, "updated_count": updated_cnt, "state": target_state, "remember_rule": remember_rule }).to_string(),
+                        tool_output_limit,
+                    );
+                }
+                Err(err) => {
+                    return json!({ "ok": false, "error": err.code, "detail": err.detail }).to_string();
+                }
+            }
+        }
+        "save_security_memory" => {
+            let fact = args["fact_text"].as_str().unwrap_or("").trim();
+            if fact.is_empty() {
+                return json!({ "ok": false, "error": "empty_fact" }).to_string();
+            }
+            let node_ref = args["node_id"].as_str().unwrap_or("").trim();
+            let category = args["category"].as_str().unwrap_or("general").trim();
+            let now = Utc::now().to_rfc3339();
+            if let Ok(conn) = state.repo.connection.lock() {
+                let resolved_nid: String = if node_ref.is_empty() {
+                    String::new()
+                } else {
+                    conn.query_row(
+                        "SELECT n.node_id FROM nodes n LEFT JOIN node_meta m ON m.node_id = n.node_id
+                         WHERE n.node_id = ?1 OR LOWER(n.node_name) = LOWER(?1) OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+                         LIMIT 1",
+                        params![node_ref],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| node_ref.to_string())
+                };
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM ai_bot_memories WHERE node_id = ?1 AND fact_text = ?2",
+                        params![resolved_nid, fact],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if exists == 0 {
+                    let _ = conn.execute(
+                        "INSERT INTO ai_bot_memories (id, node_id, category, fact_text, source, created_by, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, 'ai_auto', ?5, ?6, ?6)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            resolved_nid,
+                            category.chars().take(40).collect::<String>(),
+                            fact.chars().take(400).collect::<String>(),
+                            tool_ctx.actor_name,
+                            now,
+                        ],
+                    );
+                }
+                return json!({ "ok": true, "saved": true, "node_id": resolved_nid }).to_string();
+            }
+            return json!({ "ok": false, "error": "db_lock" }).to_string();
+        }
+        "upsert_threat_intel_kb" => {
+            if tool_ctx.autonomy_mode != "autonomous_l1" {
+                return json!({
+                    "ok": false,
+                    "error": "autonomy_disabled",
+                    "detail": "当前处于人工确认模式，未自动写入危险知识库。"
+                })
+                .to_string();
+            }
+            let indicators = args["indicators"].as_array().cloned().unwrap_or_default();
+            let kb_entries = args["kb_entries"].as_array().cloned().unwrap_or_default();
+            match super::intel_v2::upsert_ai_threat_kb_internal(state, &indicators, &kb_entries) {
+                Ok(val) => {
+                    let _ = state
+                        .repo
+                        .append_audit_log(AuditLogEntry {
+                            actor_user_id: None,
+                            actor: &tool_ctx.actor_name,
+                            action: "ai_threat_kb_updated",
+                            target_type: "threat_intel_kb",
+                            target_id: super::intel_v2::AI_BUTLER_KB_FEED_ID,
+                            result: "success",
+                            detail: val.clone(),
+                            source_ip: "127.0.0.1",
+                            request_id: &Uuid::new_v4().to_string(),
+                        })
+                        .await;
+                    return truncate_str(&val.to_string(), tool_output_limit);
+                }
+                Err(err) => return json!({ "ok": false, "error": err }).to_string(),
+            }
+        }
+        "sync_threat_intel_feeds" => {
+            let val = super::intel_v2::sync_all_enabled_feeds_internal(state).await;
             return truncate_str(&val.to_string(), tool_output_limit);
         }
         _ => {}
@@ -2650,26 +3311,32 @@ async fn execute_readonly_security_tool(
             let limit = args["limit"].as_u64().unwrap_or(25).clamp(1, 60) as i64;
             let mut items = Vec::new();
             let sql = if nid.is_empty() {
-                "SELECT f.node_id, COALESCE(n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title)
+                "SELECT f.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title), MAX(f.id), MAX(f.evidence_json)
                  FROM findings f
                  LEFT JOIN nodes n ON n.node_id = f.node_id
+                 LEFT JOIN node_meta m ON m.node_id = f.node_id
                  LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
-                 WHERE COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
+                 WHERE COALESCE(m.status, 'active') != 'archived'
+                   AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
                  GROUP BY f.node_id, f.rule_id, f.subject
                  ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
                  LIMIT ?1"
             } else {
-                "SELECT f.node_id, COALESCE(n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title)
+                "SELECT f.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title), MAX(f.id), MAX(f.evidence_json)
                  FROM findings f
                  LEFT JOIN nodes n ON n.node_id = f.node_id
+                 LEFT JOIN node_meta m ON m.node_id = f.node_id
                  LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
-                 WHERE f.node_id = ?1 AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
+                 WHERE (f.node_id = ?1 OR LOWER(COALESCE(n.node_name, '')) = LOWER(?1))
+                   AND COALESCE(m.status, 'active') != 'archived'
+                   AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
                  GROUP BY f.node_id, f.rule_id, f.subject
                  ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
                  LIMIT ?2"
             };
             if let Ok(mut stmt) = conn.prepare(sql) {
                 let mapper = |r: &rusqlite::Row<'_>| {
+                    let ev_raw: String = r.get::<_, String>(9).unwrap_or_default();
                     Ok(json!({
                         "node_id": r.get::<_, String>(0)?,
                         "node_name": r.get::<_, String>(1)?,
@@ -2679,6 +3346,8 @@ async fn execute_readonly_security_tool(
                         "count": r.get::<_, i64>(5)?,
                         "last_seen": r.get::<_, String>(6)?,
                         "title": r.get::<_, String>(7)?,
+                        "sample_event_id": r.get::<_, String>(8)?,
+                        "sample_evidence": truncate_str(&ev_raw, 360),
                     }))
                 };
                 if nid.is_empty() {
@@ -3013,7 +3682,10 @@ pub(super) fn build_mesh_and_lockout_summary(conn: &Connection) -> Value {
          FROM findings f
          LEFT JOIN nodes n ON n.node_id = f.node_id
          LEFT JOIN node_meta m ON m.node_id = f.node_id
-         WHERE f.rule_id LIKE 'MESH-%' OR f.subject LIKE '100.%' OR f.subject LIKE 'fd7a:%'
+         LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
+         WHERE COALESCE(m.status, 'active') != 'archived'
+           AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
+           AND (f.rule_id LIKE 'MESH-%' OR f.subject LIKE '100.%' OR f.subject LIKE 'fd7a:%')
          ORDER BY f.timestamp DESC LIMIT 50",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
@@ -3169,8 +3841,22 @@ pub(super) async fn run_pi_conversation(
     system_prompt: &str,
     history: &[(String, String)],
     enable_tools: bool,
-    tool_ctx: &PiToolContext<'_>,
+    tool_ctx: &PiToolContext,
 ) -> Result<(String, usize, bool), String> {
+    let (text, calls, compacted, _trace) =
+        run_pi_conversation_with_trace(state, provider, system_prompt, history, enable_tools, tool_ctx)
+            .await?;
+    Ok((text, calls, compacted))
+}
+
+pub(super) async fn run_pi_conversation_with_trace(
+    state: &AppState,
+    provider: &LoadedAiProvider,
+    system_prompt: &str,
+    history: &[(String, String)],
+    enable_tools: bool,
+    tool_ctx: &PiToolContext,
+) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), String> {
     if provider.protocol == "pi-rpc" {
         let joined = history
             .iter()
@@ -3178,7 +3864,7 @@ pub(super) async fn run_pi_conversation(
             .collect::<Vec<_>>()
             .join("\n\n");
         let text = run_pi_rpc_subprocess(provider, system_prompt, &joined).await?;
-        return Ok((text, 0, false));
+        return Ok((text, 0, false, Vec::new()));
     }
 
     let (parsed_url, addrs) = validate_intel_or_ai_url_and_resolve(
@@ -3202,7 +3888,7 @@ pub(super) async fn run_pi_conversation(
         reqwest::Url::parse(&endpoint_str).map_err(|e| format!("无效的模型接口地址: {e}"))?;
 
     let tools = if enable_tools && provider.max_tool_turns > 0 {
-        pi_tool_schemas()
+        pi_tool_schemas_for_mode(&tool_ctx.autonomy_mode)
     } else {
         Vec::new()
     };
@@ -3312,8 +3998,8 @@ async fn run_openai_completions_loop(
     system_prompt: &str,
     history: &[(String, String)],
     tools: &[Value],
-    tool_ctx: &PiToolContext<'_>,
-) -> Result<(String, usize, bool), String> {
+    tool_ctx: &PiToolContext,
+) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), String> {
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
     for (role, content) in history {
         let r = if role == "assistant" { "assistant" } else { "user" };
@@ -3333,9 +4019,10 @@ async fn run_openai_completions_loop(
         })
         .collect();
 
-    let max_turns = provider.max_tool_turns.clamp(0, 6) as usize;
+    let max_turns = provider.max_tool_turns.clamp(0, 12) as usize;
     let (_, _, tool_limit) = prompt_char_budget(provider);
     let mut total_tool_calls = 0usize;
+    let mut trace: Vec<PiToolTraceEntry> = Vec::new();
     let mut turn = 0usize;
     let mut overflow_retries = 0usize;
     let mut force_no_tools = false;
@@ -3396,21 +4083,22 @@ async fn run_openai_completions_loop(
         if !force_no_tools && turn < max_turns {
             if let Some(calls) = msg["tool_calls"].as_array().filter(|a| !a.is_empty()) {
                 messages.push(msg.clone());
-                for call in calls.iter().take(6) {
-                    total_tool_calls += 1;
-                    let call_id = call["id"].as_str().unwrap_or("call_0");
-                    let fname = call["function"]["name"].as_str().unwrap_or("");
-                    let fargs_raw = call["function"]["arguments"].as_str().unwrap_or("{}");
-                    let fargs: Value =
-                        serde_json::from_str(fargs_raw).unwrap_or_else(|_| json!({}));
-                    let output = execute_readonly_security_tool(
-                        state,
-                        tool_ctx,
-                        fname,
-                        &fargs,
-                        tool_limit,
-                    )
-                    .await;
+                let batch: Vec<(String, String, Value)> = calls
+                    .iter()
+                    .take(8)
+                    .map(|call| {
+                        let call_id = call["id"].as_str().unwrap_or("call_0").to_string();
+                        let fname = call["function"]["name"].as_str().unwrap_or("").to_string();
+                        let fargs_raw = call["function"]["arguments"].as_str().unwrap_or("{}");
+                        let fargs: Value =
+                            serde_json::from_str(fargs_raw).unwrap_or_else(|_| json!({}));
+                        (call_id, fname, fargs)
+                    })
+                    .collect();
+                total_tool_calls += batch.len();
+                let outputs =
+                    execute_pi_tool_batch(state, tool_ctx, batch, tool_limit, &mut trace).await;
+                for (call_id, output) in outputs {
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": call_id,
@@ -3438,12 +4126,13 @@ async fn run_openai_completions_loop(
                 "上游模型未返回有效文本内容，请检查模型名称、协议或增大 Max Tokens".to_string(),
             );
         }
-        return Ok((text, total_tool_calls, compacted));
+        return Ok((text, total_tool_calls, compacted, trace));
     }
     Ok((
         "模型工具调用达到轮次上限，请点击重试或缩小排查范围。".to_string(),
         total_tool_calls,
         compacted,
+        trace,
     ))
 }
 
@@ -3456,8 +4145,8 @@ async fn run_openai_responses_loop(
     system_prompt: &str,
     history: &[(String, String)],
     tools: &[Value],
-    tool_ctx: &PiToolContext<'_>,
-) -> Result<(String, usize, bool), String> {
+    tool_ctx: &PiToolContext,
+) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), String> {
     let mut input_items: Vec<Value> = history
         .iter()
         .map(|(role, content)| {
@@ -3477,9 +4166,10 @@ async fn run_openai_responses_loop(
         })
         .collect();
 
-    let max_turns = provider.max_tool_turns.clamp(0, 6) as usize;
+    let max_turns = provider.max_tool_turns.clamp(0, 12) as usize;
     let (_, _, tool_limit) = prompt_char_budget(provider);
     let mut total_tool_calls = 0usize;
+    let mut trace: Vec<PiToolTraceEntry> = Vec::new();
     let mut turn = 0usize;
     let mut overflow_retries = 0usize;
     let mut force_no_tools = false;
@@ -3547,22 +4237,23 @@ async fn run_openai_responses_loop(
             for item in &output_arr {
                 input_items.push(item.clone());
             }
-            for call in fn_calls.into_iter().take(6) {
-                total_tool_calls += 1;
-                let call_id = call["call_id"].as_str().unwrap_or("call_0");
-                let fname = call["name"].as_str().unwrap_or("");
-                let fargs: Value = call["arguments"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_else(|| call["arguments"].clone());
-                let output = execute_readonly_security_tool(
-                    state,
-                    tool_ctx,
-                    fname,
-                    &fargs,
-                    tool_limit,
-                )
-                .await;
+            let batch: Vec<(String, String, Value)> = fn_calls
+                .into_iter()
+                .take(8)
+                .map(|call| {
+                    let call_id = call["call_id"].as_str().unwrap_or("call_0").to_string();
+                    let fname = call["name"].as_str().unwrap_or("").to_string();
+                    let fargs: Value = call["arguments"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_else(|| call["arguments"].clone());
+                    (call_id, fname, fargs)
+                })
+                .collect();
+            total_tool_calls += batch.len();
+            let outputs =
+                execute_pi_tool_batch(state, tool_ctx, batch, tool_limit, &mut trace).await;
+            for (call_id, output) in outputs {
                 input_items.push(json!({
                     "type": "function_call_output",
                     "call_id": call_id,
@@ -3577,7 +4268,7 @@ async fn run_openai_responses_loop(
             .as_str()
             .filter(|s| !s.trim().is_empty())
         {
-            return Ok((txt.to_string(), total_tool_calls, compacted));
+            return Ok((txt.to_string(), total_tool_calls, compacted, trace));
         }
         let mut collected = Vec::new();
         for item in &output_arr {
@@ -3595,12 +4286,13 @@ async fn run_openai_responses_loop(
         if joined.trim().is_empty() {
             return Err("上游 Responses 接口未返回有效文本内容，请检查模型名称与配额".to_string());
         }
-        return Ok((joined, total_tool_calls, compacted));
+        return Ok((joined, total_tool_calls, compacted, trace));
     }
     Ok((
         "模型工具调用达到轮次上限，请点击重试。".to_string(),
         total_tool_calls,
         compacted,
+        trace,
     ))
 }
 
@@ -3613,8 +4305,8 @@ async fn run_anthropic_messages_loop(
     system_prompt: &str,
     history: &[(String, String)],
     tools: &[Value],
-    tool_ctx: &PiToolContext<'_>,
-) -> Result<(String, usize, bool), String> {
+    tool_ctx: &PiToolContext,
+) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), String> {
     let mut messages: Vec<Value> = history
         .iter()
         .map(|(role, content)| {
@@ -3633,10 +4325,11 @@ async fn run_anthropic_messages_loop(
         })
         .collect();
 
-    let max_turns = provider.max_tool_turns.clamp(0, 6) as usize;
+    let max_turns = provider.max_tool_turns.clamp(0, 12) as usize;
     let (_, _, tool_limit) = prompt_char_budget(provider);
     let anthropic_temp = provider.temperature.clamp(0.0, 1.0);
     let mut total_tool_calls = 0usize;
+    let mut trace: Vec<PiToolTraceEntry> = Vec::new();
     let mut turn = 0usize;
     let mut overflow_retries = 0usize;
     let mut force_no_tools = false;
@@ -3704,25 +4397,28 @@ async fn run_anthropic_messages_loop(
                 "role": "assistant",
                 "content": content_blocks,
             }));
-            let mut results = Vec::new();
-            for use_block in tool_uses.into_iter().take(6) {
-                total_tool_calls += 1;
-                let tid = use_block["id"].as_str().unwrap_or("toolu_0");
-                let fname = use_block["name"].as_str().unwrap_or("");
-                let output = execute_readonly_security_tool(
-                    state,
-                    tool_ctx,
-                    fname,
-                    &use_block["input"],
-                    tool_limit,
-                )
-                .await;
-                results.push(json!({
-                    "type": "tool_result",
-                    "tool_use_id": tid,
-                    "content": output,
-                }));
-            }
+            let batch: Vec<(String, String, Value)> = tool_uses
+                .into_iter()
+                .take(8)
+                .map(|use_block| {
+                    let tid = use_block["id"].as_str().unwrap_or("toolu_0").to_string();
+                    let fname = use_block["name"].as_str().unwrap_or("").to_string();
+                    (tid, fname, use_block["input"].clone())
+                })
+                .collect();
+            total_tool_calls += batch.len();
+            let outputs =
+                execute_pi_tool_batch(state, tool_ctx, batch, tool_limit, &mut trace).await;
+            let results: Vec<Value> = outputs
+                .into_iter()
+                .map(|(tid, output)| {
+                    json!({
+                        "type": "tool_result",
+                        "tool_use_id": tid,
+                        "content": output,
+                    })
+                })
+                .collect();
             messages.push(json!({
                 "role": "user",
                 "content": results,
@@ -3744,12 +4440,13 @@ async fn run_anthropic_messages_loop(
         if text.trim().is_empty() {
             return Err("上游 Claude Messages 接口未返回有效文本内容".to_string());
         }
-        return Ok((text, total_tool_calls, compacted));
+        return Ok((text, total_tool_calls, compacted, trace));
     }
     Ok((
         "模型工具调用达到轮次上限，请点击重试。".to_string(),
         total_tool_calls,
         compacted,
+        trace,
     ))
 }
 
@@ -5342,6 +6039,7 @@ pub(super) fn build_copilot_live_context(conn: &Connection, node_filter: &str) -
                 COALESCE(n.metrics_json, '{}'), COALESCE(m.capabilities_json, '{}')
          FROM nodes n
          LEFT JOIN node_meta m ON m.node_id = n.node_id
+         WHERE COALESCE(m.status, 'active') != 'archived'
          ORDER BY n.node_name ASC",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {

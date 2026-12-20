@@ -752,13 +752,59 @@ export interface V2IntelFeed {
   updated_at: string;
 }
 
+export interface V2ThreatKbEntry {
+  id: string;
+  pattern_key: string;
+  category: string;
+  scenario: string;
+  risk_level: string;
+  title: string;
+  summary_plain: string;
+  indicators: string[];
+  countermeasure: string;
+  confidence: string;
+  source: string;
+  hit_count: number;
+  updated_at: string;
+}
+
 export interface V2IntelSummary {
   feed_count: number;
   enabled_feeds: number;
   indicator_count: number;
   top_scenarios: Array<{ scenario: string; label_zh: string; count: number }>;
   recent_hits: Array<{ ip: string; source: string; matches: V2IntelHit[] }>;
+  kb_entries?: V2ThreatKbEntry[];
   presets: V2IntelPreset[];
+}
+
+export interface V2IntelAiRefreshResponse {
+  ok: boolean;
+  provider_used: string;
+  summary: string;
+  feed_sync?: {
+    feeds_synced: number;
+    total_indicators: number;
+  };
+  kb_update?: {
+    added_indicators: number;
+    total_kb_indicators: number;
+    upserted_kb_entries: number;
+    skipped_protected_ips?: string[];
+  };
+  refreshed_at: string;
+}
+
+export interface V2MeshAiAuditResponse {
+  ok: boolean;
+  provider_used: string;
+  risk_level: string;
+  report_markdown: string;
+  tailscale_acl_json?: string;
+  audited_nodes: number;
+  tool_trace?: V2BotToolTraceStep[];
+  proposals?: V2BotProposal[];
+  audited_at: string;
 }
 
 export interface V2IntelLookup {
@@ -1126,11 +1172,22 @@ export interface V2BotSession {
   pending_proposals?: number;
 }
 
+export interface V2BotToolTraceStep {
+  step: number;
+  tool: string;
+  kind: "inspect" | "forensic" | "auto_action" | string;
+  target: string;
+  ok: boolean;
+  summary: string;
+  duration_ms: number;
+}
+
 export interface V2BotMessage {
   id: string;
   role: "user" | "assistant" | "system_note";
   content: string;
   tool_calls_count: number;
+  tool_trace?: V2BotToolTraceStep[];
   provider_name: string;
   model_name: string;
   created_at: string;
@@ -1178,6 +1235,9 @@ export interface V2BotMemory {
 export interface V2BotPatrolSettings {
   enabled: boolean;
   interval_hours: number;
+  autonomy_mode?: "autonomous_l1" | "approval_only" | string;
+  intel_auto_refresh?: boolean;
+  intel_last_refresh?: string;
   last_run_at: string;
   last_summary: string;
 }

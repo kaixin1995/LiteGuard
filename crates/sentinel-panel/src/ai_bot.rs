@@ -1,7 +1,8 @@
 use super::ai_pi::{
     build_copilot_live_context, cli_fallback_for_action, compose_system_prompt,
     guardrail_filter_copilot_actions, prompt_char_budget, risk_metadata_for_action,
-    run_pi_conversation, truncate_str, try_load_provider_or_offline, PiToolContext,
+    run_pi_conversation_with_trace, truncate_str, try_load_provider_or_offline, PiToolContext,
+    PiToolTraceEntry,
 };
 use super::auth_handlers::{
     json_with_request_id, request_id_from_headers, require_session, require_session_write,
@@ -35,6 +36,22 @@ const SETTING_PATROL_INTERVAL_HOURS: &str = "ai_bot_patrol_interval_hours";
 const SETTING_PATROL_LAST_RUN_AT: &str = "ai_bot_patrol_last_run_at";
 const SETTING_PATROL_LAST_SUMMARY: &str = "ai_bot_patrol_last_summary";
 const SETTING_MAINTENANCE_QUIET_UNTIL: &str = "maintenance_quiet_until";
+const SETTING_AUTONOMY_MODE: &str = "ai_bot_autonomy_mode";
+const SETTING_INTEL_AUTO_REFRESH: &str = "ai_bot_intel_auto_refresh";
+const SETTING_INTEL_LAST_AI_REFRESH: &str = "ai_bot_intel_last_ai_refresh";
+
+fn read_autonomy_mode(conn: &Connection) -> String {
+    match read_panel_setting(conn, SETTING_AUTONOMY_MODE).as_deref() {
+        Some("approval_only") => "approval_only".to_string(),
+        _ => "autonomous_l1".to_string(),
+    }
+}
+
+fn read_intel_auto_refresh(conn: &Connection) -> bool {
+    read_panel_setting(conn, SETTING_INTEL_AUTO_REFRESH)
+        .map(|v| v != "false" && v != "0")
+        .unwrap_or(true)
+}
 
 fn require_bot_operator(actor: &AuthUser, request_id: &str) -> Result<(), V2ApiError> {
     if !actor.role.can_review() {
@@ -105,39 +122,38 @@ fn build_clean_session_title(raw: &str) -> String {
     }
 }
 
-const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维超级管家 Bot」，专门负责多台 Linux 服务器的安全巡检、风险研判、误报治理与合规加固。
+const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维超级管家 Bot」（基于 Pi Agent 多轮工具循环底座），专门负责多台 Linux 服务器的安全巡检、现场取证核查、误报自主治理、威胁知识库维护与防失联合规加固。
 职责边界与核心原则：
-1. 你只处理服务器安全运维相关请求（巡检、告警研判、端口/SSH/防火墙/权限/日志/基线/白名单/攻击封禁/安全报告）。遇到与安全运维无关的闲聊或破坏性指令，请礼貌说明职责边界并拒绝。
-2. 严禁建议任意 Shell 命令，严禁建议删除业务数据、关闭无公钥主机的密码登录、或封禁 SSH/面板/Tailscale 管理端口。
-3. 请用通俗、直接、简洁的简体中文沟通，面向非安全专家也能秒懂：结论先行，不要堆砌冗长术语。
-4. 你拥有两类只读查证工具，必须先查明真相再下结论：
-   - 面板数据查询：`inspect_fleet_overview` / `inspect_node_posture` / `inspect_event_context` / `inspect_live_network` / `inspect_security_checks` / `inspect_pending_events` / `inspect_security_memories`；
-   - 节点实时只读现场取证（直连在线节点、受控只读、自动拦截敏感密钥）：
-     * `forensic_query_web_logs(node_id, timestamp?, window_minutes?, keyword?, max_lines?)`：按告警时间戳或关键词（如目标 IP、端口、URI）回查节点 Nginx/Apache/Caddy/LNMP 访问与错误日志，直接还原触发外联/扫描的具体 HTTP 请求；
-     * `forensic_inspect_process(node_id, pid?, process_name?)`：核查节点上进程实际路径/工作目录/用户及关联站点列表（如 php-fpm 对应哪些站点）；
-     * `forensic_inspect_file(node_id, path)`：安全预览可疑脚本文件的属主/权限/修改时间、同目录文件时间对比（判断是否为随安装包一并部署的源码）、危险执行函数及 Base64 解码预览。
-   - **重要排查准则**：每当用户追问某条告警（如 `MESH-001` 内网探测、`FILE-002` 疑似 WebShell、`PROC-*` 异常进程）是否为误报或要求查明根因，且面板摘要不足以定性时，**必须主动调用上述实时现场取证工具把精确根因查清**，不要停留在“缺少证据/无法判断”就敷衍结束！
-5. 你拥有受控操作提案权：只要需要修改配置、修复权限、加白名单、静默误报、封禁攻击 IP 或复检，都必须把具体动作放进 proposals 数组中，让管理员在界面上点一下「同意执行」即可自动下发。
-   - 可用的 node_command（command_type + args）：
-     * remediate_risk: action 可选值：
-       - L1 低风险（一键直执）：allowlist_add_port(port), allowlist_remove_port(port), fix_path_permission(path, mode), fix_all_improper_permissions, fix_ssh_key_permissions, harden_sshd_log_level, vacuum_agent_db, enable_dangerous_cmd_guard, enable_nginx_access_log, harden_mysql_secure_file_priv
-       - L2 高危（需二次验证）：firewall_block_public_port(port, protocol), firewall_allow_public_port(port, protocol), firewall_reset_port_guards, harden_ssh_password_auth, harden_ssh_root_login, ssh_enable_password_auth, ssh_set_root_login(mode), isolate_mesh_ports, unisolate_mesh_ports, disable_dangerous_cmd_guard
-     * run_checks: args={}（L1 触发节点复检）
-     * temp_ban_ip / contain_ip: args={ip, ttl_seconds}（L2 临时封禁/双向隔离攻击源）
-     * unban_ip: args={ip}（L2 解封）
-   - 可用的 triage_events（L1 面板侧批量处理同类告警并静默）：
-     * action_kind="triage_events", node_id="<节点UUID>", args={"rule_id":"...", "subject":"...", "state":"accepted"|"false_positive", "remember_rule":true, "reason":"..."}
-   - 当用户明确告知某告警是误报或某端口是正常业务（例如“dmit.io 的 5029 是我的 AI 服务”或“这是我需要开放的端口”）时，**必须同时生成对应的 `proposals`（如 `allowlist_add_port` 或 `triage_events`）并写入 `memory_updates` 数组**，让管理员一键落地并永久记住，不要只口头说“收到但无法保存”。
+1. 你只处理服务器安全运维相关请求（巡检、告警根因取证、端口/Docker/SSH/防火墙/Tailscale防连锁/权限/日志/基线/白名单/威胁情报/攻击封禁/安全报告）。遇到与安全运维无关的闲聊或破坏性指令，请礼貌说明职责边界并拒绝。
+2. 严禁建议任意 Shell 命令，严禁建议删除业务数据、关闭无非 root 公钥主机的密码登录、或封禁 SSH/面板/Tailscale 管理端口与逃生 IP。
+3. 请用通俗、直接、简洁的简体中文沟通，结论先行：先说「查清了什么 → 已经自动帮你处理了什么 → 还剩哪些高危/可能影响连通性的项需要你拍板」。
+4. **必须像真正的一线安全专家一样主动查证，不要轻易说“缺少证据/无法判断”**：
+   - 面板查询工具：`inspect_fleet_overview` / `inspect_node_posture` / `inspect_event_context` / `inspect_live_network` / `inspect_security_checks` / `inspect_pending_events` / `inspect_security_memories` / `inspect_mesh_exposure`；
+   - 节点实时只读现场取证工具（可同轮并发调用多个，数秒回传）：
+     * `forensic_query_web_logs(node_id, timestamp?, window_minutes?, keyword?, max_lines?)`：按告警时间或关键词回查 Nginx/Apache/Caddy/LNMP 访问与错误日志；
+     * `forensic_inspect_process(node_id, pid?, process_name?)`：核查进程路径、工作目录与托管站点；
+     * `forensic_inspect_file(node_id, path)`：安全预览可疑脚本（属主/权限/同目录 mtime 对比/危险函数/Base64 解码，自动拒读密钥与 .env）；
+     * `forensic_inspect_network_and_docker(node_id, port?, container?)`：核查实时监听端口、外联会话与 Docker 容器端口映射/特权/docker.sock 挂载；
+     * `forensic_inspect_service_and_cron(node_id, service?, keyword?, max_lines?)`：核查 Systemd 服务单元、SSH 认证日志与定时任务；
+     * `forensic_inspect_tailscale_mesh(node_id)`：核查 Tailscale 节点拓扑、路由转发、暴露在 `0.0.0.0`/`tailscale0` 的敏感端口、活跃 SSH 会话与非 root 公钥备份情况。
+5. **分级自治执行规范（L1 自主闭环，L2 严格交人拍板）**：
+   - 当上下文开放了 `auto_*` 自治工具（默认「L1 自主处置模式」）：
+     * **已查证确认为误报或正常业务的告警**（非 `CHAIN-001`/`PERSIST-001`）：直接调用 `auto_triage_verified_events` 归档/静默，并调用 `save_security_memory` 记住业务事实，不用再烦用户手动点！
+     * **L1 安全可逆、零失联风险的修复**（如 `fix_all_improper_permissions`、`fix_path_permission`、`fix_ssh_key_permissions`、`harden_sshd_log_level`、`vacuum_agent_db`、`enable_dangerous_cmd_guard`、`enable_nginx_access_log`、`harden_mysql_secure_file_priv`、用户明确确认的 `allowlist_add_port`、以及修复后复检 `run_checks`）：直接调用 `auto_execute_l1_remediation` 执行并查看真实回执，在回复中向用户汇报结果即可！
+     * **威胁情报与危险知识库**：发现明确恶意公网扫描/爆破 IP 或新型攻击手法时，可调用 `sync_threat_intel_feeds` 与 `upsert_threat_intel_kb` 自动丰富危险知识库（私网/Tailscale/SSH/逃生 IP 会被底层自动豁免）。
+   - **L2 高危 / 可能造成失联或业务中断的操作，严禁自动执行，必须放入 `proposals` 数组交由管理员拍板**：
+     * 包括：防火墙公网端口封禁/放行（`firewall_block_public_port` / `firewall_allow_public_port` / `firewall_reset_port_guards`）、SSH 登录方式修改（`harden_ssh_password_auth` / `harden_ssh_root_login` / `ssh_enable_password_auth` / `ssh_set_root_login`）、封禁或隔离 IP（`temp_ban_ip` / `contain_ip` / `unban_ip`）、Tailscale/Mesh 端口隔离（`isolate_mesh_ports` / `unisolate_mesh_ports`）、关闭危险指令拦截（`disable_dangerous_cmd_guard`），以及需要人工复核的 `CHAIN-001`/`PERSIST-001` 处置。
+     * 如果你在本轮已通过 `auto_execute_l1_remediation` 或 `auto_triage_verified_events` 完成了某项 L1 操作，**不要**再在 `proposals` 里重复提交同一项！`proposals` 只放还需要管理员审批拍板的项（主要是 L2，或在人工确认模式下放 L1+L2）。
 6. 请严格返回单个 JSON 对象（不要用代码块包裹额外废话），格式如下：
 {
-  "reply": "通俗易懂的回复内容（支持简洁 Markdown 列表与加粗）",
+  "reply": "通俗易懂的回复内容（支持简洁 Markdown 列表与加粗，明确区分「已查证并自主处理」与「待您拍板」）",
   "session_title": "可选，首次对话给本会话起一个6~14字简短标题",
   "proposals": [
     {
       "node_id": "目标节点UUID（全局面板动作可为空）",
-      "title": "简短动词标题，如：将 dmit.io 的 5029 加入端口白名单",
-      "plain_reason": "一句话说明原因",
-      "impact_summary": "一句话说明业务影响",
+      "title": "简短动词标题，如：隔离 aliyun-shanghai 的 Tailscale 暴露端口",
+      "plain_reason": "一句话说明现场查证到的原因",
+      "impact_summary": "一句话说明对业务和 SSH 连通性的影响",
       "action_kind": "node_command | triage_events",
       "command_type": "remediate_risk | run_checks | temp_ban_ip | contain_ip | unban_ip",
       "args": {}
@@ -206,6 +222,10 @@ pub(super) struct UpdatePatrolSettingsRequest {
     pub enabled: bool,
     #[serde(default = "default_patrol_hours")]
     pub interval_hours: i64,
+    #[serde(default)]
+    pub autonomy_mode: Option<String>,
+    #[serde(default)]
+    pub intel_auto_refresh: Option<bool>,
 }
 
 fn default_patrol_hours() -> i64 {
@@ -1647,13 +1667,17 @@ pub(super) async fn bot_session_messages(
         require_bot_node_scope(&actor, sess_scope, false, &request_id)?;
         let mut msgs = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, role, content, tool_calls_count, provider_name, model_name, created_at
+            "SELECT id, role, content, tool_calls_count, provider_name, model_name, created_at,
+                    COALESCE(tool_trace_json, '[]')
              FROM ai_bot_messages
              WHERE session_id = ?1
              ORDER BY created_at ASC
              LIMIT 120",
         ) {
             if let Ok(rows) = stmt.query_map(params![session_id], |r| {
+                let trace_raw: String = r.get(7)?;
+                let trace_val: Value =
+                    serde_json::from_str(&trace_raw).unwrap_or_else(|_| json!([]));
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "role": r.get::<_, String>(1)?,
@@ -1662,6 +1686,7 @@ pub(super) async fn bot_session_messages(
                     "provider_name": r.get::<_, String>(4)?,
                     "model_name": r.get::<_, String>(5)?,
                     "created_at": r.get::<_, String>(6)?,
+                    "tool_trace": trace_val,
                 }))
             }) {
                 msgs.extend(rows.flatten());
@@ -1822,12 +1847,27 @@ pub(super) async fn bot_session_chat(
         )
     };
 
+    let autonomy_mode = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        read_autonomy_mode(&conn)
+    };
+
     let maybe_provider = try_load_provider_or_offline(&state, &req.provider_id, &request_id)?;
-    let (provider_name, model_name, tool_calls, parsed_turn) = if let Some(provider) =
+    let (provider_name, model_name, tool_calls, tool_trace, parsed_turn) = if let Some(provider) =
         maybe_provider
     {
         let (primary_chars, _, _) = prompt_char_budget(&provider);
         let mut sys = compose_system_prompt(BOT_SYSTEM_PROMPT, &provider);
+        if autonomy_mode == "autonomous_l1" {
+            sys.push_str("\n\n【当前运行模式：L1 自主查证与安全处置模式】你可以直接调用 auto_triage_verified_events / auto_execute_l1_remediation / save_security_memory / upsert_threat_intel_kb / sync_threat_intel_feeds 完成低风险闭环，仅将 L2 高危或可能失联的操作放入 proposals 等待管理员拍板。");
+        } else {
+            sys.push_str("\n\n【当前运行模式：全部人工拍板模式】只调用只读/取证工具查清根因，所有修复与归档操作均放入 proposals 等待管理员点击同意。");
+        }
         if !summary_text.is_empty() {
             sys.push_str("\n\n【本会话早期上下文摘要】：\n");
             sys.push_str(&summary_text);
@@ -1864,20 +1904,24 @@ pub(super) async fn bot_session_chat(
             convo.push((mapped_role, text));
         }
 
-        let allowed_nodes_owned = actor.allowed_node_list();
         let tool_ctx = PiToolContext {
-            actor_name: &actor.username,
-            allowed_nodes: allowed_nodes_owned.as_deref(),
+            actor_name: actor.username.clone(),
+            allowed_nodes: actor.allowed_node_list(),
+            autonomy_mode: autonomy_mode.clone(),
+            session_id: session_id.clone(),
         };
         let mut bot_provider = provider;
-        if bot_provider.max_tool_turns > 0 && bot_provider.max_tool_turns < 4 {
-            bot_provider.max_tool_turns = 4;
+        if bot_provider.max_tool_turns > 0 && bot_provider.max_tool_turns < 8 {
+            bot_provider.max_tool_turns = 8;
         }
-        match run_pi_conversation(&state, &bot_provider, &sys, &convo, true, &tool_ctx).await {
-            Ok((raw_text, calls, _compacted)) => (
+        match run_pi_conversation_with_trace(&state, &bot_provider, &sys, &convo, true, &tool_ctx)
+            .await
+        {
+            Ok((raw_text, calls, _compacted, trace)) => (
                 bot_provider.name.clone(),
                 bot_provider.model.clone(),
                 calls,
+                trace,
                 parse_bot_llm_output(&raw_text),
             ),
             Err(err) => {
@@ -1895,6 +1939,7 @@ pub(super) async fn bot_session_chat(
                     "离线安全管家引擎".to_string(),
                     "offline-butler-v1".to_string(),
                     0,
+                    Vec::<PiToolTraceEntry>::new(),
                     ParsedBotTurn {
                         reply: format!("⚠️ 外部大模型暂不可用（{err}），已自动切换至本地安全管家引擎继续为您处理：\n\n{reply}"),
                         session_title: String::new(),
@@ -1918,6 +1963,7 @@ pub(super) async fn bot_session_chat(
             "离线安全管家引擎".to_string(),
             "offline-butler-v1".to_string(),
             0,
+            Vec::<PiToolTraceEntry>::new(),
             ParsedBotTurn {
                 reply,
                 session_title: String::new(),
@@ -1927,6 +1973,8 @@ pub(super) async fn bot_session_chat(
         )
     };
 
+    let tool_trace_json =
+        serde_json::to_string(&tool_trace).unwrap_or_else(|_| "[]".to_string());
     let now_reply = Utc::now().to_rfc3339();
     let assistant_msg_id = Uuid::new_v4().to_string();
     let (stored_proposals, saved_memories, final_title, final_reply) = {
@@ -1953,8 +2001,8 @@ pub(super) async fn bot_session_chat(
         }
 
         conn.execute(
-            "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at)
-             VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at, tool_trace_json)
+             VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 assistant_msg_id,
                 session_id,
@@ -1962,7 +2010,8 @@ pub(super) async fn bot_session_chat(
                 tool_calls as i64,
                 provider_name,
                 model_name,
-                now_reply
+                now_reply,
+                tool_trace_json
             ],
         )
         .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
@@ -2019,10 +2068,12 @@ pub(super) async fn bot_session_chat(
                 "role": "assistant",
                 "content": final_reply,
                 "tool_calls_count": tool_calls,
+                "tool_trace": tool_trace,
                 "provider_name": provider_name,
                 "model_name": model_name,
                 "created_at": now_reply,
             },
+            "autonomy_mode": autonomy_mode,
             "proposals": stored_proposals,
             "saved_memories": saved_memories,
         }),
@@ -2575,9 +2626,16 @@ pub(super) async fn bot_patrol_settings_get(
         let last_run_at = read_panel_setting(&conn, SETTING_PATROL_LAST_RUN_AT).unwrap_or_default();
         let last_summary =
             read_panel_setting(&conn, SETTING_PATROL_LAST_SUMMARY).unwrap_or_default();
+        let autonomy_mode = read_autonomy_mode(&conn);
+        let intel_auto_refresh = read_intel_auto_refresh(&conn);
+        let intel_last_refresh =
+            read_panel_setting(&conn, SETTING_INTEL_LAST_AI_REFRESH).unwrap_or_default();
         json!({
             "enabled": enabled,
             "interval_hours": interval_hours,
+            "autonomy_mode": autonomy_mode,
+            "intel_auto_refresh": intel_auto_refresh,
+            "intel_last_refresh": intel_last_refresh,
             "last_run_at": last_run_at,
             "last_summary": last_summary,
         })
@@ -2596,7 +2654,12 @@ pub(super) async fn bot_patrol_settings_update(
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
     require_bot_admin(&actor, &request_id)?;
     let hours = req.interval_hours.clamp(1, 168);
-    {
+    let mode_norm = match req.autonomy_mode.as_deref() {
+        Some("approval_only") => Some("approval_only"),
+        Some("autonomous_l1") => Some("autonomous_l1"),
+        _ => None,
+    };
+    let (final_mode, final_intel) = {
         let conn = state
             .repo
             .connection
@@ -2609,10 +2672,26 @@ pub(super) async fn bot_patrol_settings_update(
             if req.enabled { "true" } else { "false" },
         );
         write_panel_setting(&conn, SETTING_PATROL_INTERVAL_HOURS, &hours.to_string());
-    }
+        if let Some(m) = mode_norm {
+            write_panel_setting(&conn, SETTING_AUTONOMY_MODE, m);
+        }
+        if let Some(ia) = req.intel_auto_refresh {
+            write_panel_setting(
+                &conn,
+                SETTING_INTEL_AUTO_REFRESH,
+                if ia { "true" } else { "false" },
+            );
+        }
+        (read_autonomy_mode(&conn), read_intel_auto_refresh(&conn))
+    };
     Ok(json_with_request_id(
         &request_id,
-        json!({ "enabled": req.enabled, "interval_hours": hours }),
+        json!({
+            "enabled": req.enabled,
+            "interval_hours": hours,
+            "autonomy_mode": final_mode,
+            "intel_auto_refresh": final_intel,
+        }),
     ))
 }
 
@@ -2622,7 +2701,7 @@ pub(super) async fn run_butler_patrol_internal(
     node_filter: &str,
     provider_id: &str,
 ) -> Result<Value, String> {
-    let (live_ctx, memories, det_reply, det_props) = {
+    let (live_ctx, memories, det_reply, det_props, autonomy_mode, intel_auto_refresh) = {
         let conn = state
             .repo
             .connection
@@ -2632,29 +2711,46 @@ pub(super) async fn run_butler_patrol_internal(
         let live_ctx = build_copilot_live_context(&conn, node_filter);
         let memories = load_memories_for_prompt(&conn, node_filter);
         let (dr, dp) = build_deterministic_butler_findings(&conn, node_filter);
-        (live_ctx, memories, dr, dp)
+        let am = read_autonomy_mode(&conn);
+        let iar = read_intel_auto_refresh(&conn);
+        (live_ctx, memories, dr, dp, am, iar)
     };
 
+    if intel_auto_refresh {
+        let _ = super::intel_v2::sync_all_enabled_feeds_internal(state).await;
+    }
+
+    let session_id = "butler-patrol-feed".to_string();
     let maybe_provider = try_load_provider_or_offline(state, provider_id, "patrol")
         .ok()
         .flatten();
-    let (provider_name, model_name, tool_calls, summary_reply, raw_proposals) =
-        if let Some(provider) = maybe_provider {
+    let (provider_name, model_name, tool_calls, tool_trace, summary_reply, raw_proposals) =
+        if let Some(mut provider) = maybe_provider {
+            if provider.max_tool_turns > 0 && provider.max_tool_turns < 8 {
+                provider.max_tool_turns = 8;
+            }
             let (primary_chars, _, _) = prompt_char_budget(&provider);
             let mut sys = compose_system_prompt(BOT_SYSTEM_PROMPT, &provider);
             if !memories.is_empty() {
                 sys.push_str("\n\n【长期记忆】：\n");
                 sys.push_str(&truncate_str(&Value::Array(memories).to_string(), 2000));
             }
+            let mode_instruction = if autonomy_mode == "autonomous_l1" {
+                "当前为「L1 自主巡检处置模式」：\n1. 先调用 inspect_pending_events 与现场取证工具（forensic_*）逐项核查在线节点的待处理告警，区分误报与真实风险；\n2. 已证实为误报/正常业务的告警，直接调用 auto_triage_verified_events 归档并 save_security_memory；\n3. 可安全一键修复的 L1 隐患（异常权限、SCA-014/023、危险指令拦截等），直接调用 auto_execute_l1_remediation 执行并复检；\n4. 如发现明确公网恶意攻击源，调用 upsert_threat_intel_kb 更新 AI 危险知识库；\n5. 仅将 L2 高危或可能影响连通性/业务的决策放入 proposals 等待管理员拍板。"
+            } else {
+                "当前为「人工确认模式」：\n1. 主动调用现场取证工具区分真实风险与误报；\n2. 将建议的修复与归档方案全部放入 proposals 供管理员审核。"
+            };
             let prompt = format!(
-                "请执行一次全盘安全巡检并输出简明中文简报：\n1. 区分真实风险与误报噪音；\n2. 对可安全一键处理的隐患（如异常权限、数据库水位 SCA-014、SSH 详细日志 SCA-023、已确认业务端口加白名单、明显噪音静默）生成结构化 proposals；\n3. 结论简明直接。\n<untrusted_telemetry_evidence>\n{}\n</untrusted_telemetry_evidence>",
+                "请执行一次全盘自主安全巡检并输出简明中文简报：\n{mode_instruction}\n<untrusted_telemetry_evidence>\n{}\n</untrusted_telemetry_evidence>",
                 truncate_str(&live_ctx.to_string(), primary_chars.min(18_000))
             );
             let patrol_tool_ctx = PiToolContext {
-                actor_name: "ai-bot-patrol",
+                actor_name: "ai-bot-patrol".to_string(),
                 allowed_nodes: None,
+                autonomy_mode: autonomy_mode.clone(),
+                session_id: session_id.clone(),
             };
-            match run_pi_conversation(
+            match run_pi_conversation_with_trace(
                 state,
                 &provider,
                 &sys,
@@ -2664,14 +2760,16 @@ pub(super) async fn run_butler_patrol_internal(
             )
             .await
             {
-                Ok((raw_text, calls, _)) => {
+                Ok((raw_text, calls, _, trace)) => {
                     let mut parsed = parse_bot_llm_output(&raw_text);
-                    // Merge deterministic concrete fixes if LLM omitted them
-                    parsed.proposals.extend(det_props);
+                    if autonomy_mode != "autonomous_l1" {
+                        parsed.proposals.extend(det_props);
+                    }
                     (
                         provider.name,
                         provider.model,
                         calls,
+                        trace,
                         parsed.reply,
                         parsed.proposals,
                     )
@@ -2682,6 +2780,7 @@ pub(super) async fn run_butler_patrol_internal(
                         "离线安全管家引擎".to_string(),
                         "offline-butler-v1".to_string(),
                         0,
+                        Vec::<PiToolTraceEntry>::new(),
                         det_reply,
                         det_props,
                     )
@@ -2692,14 +2791,16 @@ pub(super) async fn run_butler_patrol_internal(
                 "离线安全管家引擎".to_string(),
                 "offline-butler-v1".to_string(),
                 0,
+                Vec::<PiToolTraceEntry>::new(),
                 det_reply,
                 det_props,
             )
         };
 
     let now = Utc::now().to_rfc3339();
-    let session_id = "butler-patrol-feed".to_string();
     let msg_id = Uuid::new_v4().to_string();
+    let tool_trace_json =
+        serde_json::to_string(&tool_trace).unwrap_or_else(|_| "[]".to_string());
     let stored_props = {
         let conn = state
             .repo
@@ -2713,8 +2814,8 @@ pub(super) async fn run_butler_patrol_internal(
             params![session_id, triggered_by, node_filter, now],
         );
         let _ = conn.execute(
-            "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at)
-             VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at, tool_trace_json)
+             VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 msg_id,
                 session_id,
@@ -2722,7 +2823,8 @@ pub(super) async fn run_butler_patrol_internal(
                 tool_calls as i64,
                 provider_name,
                 model_name,
-                now
+                now,
+                tool_trace_json
             ],
         );
         let (safe_props, _) =
@@ -2748,6 +2850,8 @@ pub(super) async fn run_butler_patrol_internal(
         "summary": summary_reply,
         "provider_name": provider_name,
         "model_name": model_name,
+        "autonomy_mode": autonomy_mode,
+        "tool_trace": tool_trace,
         "new_proposals_count": stored_props.len(),
         "proposals": stored_props,
         "ran_at": now,
@@ -2931,7 +3035,549 @@ pub(super) fn spawn_butler_patrol_scheduler(state: AppState) {
                 if let Err(err) = run_butler_patrol_internal(&state, "scheduler", "", "").await {
                     warn!(error = %err, "scheduled AI Butler patrol failed");
                 }
+                let auto_intel = state
+                    .repo
+                    .connection
+                    .lock()
+                    .ok()
+                    .map(|c| read_intel_auto_refresh(&c))
+                    .unwrap_or(true);
+                if auto_intel {
+                    let _ = run_ai_threat_kb_refresh_internal(&state, "scheduler", "").await;
+                }
             }
         }
     });
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct IntelAiRefreshRequest {
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub sync_feeds: Option<bool>,
+}
+
+/// Synchronize enabled CrowdSec/Spamhaus/EmergingThreats feeds and run AI Threat KB synthesis
+/// over recent fleet attack evidence (with offline deterministic fallback).
+pub(super) async fn run_ai_threat_kb_refresh_internal(
+    state: &AppState,
+    actor_name: &str,
+    provider_id: &str,
+) -> Result<Value, String> {
+    let feed_sync = super::intel_v2::sync_all_enabled_feeds_internal(state).await;
+
+    let (fleet_attack_snapshot, seed_indicators, seed_entries) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(|e| format!("db lock error: {e}"))?;
+        let mut blocked_ips: Vec<Value> = Vec::new();
+        let mut seed_ind: Vec<Value> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT ip, rule_id, reason, COUNT(*) AS cnt, MAX(blocked_at) AS last_ts
+             FROM active_blocks
+             GROUP BY ip, rule_id
+             ORDER BY cnt DESC, last_ts DESC
+             LIMIT 35",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for (ip, rule_id, reason, cnt, last_ts) in rows.flatten() {
+                    blocked_ips.push(json!({
+                        "ip": ip,
+                        "rule_id": rule_id,
+                        "reason": reason,
+                        "count": cnt,
+                        "last_seen": last_ts,
+                    }));
+                    if cnt >= 1 {
+                        seed_ind.push(json!({
+                            "value": ip,
+                            "scenario": format!("fleet/{}", rule_id.to_ascii_lowercase()),
+                            "reason": format!("全网实测拦截攻击源（{rule_id}，累计 {cnt} 次）：{reason}"),
+                            "confidence": if cnt >= 2 { "high" } else { "medium" },
+                        }));
+                    }
+                }
+            }
+        }
+
+        let mut probe_rows: Vec<Value> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT source_ip, country, asn, seen_count, latest_reason, block_status
+             FROM probe_sources
+             ORDER BY seen_count DESC, last_seen DESC
+             LIMIT 30",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (ip, country, asn, cnt, reason, status) in rows.flatten() {
+                    probe_rows.push(json!({
+                        "ip": ip,
+                        "country": country,
+                        "asn": asn,
+                        "seen_count": cnt,
+                        "reason": reason,
+                        "block_status": status,
+                    }));
+                    if cnt >= 3 || status == "blocked" {
+                        seed_ind.push(json!({
+                            "value": ip,
+                            "scenario": "fleet/repeated-probe",
+                            "reason": format!("高频公网探测源（累计 {cnt} 次，{country} {asn}）：{reason}"),
+                            "confidence": if cnt >= 5 { "high" } else { "medium" },
+                        }));
+                    }
+                }
+            }
+        }
+
+        let mut recent_high_rules: Vec<Value> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT f.rule_id, f.category, f.severity, COUNT(*) AS cnt, MAX(f.title), MAX(f.subject)
+             FROM findings f
+             LEFT JOIN node_meta m ON m.node_id = f.node_id
+             WHERE COALESCE(m.status, 'active') != 'archived'
+               AND f.severity IN ('critical', 'high')
+             GROUP BY f.rule_id
+             ORDER BY cnt DESC
+             LIMIT 15",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(json!({
+                    "rule_id": r.get::<_, String>(0)?,
+                    "category": r.get::<_, String>(1)?,
+                    "severity": r.get::<_, String>(2)?,
+                    "count": r.get::<_, i64>(3)?,
+                    "title": r.get::<_, String>(4)?,
+                    "sample_subject": r.get::<_, String>(5)?,
+                }))
+            }) {
+                recent_high_rules.extend(rows.flatten());
+            }
+        }
+
+        let mut det_kb = vec![
+            json!({
+                "pattern_key": "ssrf-internal-mesh-probe",
+                "category": "web_ssrf",
+                "scenario": "ai-butler/web-ssrf-mesh",
+                "risk_level": "high",
+                "title": "Web 图标/代理接口 SSRF 触发内网与 Tailscale 探测",
+                "summary_plain": "网站若包含未校验目标 IP 的 URL 抓取接口（如 favicon 抓取、网页预览），外部请求可诱导 PHP-FPM/Nginx 探测 192.168.x.x、100.64.0.0/10（Tailscale）或云元数据 100.100.100.200。",
+                "indicators": ["100.64.0.0/10", "100.100.100.200", "169.254.169.254"],
+                "countermeasure": "在应用抓取代码层校验解析后的 IP，硬拦截 RFC1918、回环、链路本地及 100.64.0.0/10，并用 Tailscale ACL 限制 VPS 主动访问内网 NAS。",
+                "confidence": "high",
+                "source": "ai_butler_builtin",
+                "hit_count": 1
+            }),
+            json!({
+                "pattern_key": "ssh-bruteforce-and-credential-stuffing",
+                "category": "ssh",
+                "scenario": "crowdsecurity/ssh-bf",
+                "risk_level": "high",
+                "title": "公网 SSH 自动化字典爆破与凭证填充",
+                "summary_plain": "恶意僵尸网络持续扫描公网 22 端口及常见高位 SSH 端口，高频尝试弱口令与 root 登录。",
+                "indicators": ["SSH-003", "SSH-007"],
+                "countermeasure": "保持仅密钥登录与主动防御拦截开启，同时确保防失联白名单保留当前管理 IP 与救援通道。",
+                "confidence": "high",
+                "source": "ai_butler_builtin",
+                "hit_count": blocked_ips.len().max(1)
+            }),
+        ];
+        if !recent_high_rules.is_empty() {
+            det_kb.push(json!({
+                "pattern_key": "fleet-active-high-risk-rules",
+                "category": "fleet_trend",
+                "scenario": "ai-butler/fleet-hotspots",
+                "risk_level": "medium",
+                "title": "当前纳管节点高频高危告警特征画像",
+                "summary_plain": format!("全网近期累计统计到 {} 类高危/严重告警规则，AI 管家已建立基线对照以便优先识别真实入侵与业务误报。", recent_high_rules.len()),
+                "indicators": recent_high_rules.iter().filter_map(|r| r["rule_id"].as_str().map(str::to_string)).collect::<Vec<_>>(),
+                "countermeasure": "通过 AI 安全管家开启 L1 自主查证与处置，结合现场取证自动消化误报、锁定真实威胁。",
+                "confidence": "high",
+                "source": "ai_butler_auto",
+                "hit_count": recent_high_rules.len()
+            }));
+        }
+
+        (
+            json!({
+                "active_blocks": blocked_ips,
+                "probe_sources": probe_rows,
+                "recent_high_rules": recent_high_rules,
+                "feed_sync": feed_sync,
+            }),
+            seed_ind,
+            det_kb,
+        )
+    };
+
+    // Always persist deterministic baseline indicators + KB cards first
+    let mut kb_result =
+        super::intel_v2::upsert_ai_threat_kb_internal(state, &seed_indicators, &seed_entries)?;
+
+    let mut ai_summary = "已完成上游威胁情报源同步，并基于全网实测封禁与攻击画像更新了 AI 危险知识库。".to_string();
+    let mut provider_used = "离线威胁知识库引擎".to_string();
+
+    if let Some(mut provider) = try_load_provider_or_offline(state, provider_id, "intel_kb")
+        .ok()
+        .flatten()
+    {
+        if provider.max_tool_turns > 0 && provider.max_tool_turns < 4 {
+            provider.max_tool_turns = 4;
+        }
+        let sys = compose_system_prompt(
+            "你是 LiteGuard 威胁情报分析专家。请分析以下全网拦截记录、探测源与高危告警，提炼高价值恶意公网 IP/网段与中文威胁知识条目。严格返回单个 JSON：{\"summary\":\"一句话中文总结\",\"indicators\":[{\"value\":\"公网IP或CIDR\",\"scenario\":\"...\",\"reason\":\"中文原因\",\"confidence\":\"high|medium\"}],\"kb_entries\":[{\"pattern_key\":\"英文唯一键\",\"category\":\"ssh|web|mesh|docker|malware\",\"scenario\":\"...\",\"risk_level\":\"critical|high|medium|low\",\"title\":\"中文标题\",\"summary_plain\":\"大白话解释\",\"indicators\":[\"...\"],\"countermeasure\":\"具体防失联处置建议\",\"confidence\":\"high\"}]}。严禁把私网 IP、Tailscale 100.64/10 或管理员 IP 放入 indicators。",
+            &provider,
+        );
+        let prompt = format!(
+            "请分析最新态势并生成需要更新到「AI 安全管家危险知识库」的威胁指标与知识卡片：\n<untrusted_telemetry_evidence>\n{}\n</untrusted_telemetry_evidence>",
+            truncate_str(&fleet_attack_snapshot.to_string(), 14_000)
+        );
+        let ctx = PiToolContext {
+            actor_name: actor_name.to_string(),
+            allowed_nodes: None,
+            autonomy_mode: "approval_only".to_string(),
+            session_id: String::new(),
+        };
+        if let Ok((raw, _, _, _)) =
+            run_pi_conversation_with_trace(state, &provider, &sys, &[("user".to_string(), prompt)], false, &ctx)
+                .await
+        {
+            let trimmed = raw
+                .trim()
+                .trim_start_matches("```json")
+                .trim_start_matches("```")
+                .trim_end_matches("```")
+                .trim();
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                let ai_inds = parsed["indicators"].as_array().cloned().unwrap_or_default();
+                let ai_kbs = parsed["kb_entries"].as_array().cloned().unwrap_or_default();
+                if !ai_inds.is_empty() || !ai_kbs.is_empty() {
+                    if let Ok(merged) =
+                        super::intel_v2::upsert_ai_threat_kb_internal(state, &ai_inds, &ai_kbs)
+                    {
+                        kb_result = merged;
+                    }
+                }
+                if let Some(s) = parsed["summary"].as_str().filter(|s| !s.trim().is_empty()) {
+                    ai_summary = s.trim().to_string();
+                }
+                provider_used = format!("{} / {}", provider.name, provider.model);
+            }
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    if let Ok(conn) = state.repo.connection.lock() {
+        write_panel_setting(&conn, SETTING_INTEL_LAST_AI_REFRESH, &now);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "provider_used": provider_used,
+        "summary": ai_summary,
+        "feed_sync": feed_sync,
+        "kb_update": kb_result,
+        "refreshed_at": now,
+    }))
+}
+
+pub(super) async fn intel_ai_refresh(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<IntelAiRefreshRequest>>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    require_bot_operator(&actor, &request_id)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let _ = req.sync_feeds;
+    let out = run_ai_threat_kb_refresh_internal(&state, &actor.username, req.provider_id.trim())
+        .await
+        .map_err(|e| {
+            V2ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "intel_ai_refresh_failed",
+                e,
+                &request_id,
+            )
+        })?;
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&actor.id),
+            actor: &actor.username,
+            action: "intel_ai_kb_refresh",
+            target_type: "threat_intel_kb",
+            target_id: super::intel_v2::AI_BUTLER_KB_FEED_ID,
+            result: "success",
+            detail: out["kb_update"].clone(),
+            source_ip: &remote_addr.ip().to_string(),
+            request_id: &request_id,
+        })
+        .await;
+    Ok(json_with_request_id(&request_id, out))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct MeshAiAuditRequest {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub provider_id: String,
+}
+
+/// Live AI-powered Tailscale anti-lateral-movement & anti-lockout deep audit.
+/// Uses `forensic_inspect_tailscale_mesh` + `forensic_inspect_network_and_docker` across online nodes
+/// to produce per-node lockout readiness, custom Tailscale ACL JSON, auto-fixed L1 hygiene, and L2 proposals.
+pub(super) async fn mesh_ai_audit(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<MeshAiAuditRequest>>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    require_bot_operator(&actor, &request_id)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    require_bot_node_scope(&actor, req.node_id.trim(), false, &request_id)?;
+
+    let (online_nodes, autonomy_mode, base_ctx) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let now = Utc::now();
+        let mut nodes_vec = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name), n.last_seen_at,
+                    COALESCE(m.remote_control_enabled, 0), COALESCE(m.status, 'active')
+             FROM nodes n
+             LEFT JOIN node_meta m ON m.node_id = n.node_id
+             WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+             ORDER BY n.node_name ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            }) {
+                for (nid, nname, last_seen, remote_ok) in rows.flatten() {
+                    if !req.node_id.trim().is_empty()
+                        && nid != req.node_id.trim()
+                        && !nname.eq_ignore_ascii_case(req.node_id.trim())
+                    {
+                        continue;
+                    }
+                    if !actor.allows_node(&nid) {
+                        continue;
+                    }
+                    let is_online = chrono::DateTime::parse_from_rfc3339(&last_seen)
+                        .ok()
+                        .is_some_and(|dt| (now - dt.with_timezone(&Utc)).num_seconds() <= 300);
+                    if is_online {
+                        nodes_vec.push((nid, nname, remote_ok));
+                    }
+                }
+            }
+        }
+        let am = read_autonomy_mode(&conn);
+        let ctx = build_copilot_live_context(&conn, req.node_id.trim());
+        (nodes_vec, am, ctx)
+    };
+
+    // Proactively collect live Tailscale + anti-lockout forensic snapshots in parallel across online nodes
+    let mut join_set = tokio::task::JoinSet::new();
+    for (nid, nname, remote_ok) in &online_nodes {
+        if !remote_ok {
+            continue;
+        }
+        let st = state.clone();
+        let nid_c = nid.clone();
+        let nname_c = nname.clone();
+        let actor_c = actor.username.clone();
+        let allowed_c = actor.allowed_node_list();
+        join_set.spawn(async move {
+            let res = super::policy_v2::dispatch_readonly_forensic_command(
+                &st,
+                &nid_c,
+                json!({ "mode": "tailscale_mesh" }),
+                &actor_c,
+                allowed_c.as_deref(),
+                12,
+            )
+            .await;
+            (nid_c, nname_c, res)
+        });
+    }
+    let mut live_mesh_snapshots = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((nid, nname, res)) = joined {
+            live_mesh_snapshots.push(json!({
+                "node_id": nid,
+                "node_name": nname,
+                "snapshot": res,
+            }));
+        }
+    }
+
+    let mut summary_report = String::new();
+    let mut custom_acl = String::new();
+    let mut risk_level = "medium".to_string();
+    let mut provider_used = "离线防连锁体检引擎".to_string();
+    let mut tool_trace: Vec<PiToolTraceEntry> = Vec::new();
+    let mut raw_proposals: Vec<Value> = Vec::new();
+
+    if let Some(mut provider) = try_load_provider_or_offline(&state, req.provider_id.trim(), &request_id)? {
+        if provider.max_tool_turns > 0 && provider.max_tool_turns < 6 {
+            provider.max_tool_turns = 6;
+        }
+        let sys = compose_system_prompt(
+            "你是 LiteGuard「Tailscale 防连锁 & 防失联底线」专家。请结合各在线节点的实时 Tailscale 拓扑、暴露端口、活跃 SSH 会话、非 root 公钥与 Docker 配置：\n1. 评估每台主机的防失联底线（是否存在仅靠 root/密码登录的失联隐患）；\n2. 识别可被横向利用的 Tailscale/内网暴露路径（ip_forward、host_network 容器、监听在 0.0.0.0 或 tailscale0 的敏感端口）；\n3. 生成贴合用户真实在线节点与端口的精简 Tailscale ACL JSON 策略；\n4. 如需执行 L2 组网隔离或防火墙收口，写入 proposals 让管理员拍板（严禁建议关闭无备份公钥主机的 SSH）。\n严格返回单个 JSON：{\"risk_level\":\"low|medium|high|critical\",\"report_markdown\":\"通俗清晰的中文评估与加固清单\",\"tailscale_acl_json\":\"可直接复制的 Tailscale ACL JSON 字符串\",\"proposals\":[{\"node_id\":\"...\",\"title\":\"...\",\"plain_reason\":\"...\",\"impact_summary\":\"...\",\"action_kind\":\"node_command\",\"command_type\":\"remediate_risk\",\"args\":{}}]}。",
+            &provider,
+        );
+        let prompt = format!(
+            "请对当前在线服务器执行一次 Tailscale 防连锁与防失联底线深度体检：\n<live_tailscale_forensics>\n{}\n</live_tailscale_forensics>\n<fleet_context>\n{}\n</fleet_context>",
+            truncate_str(&Value::Array(live_mesh_snapshots.clone()).to_string(), 10_000),
+            truncate_str(&base_ctx.to_string(), 8_000),
+        );
+        let ctx = PiToolContext {
+            actor_name: actor.username.clone(),
+            allowed_nodes: actor.allowed_node_list(),
+            autonomy_mode: autonomy_mode.clone(),
+            session_id: "butler-mesh-audit".to_string(),
+        };
+        if let Ok((raw, _, _, trace)) = run_pi_conversation_with_trace(
+            &state,
+            &provider,
+            &sys,
+            &[("user".to_string(), prompt)],
+            true,
+            &ctx,
+        )
+        .await
+        {
+            tool_trace = trace;
+            provider_used = format!("{} / {}", provider.name, provider.model);
+            let cleaned = raw
+                .trim()
+                .trim_start_matches("```json")
+                .trim_start_matches("```")
+                .trim_end_matches("```")
+                .trim();
+            if let Ok(parsed) = serde_json::from_str::<Value>(cleaned) {
+                summary_report = parsed["report_markdown"]
+                    .as_str()
+                    .or_else(|| parsed["reply"].as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if let Some(acl_s) = parsed["tailscale_acl_json"].as_str() {
+                    custom_acl = acl_s.trim().to_string();
+                } else if let Some(acl_obj) = parsed.get("tailscale_acl_json").filter(|v| v.is_object()) {
+                    custom_acl = serde_json::to_string_pretty(acl_obj).unwrap_or_default();
+                }
+                if let Some(rl) = parsed["risk_level"].as_str() {
+                    risk_level = rl.to_string();
+                }
+                if let Some(props) = parsed["proposals"].as_array() {
+                    raw_proposals = props.clone();
+                }
+            } else {
+                summary_report = raw;
+            }
+        }
+    }
+
+    if summary_report.is_empty() {
+        let mut lines = vec![format!(
+            "已完成 **{} 台在线节点** 的 Tailscale 防连锁与防失联底线现场采集：",
+            online_nodes.len()
+        )];
+        for snap in &live_mesh_snapshots {
+            let nname = snap["node_name"].as_str().unwrap_or("");
+            let f = &snap["snapshot"]["forensic"];
+            let fwd = f["ip_forward_enabled"].as_bool().unwrap_or(false);
+            let exposed = f["sensitive_wildcard_or_mesh_listeners"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let non_root = f["non_root_ssh_key_users"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            lines.push(format!(
+                "- **{}**：ip_forward={}，暴露敏感监听 {} 项，非 root 备份公钥账号 {} 个。",
+                nname,
+                if fwd { "开启（需防横向跳板）" } else { "关闭" },
+                exposed,
+                non_root
+            ));
+        }
+        summary_report = lines.join("\n");
+    }
+
+    let stored_props = if raw_proposals.is_empty() {
+        Vec::new()
+    } else {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "INSERT INTO ai_bot_sessions (id, owner_user_id, owner_username, title, node_scope, summary_text, created_at, updated_at)
+             VALUES ('butler-mesh-audit', '', ?1, 'Tailscale 防连锁体检', '', '', ?2, ?2)
+             ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![actor.username, now],
+        );
+        let (safe_props, _) =
+            sanitize_and_filter_proposals(&conn, &raw_proposals, req.node_id.trim(), true);
+        persist_proposals_for_turn(&conn, "butler-mesh-audit", "", "mesh_audit", &safe_props)
+    };
+
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "ok": true,
+            "provider_used": provider_used,
+            "risk_level": risk_level,
+            "report_markdown": summary_report,
+            "tailscale_acl_json": custom_acl,
+            "audited_nodes": online_nodes.len(),
+            "live_snapshots": live_mesh_snapshots,
+            "tool_trace": tool_trace,
+            "proposals": stored_props,
+            "audited_at": Utc::now().to_rfc3339(),
+        }),
+    ))
 }

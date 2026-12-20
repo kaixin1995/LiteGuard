@@ -5562,3 +5562,84 @@ async fn forensic_command_dispatch_enforces_scope_and_preserves_full_receipt() {
     assert!(matched_line.contains("100.89.110.106:5244"));
     assert!(matched_line.len() > 400, "forensic JSON receipt must not be truncated at 240 chars");
 }
+
+#[tokio::test]
+async fn autonomous_l1_boundary_blocks_l2_and_threat_kb_vetoes_protected_ips() {
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let now = Utc::now().to_rfc3339();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO nodes (node_id, node_name, host_id, hostname, agent_version, privacy_mode, enabled_features_json, storage_json, metrics_json, last_seen_at, updated_at)
+             VALUES ('node-auto-1', 'aliyun-shanghai', 'h-auto', 'h-auto', '0.8.0', 'normal', '[]', '{}', '{}', ?, ?)",
+            &[DbValue::Text(now.clone()), DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO node_meta (node_id, display_name, status, remote_control_enabled, rescue_ips_json, updated_at)
+             VALUES ('node-auto-1', 'aliyun-shanghai', 'active', 1, '[\"8.8.4.4\"]', ?)",
+            &[DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+
+    // 1. L2 / lockout-sensitive actions MUST be hard-rejected by autonomous L1 executor
+    for (cmd_type, args) in [
+        ("temp_ban_ip", json!({ "ip": "45.33.32.156", "ttl_seconds": 600 })),
+        ("contain_ip", json!({ "ip": "45.33.32.156", "ttl_seconds": 600 })),
+        ("remediate_risk", json!({ "action": "harden_ssh_password_auth" })),
+        ("remediate_risk", json!({ "action": "firewall_block_public_port", "port": 5029, "protocol": "tcp" })),
+        ("remediate_risk", json!({ "action": "isolate_mesh_ports" })),
+    ] {
+        let res = crate::policy_v2::dispatch_autonomous_l1_command(
+            &state,
+            "aliyun-shanghai",
+            cmd_type,
+            args,
+            "ai-butler",
+            None,
+            5,
+        )
+        .await;
+        assert_eq!(res["ok"], json!(false), "L2 action {cmd_type} must not auto-execute");
+        assert_eq!(res["must_escalate_to_proposal"], json!(true));
+    }
+
+    // 2. Threat KB upsert adds public malicious IPs & KB cards while hard-vetoing Tailscale, RFC1918 & rescue IPs
+    let kb_res = crate::intel_v2::upsert_ai_threat_kb_internal(
+        &state,
+        &[
+            json!({ "value": "45.33.32.156", "scenario": "crowdsecurity/ssh-bf", "reason": "verified ssh brute" }),
+            json!({ "value": "100.89.110.106", "scenario": "bad", "reason": "tailscale must be vetoed" }),
+            json!({ "value": "192.168.3.115", "scenario": "bad", "reason": "lan must be vetoed" }),
+            json!({ "value": "8.8.4.4", "scenario": "bad", "reason": "rescue ip must be vetoed" }),
+        ],
+        &[json!({
+            "pattern_key": "test-ssrf-kb",
+            "category": "web_ssrf",
+            "scenario": "ai-butler/ssrf",
+            "risk_level": "high",
+            "title": "Favicon SSRF 探测防护",
+            "summary_plain": "拦截公网代理接口探测内网地址",
+            "indicators": ["100.64.0.0/10"],
+            "countermeasure": "阻断私网与 CGNAT 目标"
+        })],
+    )
+    .expect("threat kb upsert");
+    assert_eq!(kb_res["added_indicators"], json!(1));
+    assert_eq!(kb_res["upserted_kb_entries"], json!(1));
+    let skipped = kb_res["skipped_protected_ips"].as_array().unwrap();
+    assert_eq!(skipped.len(), 3, "tailscale, lan, and rescue IP must all be vetoed");
+
+    // Verify public IP is immediately searchable via lookup_ip_intel
+    let conn = state.repo.connection.lock().unwrap();
+    let hits = crate::intel_v2::lookup_ip_intel(&conn, "45.33.32.156");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["provider_kind"], json!("ai_butler_kb"));
+    assert!(crate::intel_v2::lookup_ip_intel(&conn, "100.89.110.106").is_empty());
+    assert!(crate::intel_v2::lookup_ip_intel(&conn, "8.8.4.4").is_empty());
+}

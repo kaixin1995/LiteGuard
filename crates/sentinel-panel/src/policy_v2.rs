@@ -1848,3 +1848,319 @@ pub(crate) async fn dispatch_readonly_forensic_command(
         "detail": "节点在等待窗口内未返回实时取证回执（可能是该节点 Agent 尚未升级至 v0.7.0 或网络延迟），请基于已有证据说明并建议升级节点 Agent。"
     })
 }
+
+const AUTONOMOUS_L1_REMEDIATE_ACTIONS: &[&str] = &[
+    "fix_all_improper_permissions",
+    "fix_path_permission",
+    "fix_ssh_key_permissions",
+    "harden_sshd_log_level",
+    "vacuum_agent_db",
+    "enable_dangerous_cmd_guard",
+    "enable_nginx_access_log",
+    "harden_mysql_secure_file_priv",
+    "allowlist_add_port",
+    "allowlist_remove_port",
+];
+
+/// Dispatch a strictly L1-safe, reversible, Ed25519-signed remediation or re-check command
+/// autonomously from the Pi AI Security Butler loop. Hard-rejects any L2 / lockout-sensitive action.
+pub(crate) async fn dispatch_autonomous_l1_command(
+    state: &AppState,
+    node_ref: &str,
+    command_type_raw: &str,
+    args: Value,
+    actor_name: &str,
+    allowed_nodes: Option<&[String]>,
+    timeout_secs: u64,
+) -> Value {
+    let trimmed_ref = node_ref.trim();
+    if trimmed_ref.is_empty() {
+        return json!({
+            "ok": false,
+            "error": "missing_node_id",
+            "detail": "必须指定目标节点 node_id 或节点名称"
+        });
+    }
+
+    let cmd_type = command_type_raw.trim().to_ascii_lowercase();
+    let is_strict_l1 = match cmd_type.as_str() {
+        "run_checks" => true,
+        "remediate_risk" => {
+            let act = args["action"].as_str().unwrap_or("").trim();
+            AUTONOMOUS_L1_REMEDIATE_ACTIONS.contains(&act)
+                && !sentinel_core::control_plane::is_high_risk_remote_command(&cmd_type, &args)
+        }
+        _ => false,
+    };
+    if !is_strict_l1 {
+        return json!({
+            "ok": false,
+            "must_escalate_to_proposal": true,
+            "error": "l2_requires_human_approval",
+            "detail": "该动作属于 L2 高危或可能影响连通性/业务的操作（如防火墙规则、SSH 登录方式、IP 封禁/隔离、Tailscale 端口隔离），严禁 AI 自动执行；请放入 proposals 由管理员二次验证拍板。"
+        });
+    }
+
+    struct L1TargetNode {
+        node_id: String,
+        node_name: String,
+        remote_enabled: bool,
+        node_status: String,
+        last_seen_at: String,
+        rescue_ips: Vec<String>,
+        max_ban_sec: u64,
+    }
+
+    let resolved: Result<Option<L1TargetNode>, String> = {
+        match state.repo.connection.lock() {
+            Ok(conn) => conn
+                .query_row(
+                    "SELECT n.node_id,
+                            COALESCE(NULLIF(m.display_name, ''), n.node_name),
+                            COALESCE(m.remote_control_enabled, 0),
+                            COALESCE(m.status, 'active'),
+                            COALESCE(n.last_seen_at, ''),
+                            COALESCE(m.rescue_ips_json, '[]'),
+                            COALESCE(m.max_ban_seconds, 86400)
+                     FROM nodes n
+                     LEFT JOIN node_meta m ON m.node_id = n.node_id
+                     WHERE n.node_id = ?1
+                        OR LOWER(n.node_name) = LOWER(?1)
+                        OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+                     LIMIT 1",
+                    params![trimmed_ref],
+                    |r| {
+                        let rj: String = r.get(5)?;
+                        let mb: i64 = r.get(6)?;
+                        Ok(L1TargetNode {
+                            node_id: r.get(0)?,
+                            node_name: r.get(1)?,
+                            remote_enabled: r.get::<_, i64>(2)? != 0,
+                            node_status: r.get(3)?,
+                            last_seen_at: r.get(4)?,
+                            rescue_ips: serde_json::from_str(&rj).unwrap_or_default(),
+                            max_ban_sec: mb.clamp(60, MAX_REMOTE_BAN_SECONDS as i64) as u64,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string()),
+            Err(err) => Err(err.to_string()),
+        }
+    };
+
+    let target = match resolved {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return json!({
+                "ok": false,
+                "error": "node_not_found",
+                "detail": format!("未找到目标节点: {trimmed_ref}")
+            });
+        }
+        Err(err) => return json!({ "ok": false, "error": "db_error", "detail": err }),
+    };
+
+    if let Some(allowed) = allowed_nodes {
+        if !allowed.iter().any(|n| n == &target.node_id) {
+            return json!({
+                "ok": false,
+                "error": "forbidden_node_scope",
+                "node_id": target.node_id,
+                "node_name": target.node_name,
+                "detail": "当前登录账号无权操作该节点"
+            });
+        }
+    }
+    if matches!(target.node_status.as_str(), "revoked" | "archived") {
+        return json!({
+            "ok": false,
+            "error": "node_inactive",
+            "node_id": target.node_id,
+            "node_name": target.node_name,
+            "detail": "目标节点已归档或凭据已吊销，跳过执行"
+        });
+    }
+    if !target.remote_enabled {
+        return json!({
+            "ok": false,
+            "error": "remote_control_disabled",
+            "node_id": target.node_id,
+            "node_name": target.node_name,
+            "detail": "目标节点尚未开启受控远控，无法自动执行修复"
+        });
+    }
+
+    let now = Utc::now();
+    if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&target.last_seen_at) {
+        if (now - ts.with_timezone(&Utc)).num_seconds() > 300 {
+            return json!({
+                "ok": false,
+                "error": "node_offline",
+                "node_id": target.node_id,
+                "node_name": target.node_name,
+                "detail": "目标节点离线（超过 5 分钟未心跳），跳过自动修复"
+            });
+        }
+    }
+
+    if let Err(err) = validate_remote_command(&cmd_type, &args, &target.rescue_ips, target.max_ban_sec) {
+        return json!({
+            "ok": false,
+            "error": "command_validation_failed",
+            "detail": err
+        });
+    }
+
+    let (pkcs8, _) = match ensure_control_signing_key(state) {
+        Ok(pair) => pair,
+        Err(err) => return json!({ "ok": false, "error": "control_key_error", "detail": err }),
+    };
+
+    let command_id = Uuid::new_v4().to_string();
+    let idempotency_key = command_id.clone();
+    let expires_at = (now + Duration::seconds(120)).to_rfc3339();
+    let now_str = now.to_rfc3339();
+    let args_canonical = canonical_json_string(&args);
+    let sig_hex = match sign_command_ed25519(
+        &pkcs8,
+        &SignedCommandEnvelope {
+            command_id: &command_id,
+            node_id: &target.node_id,
+            command_type: &cmd_type,
+            args_canonical_json: &args_canonical,
+            idempotency_key: &idempotency_key,
+            expires_at_rfc3339: &expires_at,
+        },
+    ) {
+        Ok(sig) => sig,
+        Err(err) => return json!({ "ok": false, "error": "command_sign_error", "detail": err.to_string() }),
+    };
+
+    let actor_label = if actor_name.trim().is_empty() {
+        "ai-butler-auto"
+    } else {
+        actor_name.trim()
+    };
+
+    {
+        let conn = match state.repo.connection.lock() {
+            Ok(c) => c,
+            Err(err) => return json!({ "ok": false, "error": "db_lock", "detail": err.to_string() }),
+        };
+        let pending_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE node_id = ?1 AND state IN ('queued', 'delivered', 'accepted', 'running')",
+                params![target.node_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if pending_count >= MAX_PENDING_COMMANDS_PER_NODE {
+            return json!({
+                "ok": false,
+                "error": "command_rate_limited",
+                "node_id": target.node_id,
+                "node_name": target.node_name,
+                "detail": "节点待处理指令队列已满"
+            });
+        }
+        if let Err(err) = conn.execute(
+            "INSERT INTO commands
+             (id, node_id, command_type, args_json, state, idempotency_key, signature_hex, requested_by, approved_by, expires_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, 'ai-butler-auto', ?8, ?9, ?9)",
+            params![
+                command_id,
+                target.node_id,
+                cmd_type,
+                args_canonical,
+                idempotency_key,
+                sig_hex,
+                actor_label,
+                expires_at,
+                now_str
+            ],
+        ) {
+            return json!({ "ok": false, "error": "command_insert_failed", "detail": err.to_string() });
+        }
+    }
+
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: None,
+            actor: actor_label,
+            action: "ai_butler_auto_l1",
+            target_type: "command",
+            target_id: &command_id,
+            result: "queued",
+            detail: json!({
+                "node_id": target.node_id,
+                "node_name": target.node_name,
+                "command_type": cmd_type,
+                "args": args,
+            }),
+            source_ip: "127.0.0.1",
+            request_id: &command_id,
+        })
+        .await;
+
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(timeout_secs.clamp(5, 25));
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let poll_res: Option<(String, String)> = state
+            .repo
+            .connection
+            .lock()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT c.state, COALESCE(r.detail, '')
+                     FROM commands c
+                     LEFT JOIN command_results r ON r.command_id = c.id
+                     WHERE c.id = ?1",
+                    params![command_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+        let Some((st, detail)) = poll_res else {
+            break;
+        };
+        if st == "succeeded" {
+            return json!({
+                "ok": true,
+                "executed": true,
+                "node_id": target.node_id,
+                "node_name": target.node_name,
+                "command_id": command_id,
+                "state": st,
+                "detail": detail
+            });
+        }
+        if matches!(st.as_str(), "failed" | "rejected" | "expired" | "canceled") {
+            return json!({
+                "ok": false,
+                "executed": true,
+                "node_id": target.node_id,
+                "node_name": target.node_name,
+                "command_id": command_id,
+                "state": st,
+                "detail": detail
+            });
+        }
+    }
+
+    json!({
+        "ok": true,
+        "executed": false,
+        "queued": true,
+        "node_id": target.node_id,
+        "node_name": target.node_name,
+        "command_id": command_id,
+        "state": "queued",
+        "detail": "L1 安全指令已签名下发至节点队列，节点将在下次轮询执行并回传结果。"
+    })
+}

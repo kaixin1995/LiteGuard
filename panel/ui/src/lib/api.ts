@@ -999,8 +999,35 @@ export async function lookupIntelIpV2(ip: string): Promise<V2IntelLookup> {
   return fetchV2Json<V2IntelLookup>(`/intel/lookup?ip=${encodeURIComponent(ip.trim())}`);
 }
 
+export async function refreshIntelAiKbV2(input?: {
+  provider_id?: string;
+}): Promise<import("@/types").V2IntelAiRefreshResponse> {
+  return fetchV2Json(
+    "/intel/ai-refresh",
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    },
+    LONG_AI_TIMEOUT_MS,
+  );
+}
+
 export async function fetchMeshSummaryV2(): Promise<V2MeshSummary> {
   return fetchV2Json<V2MeshSummary>("/mesh/summary");
+}
+
+export async function runMeshAiAuditV2(input?: {
+  node_id?: string;
+  provider_id?: string;
+}): Promise<import("@/types").V2MeshAiAuditResponse> {
+  return fetchV2Json(
+    "/mesh/ai-audit",
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    },
+    LONG_AI_TIMEOUT_MS,
+  );
 }
 
 export async function fetchAiProvidersV2(): Promise<{ items: V2AiProvider[] }> {
@@ -1359,7 +1386,14 @@ export async function fetchBotPatrolSettingsV2(): Promise<V2BotPatrolSettings> {
 export async function updateBotPatrolSettingsV2(body: {
   enabled: boolean;
   interval_hours: number;
-}): Promise<{ enabled: boolean; interval_hours: number }> {
+  autonomy_mode?: string;
+  intel_auto_refresh?: boolean;
+}): Promise<{
+  enabled: boolean;
+  interval_hours: number;
+  autonomy_mode?: string;
+  intel_auto_refresh?: boolean;
+}> {
   return fetchV2Json("/ai/bot/patrol/settings", {
     method: "PUT",
     body: JSON.stringify(body),

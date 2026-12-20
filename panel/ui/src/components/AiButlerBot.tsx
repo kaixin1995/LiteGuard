@@ -719,13 +719,31 @@ export function AiButlerWorkspace({
     }
   }
 
-  async function handleTogglePatrol(enabled: boolean, hours: number) {
+  async function handleTogglePatrol(
+    enabled: boolean,
+    hours: number,
+    autonomyMode?: string,
+    intelAutoRefresh?: boolean,
+  ) {
     try {
-      const res = await updateBotPatrolSettingsV2({ enabled, interval_hours: hours });
+      const res = await updateBotPatrolSettingsV2({
+        enabled,
+        interval_hours: hours,
+        autonomy_mode: autonomyMode ?? patrolSettings?.autonomy_mode,
+        intel_auto_refresh: intelAutoRefresh ?? patrolSettings?.intel_auto_refresh,
+      });
       setPatrolSettings((prev) =>
-        prev ? { ...prev, enabled: res.enabled, interval_hours: res.interval_hours } : null,
+        prev
+          ? {
+              ...prev,
+              enabled: res.enabled,
+              interval_hours: res.interval_hours,
+              autonomy_mode: res.autonomy_mode ?? prev.autonomy_mode,
+              intel_auto_refresh: res.intel_auto_refresh ?? prev.intel_auto_refresh,
+            }
+          : null,
       );
-      emitToast(text(language, "定时自动巡检设置已更新", "Patrol schedule updated"), "ok");
+      emitToast(text(language, "管家自治与巡检设置已更新", "Butler autonomy & patrol settings updated"), "ok");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -819,7 +837,33 @@ export function AiButlerWorkspace({
           {patrolSettings && (
             <div className="lg-bot-patrol-card">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <span style={{ fontWeight: 600, color: "var(--lg-text)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                <span style={{ fontWeight: 600, color: "var(--lg-text)", display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                  <ShieldCheck size={13} style={{ color: "var(--lg-ok)" }} />
+                  {text(language, "L1 自主排查修复", "L1 Autonomy")}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={(patrolSettings.autonomy_mode ?? "autonomous_l1") === "autonomous_l1"}
+                  disabled={!isAdmin}
+                  className={`lg-switch${(patrolSettings.autonomy_mode ?? "autonomous_l1") === "autonomous_l1" ? " on" : ""}`}
+                  onClick={() =>
+                    void handleTogglePatrol(
+                      patrolSettings.enabled,
+                      patrolSettings.interval_hours,
+                      (patrolSettings.autonomy_mode ?? "autonomous_l1") === "autonomous_l1"
+                        ? "approval_only"
+                        : "autonomous_l1",
+                      patrolSettings.intel_auto_refresh,
+                    )
+                  }
+                  title={text(language, "开启后，管家会自动取证归档已证实误报并修复 L1 安全隐患；L2 高危或涉及失联的操作仍强制由您拍板", "Auto-verify and execute L1 safe fixes; L2 always requires human approval")}
+                >
+                  <span className="lg-switch-thumb" />
+                </button>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span style={{ fontWeight: 600, color: "var(--lg-text)", display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
                   <Clock size={13} style={{ color: "var(--lg-accent)" }} />
                   {text(language, "后台定时巡检", "Auto Patrol")}
                 </span>
@@ -1182,12 +1226,77 @@ export function AiButlerWorkspace({
                                   )}
                                   {msg.tool_calls_count > 0 && (
                                     <span className="lg-badge info" style={{ fontSize: 10.5, padding: "0 6px" }}>
-                                      已实时查证 {msg.tool_calls_count} 项
+                                      已现场查证/处置 {msg.tool_calls_count} 步
                                     </span>
                                   )}
                                 </span>
                                 <span style={{ flexShrink: 0 }}>{formatTime(msg.created_at, language)}</span>
                               </div>
+                              {Array.isArray(msg.tool_trace) && msg.tool_trace.length > 0 && (
+                                <details
+                                  style={{
+                                    marginBottom: 10,
+                                    borderRadius: 8,
+                                    border: "1px solid var(--lg-border-soft)",
+                                    background: "var(--lg-surface-2, rgba(148,163,184,0.08))",
+                                    padding: "6px 10px",
+                                    fontSize: 12,
+                                  }}
+                                >
+                                  <summary style={{ cursor: "pointer", fontWeight: 600, color: "var(--lg-muted)", userSelect: "none" }}>
+                                    {text(
+                                      language,
+                                      `查看管家现场取证与自主处置轨迹（共 ${msg.tool_trace.length} 步）`,
+                                      `Inspect forensic & autonomous execution trace (${msg.tool_trace.length} steps)`,
+                                    )}
+                                  </summary>
+                                  <div style={{ display: "grid", gap: 5, marginTop: 8 }}>
+                                    {msg.tool_trace.map((st) => (
+                                      <div
+                                        key={`${msg.id}-tr-${st.step}`}
+                                        style={{
+                                          display: "flex",
+                                          alignItems: "center",
+                                          justifyContent: "space-between",
+                                          gap: 8,
+                                          fontSize: 11.5,
+                                          padding: "3px 6px",
+                                          borderRadius: 6,
+                                          background: "var(--lg-surface)",
+                                        }}
+                                      >
+                                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                          <span
+                                            className={`lg-badge ${
+                                              st.kind === "auto_action"
+                                                ? st.ok
+                                                  ? "low"
+                                                  : "medium"
+                                                : st.kind === "forensic"
+                                                  ? "info"
+                                                  : "unknown"
+                                            }`}
+                                            style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}
+                                          >
+                                            {st.kind === "auto_action"
+                                              ? "自主处置"
+                                              : st.kind === "forensic"
+                                                ? "现场取证"
+                                                : "查证"}
+                                          </span>
+                                          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                            {st.summary}
+                                            {st.target ? ` (${st.target})` : ""}
+                                          </span>
+                                        </span>
+                                        <span className="mono" style={{ fontSize: 10.5, color: "var(--lg-muted)", flexShrink: 0 }}>
+                                          {st.duration_ms}ms
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </details>
+                              )}
                               {renderFormattedReply(msg.content)}
                             </div>
                           </div>
@@ -1226,7 +1335,11 @@ export function AiButlerWorkspace({
                       style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--lg-muted)", flex: "0 1 auto" }}
                     >
                       <Loader2 size={14} className="lg-spin" style={{ color: "var(--lg-accent)" }} />
-                      {text(language, "管家正在实时核查服务器态势并生成处理方案…", "Butler is inspecting live telemetry...")}
+                      {text(
+                        language,
+                        "管家正在并发现场取证（日志/进程/Docker/Tailscale）并自主处理低风险隐患…",
+                        "Butler is running live forensics and autonomous L1 verification...",
+                      )}
                     </div>
                   </div>
                 )}
