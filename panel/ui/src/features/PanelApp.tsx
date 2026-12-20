@@ -22,6 +22,7 @@ import {
   TerminalSquare,
   UserRound,
   Users,
+  Wrench,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AiButlerFloatingDrawer } from "@/components/AiButlerBot";
@@ -54,11 +55,13 @@ import {
   fetchBotProposalsV2,
   fetchCurrentUser,
   fetchJson,
+  fetchMaintenanceModeV2,
   fetchNodesV2,
   fetchSettings,
   logoutSession,
   panelToken,
   setCsrfToken,
+  updateMaintenanceModeV2,
 } from "@/lib/api";
 import { API_BASE, STREAM_RECONNECT_MS } from "@/lib/datasets";
 import { DEFAULT_PANEL_TIMEZONE, setPanelTimeZone } from "@/lib/format";
@@ -253,6 +256,8 @@ export function PanelApp() {
   const userMenuRef = useRef<HTMLDivElement>(null);
   const [botDrawerOpen, setBotDrawerOpen] = useState(false);
   const [botPendingCount, setBotPendingCount] = useState(0);
+  const [maintEnabled, setMaintEnabled] = useState(false);
+  const [maintRemaining, setMaintRemaining] = useState(0);
 
   const isAuthenticated = role === "private" || Boolean(authUser);
   const canReview = Boolean(
@@ -267,8 +272,13 @@ export function PanelApp() {
   const refreshBotBadge = useCallback(async () => {
     if (!settingsLoaded || !isAuthenticated) return;
     try {
-      const res = await fetchBotProposalsV2({ status: "pending", limit: 1 });
+      const [res, maint] = await Promise.all([
+        fetchBotProposalsV2({ status: "pending", limit: 1 }),
+        fetchMaintenanceModeV2(),
+      ]);
       setBotPendingCount(res.pending_count || 0);
+      setMaintEnabled(Boolean(maint.enabled));
+      setMaintRemaining(maint.remaining_minutes || 0);
     } catch {
       /* ignore */
     }
@@ -677,6 +687,56 @@ export function PanelApp() {
                   ? translate(language, "reconnecting")
                   : translate(language, "waiting")}
             </span>
+
+            {canReview && (
+              <button
+                className={`lg-btn sm${maintEnabled ? " warn" : ""}`}
+                type="button"
+                style={
+                  maintEnabled
+                    ? {
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        background: "rgba(245, 158, 11, 0.16)",
+                        borderColor: "rgba(245, 158, 11, 0.55)",
+                        color: "#b45309",
+                        fontWeight: 600,
+                      }
+                    : { display: "inline-flex", alignItems: "center", gap: 5 }
+                }
+                title={
+                  maintEnabled
+                    ? text(language, "运维防误报模式已开启（点击关闭）", "Maintenance quiet mode active (click to disable)")
+                    : text(language, "开启 60 分钟运维防误报模式：本人 SSH/部署/升级自动识别不误报", "Enable 60-min maintenance mode to avoid self-op false alarms")
+                }
+                onClick={async () => {
+                  try {
+                    const next = await updateMaintenanceModeV2({
+                      enabled: !maintEnabled,
+                      duration_minutes: 60,
+                    });
+                    setMaintEnabled(next.enabled);
+                    setMaintRemaining(next.remaining_minutes);
+                    emitToast(
+                      next.enabled
+                        ? text(language, "已开启 60 分钟运维防误报模式（本人操作自动识别，高危攻击仍保持监控）", "Maintenance quiet mode enabled (60m)")
+                        : text(language, "已关闭运维防误报模式", "Maintenance quiet mode disabled"),
+                      "ok",
+                    );
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+              >
+                <Wrench size={13} />
+                <span>
+                  {maintEnabled
+                    ? text(language, `运维中 ${maintRemaining}m`, `Maint ${maintRemaining}m`)
+                    : text(language, "运维模式", "Maint")}
+                </span>
+              </button>
+            )}
 
             <button
               className="lg-btn sm primary"

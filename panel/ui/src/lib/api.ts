@@ -1389,6 +1389,28 @@ export async function runBotPatrolV2(body?: {
   );
 }
 
+export async function fetchMaintenanceModeV2(): Promise<{
+  enabled: boolean;
+  quiet_until: string;
+  remaining_minutes: number;
+}> {
+  return fetchV2Json("/system/maintenance");
+}
+
+export async function updateMaintenanceModeV2(body: {
+  enabled: boolean;
+  duration_minutes?: number;
+}): Promise<{
+  enabled: boolean;
+  quiet_until: string;
+  remaining_minutes: number;
+}> {
+  return fetchV2Json("/system/maintenance", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
 export function reportExportUrlV2(format: "html" | "markdown", nodeId?: string): string {
   const sp = new URLSearchParams();
   sp.set("format", format);

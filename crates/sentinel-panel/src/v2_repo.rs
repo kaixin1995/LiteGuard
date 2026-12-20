@@ -3067,6 +3067,125 @@ pub(super) fn apply_ingest_suppression_and_dedup(
         return Ok(false);
     }
 
+    // 1b. Self-operation & maintenance awareness:
+    //     - Never spam alerts on LiteGuard's own binaries/services (vps-sentinel, liteguard-panel, liteguard-agent).
+    //     - During an active user Maintenance Quiet Window OR within 10 minutes of a panel-signed command on this node,
+    //       automatically archive routine admin-op drift (SSH-001, PERSIST-001, SERVICE-001/002, FILE-001, PROC-001).
+    //     - Never suppress high-confidence attack rules (WEB-001/003, PROC-003/006, NET-003, SSH-003, ROOTKIT-*, TAMPER-*).
+    let subj_lower = subject.to_ascii_lowercase();
+    let is_liteguard_self = subj_lower.contains("vps-sentinel")
+        || subj_lower.contains("liteguard-panel")
+        || subj_lower.contains("liteguard-agent");
+    let is_admin_op_rule = matches!(
+        rule_id,
+        "SSH-001" | "PERSIST-001" | "SERVICE-001" | "SERVICE-002" | "FILE-001" | "PROC-001"
+    );
+    if is_liteguard_self && is_admin_op_rule {
+        tx.execute(
+            "INSERT INTO event_reviews
+             (id, target_type, target_id, node_id, state, reason, reviewer_user_id, reviewer_name, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'accepted', 'LiteGuard 自身组件升级/维护自动识别，免误报归档', NULL, 'auto-self-op', ?5)",
+            params![Uuid::new_v4().to_string(), target_type, target_id, node_id, now_str],
+        )?;
+        return Ok(false);
+    }
+
+    if is_admin_op_rule {
+        let now_utc = Utc::now();
+        let in_maintenance = tx
+            .query_row(
+                "SELECT value FROM panel_settings WHERE key = 'maintenance_quiet_until'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v.trim()).ok())
+            .is_some_and(|until| until.with_timezone(&Utc) > now_utc);
+        let recent_cmd_cutoff = (now_utc - Duration::minutes(10)).to_rfc3339();
+        let has_recent_panel_cmd = tx
+            .query_row(
+                "SELECT 1 FROM commands WHERE node_id = ?1 AND created_at >= ?2 LIMIT 1",
+                params![node_id, recent_cmd_cutoff],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        if in_maintenance || has_recent_panel_cmd {
+            let reason = if in_maintenance {
+                "处于「运维防误报模式」窗口内，本人操作自动识别归档"
+            } else {
+                "由控制面板下发托管运维指令触发，自动识别为本人操作"
+            };
+            tx.execute(
+                "INSERT INTO event_reviews
+                 (id, target_type, target_id, node_id, state, reason, reviewer_user_id, reviewer_name, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'accepted', ?5, NULL, 'auto-self-op', ?6)",
+                params![Uuid::new_v4().to_string(), target_type, target_id, node_id, reason, now_str],
+            )?;
+            return Ok(false);
+        }
+    }
+
+    // 1c. For derived CHAIN-001 findings, check if ALL correlated subjects are already suppressed/benign
+    //     or LiteGuard self-artifacts; if so, auto-archive the derived CHAIN-001 instead of crying wolf.
+    if target_type == "finding" && rule_id == "CHAIN-001" {
+        if let Ok(Some(ev_raw)) = tx
+            .query_row(
+                "SELECT evidence_json FROM findings WHERE id = ?1",
+                params![target_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if let Ok(ev_arr) = serde_json::from_str::<Vec<Value>>(&ev_raw) {
+                let mut corr_subjects: Vec<String> = Vec::new();
+                for item in &ev_arr {
+                    if item["key"].as_str() == Some("correlated_subjects") {
+                        if let Some(val) = item["value"].as_str() {
+                            for s in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                corr_subjects.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                if !corr_subjects.is_empty() {
+                    let mut all_benign = true;
+                    for sub in &corr_subjects {
+                        let sl = sub.to_ascii_lowercase();
+                        if sl.contains("vps-sentinel")
+                            || sl.contains("liteguard-panel")
+                            || sl.contains("liteguard-agent")
+                            || sl.contains("containerd-shim")
+                        {
+                            continue;
+                        }
+                        let mut stmt = tx.prepare(
+                            "SELECT subject_pattern FROM review_suppressions
+                             WHERE (node_id = ?1 OR node_id = '*') AND action_state IN ('accepted', 'false_positive', 'closed')",
+                        )?;
+                        let pats: Vec<String> = stmt
+                            .query_map(params![node_id], |r| r.get::<_, String>(0))?
+                            .flatten()
+                            .collect();
+                        if !pats.iter().any(|p| suppression_subject_matches(p, sub)) {
+                            all_benign = false;
+                            break;
+                        }
+                    }
+                    if all_benign {
+                        tx.execute(
+                            "INSERT INTO event_reviews
+                             (id, target_type, target_id, node_id, state, reason, reviewer_user_id, reviewer_name, created_at)
+                             VALUES (?1, 'finding', ?2, ?3, 'accepted', '关联子项均已在信任/静默规则中或为系统自身维护，自动归档', NULL, 'auto-rule', ?4)",
+                            params![Uuid::new_v4().to_string(), target_id, node_id, now_str],
+                        )?;
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Fold identical unresolved duplicates within the last 24 hours so periodic rescans
     //    (e.g. hourly CHAIN-001 or daily CONFIG-004/DOCKER-003) never accumulate N identical pending rows.
     let cutoff_24h = (Utc::now() - Duration::hours(24)).to_rfc3339();

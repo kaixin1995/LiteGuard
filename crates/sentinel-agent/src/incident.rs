@@ -197,8 +197,18 @@ pub fn correlate_host_killchain(findings: &[Finding], config: &SentinelConfig) -
     )
 }
 
+fn is_liteguard_self_artifact(subject: &str) -> bool {
+    let s = subject.to_ascii_lowercase();
+    s.contains("vps-sentinel")
+        || s.contains("liteguard-panel")
+        || s.contains("liteguard-agent")
+}
+
 fn is_active_killchain_signal(finding: &Finding) -> bool {
     if !finding.severity.meets(Severity::High) {
+        return false;
+    }
+    if is_liteguard_self_artifact(&finding.subject) {
         return false;
     }
     if matches!(

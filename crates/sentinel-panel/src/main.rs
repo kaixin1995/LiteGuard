@@ -1293,6 +1293,12 @@ fn build_router(
             "/api/v2/ai/bot/patrol/run",
             post(ai_bot::bot_patrol_run).layer(DefaultBodyLimit::max(write_body_limit)),
         )
+        .route(
+            "/api/v2/system/maintenance",
+            get(ai_bot::maintenance_mode_get)
+                .put(ai_bot::maintenance_mode_update)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
         .route("/api/v1/settings", get(settings))
         .route("/api/v1/dictionaries", get(dictionaries))
         .route("/api/v1/stream-ticket", get(stream_ticket))

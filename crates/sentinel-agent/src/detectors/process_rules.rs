@@ -1050,6 +1050,9 @@ fn behavior_cluster_assessment(
     if exe_path.is_empty() && cmdline.is_empty() {
         return None;
     }
+    if is_trusted_system_runtime_process(&exe_path, &name) {
+        return None;
+    }
 
     if let Some(sig) = crate::detectors::audit_rules::classify_post_exploit_command(&cmdline) {
         assessment.add_signal(sig.score, sig.feature, sig.reason);
@@ -1600,14 +1603,10 @@ pub(crate) fn interpreter_suspicious_script_path(
             continue;
         }
         if matches!(tok, "-c" | "-e" | "-r") {
-            // Inline shell/script snippet: only flag if the snippet executes a temp script directly.
+            // Inline shell/script snippet: only flag if a sub-command ACTUALLY executes a temp script/binary,
+            // never when /tmp or /var/tmp is merely a file argument to cp/mv/tar/docker/redirections.
             let rest = tokens[idx + 1..].join(" ");
-            for sub in rest.split_whitespace() {
-                if let Some(p) = is_temp_script(sub) {
-                    return Some(p);
-                }
-            }
-            return None;
+            return extract_executed_temp_path_from_snippet(&rest, &is_temp_script);
         }
         if matches!(tok, "-m" | "-W" | "-X" | "-o" | "-O") {
             skip_next = true;
@@ -1620,6 +1619,129 @@ pub(crate) fn interpreter_suspicious_script_path(
         }
         // First positional argument is the script path executed by the interpreter.
         return is_temp_script(tok);
+    }
+    None
+}
+
+fn is_trusted_system_runtime_process(exe_path: &str, name: &str) -> bool {
+    let norm_exe = normalize_path(exe_path);
+    let norm_name = name.trim().to_ascii_lowercase();
+    matches!(
+        norm_name.as_str(),
+        "containerd-shim"
+            | "containerd-shim-runc-v2"
+            | "containerd-shim-runc-v1"
+            | "docker-proxy"
+            | "vps-sentinel"
+            | "vps-sentinel-panel"
+    ) || norm_exe.ends_with("/containerd-shim-runc-v2")
+        || norm_exe.ends_with("/containerd-shim")
+        || norm_exe.ends_with("/docker-proxy")
+        || norm_exe.ends_with("/vps-sentinel")
+        || norm_exe.ends_with("/vps-sentinel-panel")
+}
+
+fn is_non_exec_temp_argument(cleaned: &str) -> bool {
+    // Docker bind mounts like /var/tmp/lg-build/src:/work or log/archive/config files are data, not executed scripts
+    if cleaned.contains(":/") {
+        return true;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let non_exec_exts = [
+        ".log", ".txt", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zip", ".zst", ".json", ".toml",
+        ".yaml", ".yml", ".conf", ".cfg", ".ini", ".bak", ".sql", ".db", ".db3", ".sqlite", ".pid",
+        ".sock", ".lock", ".b64", ".pem", ".crt", ".key", ".html", ".css", ".map", ".csv",
+    ];
+    non_exec_exts.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn extract_executed_temp_path_from_snippet<F>(snippet: &str, is_temp_script: &F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let cleaned_snippet = snippet
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\''));
+    // Split snippet into individual shell commands on control operators: ; && || | newline
+    for segment in cleaned_snippet
+        .replace("&&", "\n")
+        .replace("||", "\n")
+        .split([';', '|', '\n'])
+    {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let mut i = 0usize;
+        // Skip env assignments (KEY=VAL), sudo/nohup/setsid/env/timeout/exec/source/. wrappers
+        let mut expecting_interpreter_script = false;
+        while i < words.len() {
+            let raw_w = words[i].trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')'));
+            if raw_w.is_empty() {
+                i += 1;
+                continue;
+            }
+            // Stop scanning redirections (>, >>, 2>, &>, <) and their target path
+            if raw_w.starts_with('>') || raw_w.starts_with('<') || raw_w.starts_with("2>") || raw_w.starts_with("&>") {
+                break;
+            }
+            if !expecting_interpreter_script {
+                if raw_w.contains('=') && !raw_w.starts_with('/') && !raw_w.starts_with('.') {
+                    i += 1;
+                    continue;
+                }
+                let base = raw_w.rsplit('/').next().unwrap_or(raw_w).to_ascii_lowercase();
+                if matches!(base.as_str(), "sudo" | "env" | "nohup" | "setsid" | "exec" | "command" | "time") {
+                    i += 1;
+                    while i < words.len() && words[i].starts_with('-') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if base == "timeout" {
+                    i += 1;
+                    while i < words.len() && words[i].starts_with('-') {
+                        i += 1;
+                    }
+                    if i < words.len() {
+                        i += 1; // skip duration token
+                    }
+                    continue;
+                }
+                if matches!(base.as_str(), "source" | ".") || is_script_interpreter_name(raw_w) {
+                    expecting_interpreter_script = true;
+                    i += 1;
+                    continue;
+                }
+                // Command position itself: only flag if the command being executed directly lives in /tmp|/var/tmp|/dev/shm
+                if let Some(p) = is_temp_script(raw_w) {
+                    if !is_non_exec_temp_argument(&p) {
+                        return Some(p);
+                    }
+                }
+                // Any normal utility (cp, mv, tar, docker, rm, ls, cat, chmod, curl, wget, systemctl, etc.)
+                // takes file/data arguments, NOT executed temp scripts.
+                break;
+            } else {
+                // Inside interpreter args (e.g. `bash -x /tmp/evil.sh` or `python3 -u /dev/shm/run.py`)
+                if matches!(raw_w, "-c" | "-e" | "-r") {
+                    // Nested inline snippet: keep scanning from next token
+                    expecting_interpreter_script = false;
+                    i += 1;
+                    continue;
+                }
+                if raw_w.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if let Some(p) = is_temp_script(raw_w) {
+                    if !is_non_exec_temp_argument(&p) {
+                        return Some(p);
+                    }
+                }
+                break;
+            }
+        }
     }
     None
 }
@@ -2841,5 +2963,61 @@ mod tests {
             .with_field("gpu_process_name", process_name)
             .with_field("gpu_memory_mb", memory_mb.to_string())
             .with_field("gpu_uuid", "GPU-test")
+    }
+
+    #[test]
+    fn proc001_ignores_admin_file_ops_mounts_and_log_redirects_but_catches_real_temp_exec() {
+        let dirs = vec![
+            std::path::PathBuf::from("/tmp"),
+            std::path::PathBuf::from("/var/tmp"),
+            std::path::PathBuf::from("/dev/shm"),
+        ];
+        // Normal admin operations must NOT trigger PROC-001
+        assert_eq!(
+            super::interpreter_suspicious_script_path(
+                "/usr/bin/bash",
+                "bash",
+                "bash -c mv /tmp/vps-sentinel-0.6.0 /usr/local/bin/vps-sentinel && systemctl start vps-sentinel",
+                &dirs
+            ),
+            None
+        );
+        assert_eq!(
+            super::interpreter_suspicious_script_path(
+                "/usr/bin/bash",
+                "bash",
+                "bash -c docker run --rm -v /var/tmp/lg-build/src:/work rust:bookworm cargo build",
+                &dirs
+            ),
+            None
+        );
+        assert_eq!(
+            super::interpreter_suspicious_script_path(
+                "/bin/sh",
+                "sh",
+                "sh -c php /var/www/FreshRSS/app/actualize_script.php >> /tmp/FreshRSS.log 2>&1",
+                &dirs
+            ),
+            None
+        );
+        // Real attacks executing scripts/binaries from /tmp or /dev/shm MUST still trigger PROC-001
+        assert_eq!(
+            super::interpreter_suspicious_script_path(
+                "/usr/bin/bash",
+                "bash",
+                "bash -c chmod +x /tmp/evil.sh && /tmp/evil.sh",
+                &dirs
+            ),
+            Some("/tmp/evil.sh".to_string())
+        );
+        assert_eq!(
+            super::interpreter_suspicious_script_path(
+                "/bin/sh",
+                "sh",
+                "sh -c python3 /dev/shm/dropper.py",
+                &dirs
+            ),
+            Some("/dev/shm/dropper.py".to_string())
+        );
     }
 }

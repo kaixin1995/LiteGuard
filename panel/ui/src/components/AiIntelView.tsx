@@ -421,21 +421,23 @@ export function AiIntelView({
 
   return (
     <div className="lg-stack">
-      <div className="lg-notice">
-        <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-          <Sparkles size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-          <div>
-            <strong>{text(language, "安全诊断（支持离线） · 威胁情报 · 组网隔离", "Security Advisor (Offline & AI), Threat Intel & Mesh Defense")}</strong>
-            <div style={{ fontSize: 12.5, marginTop: 4 }}>
-              {text(
-                language,
-                "内置离线引擎无需外部 API 即可汇总节点健康、未处理风险与处置建议；如需接入外部大模型，可在「系统设置 -> 大模型接入」手动配置。",
-                "Built-in offline engine summarizes fleet posture and safe actions with zero API keys. Optionally add external LLMs in Settings -> AI Models.",
-              )}
+      {tab !== "butler" && (
+        <div className="lg-notice">
+          <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+            <Sparkles size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <strong>{text(language, "安全诊断（支持离线） · 威胁情报 · 组网隔离", "Security Advisor (Offline & AI), Threat Intel & Mesh Defense")}</strong>
+              <div style={{ fontSize: 12.5, marginTop: 4 }}>
+                {text(
+                  language,
+                  "内置离线引擎无需外部 API 即可汇总节点健康、未处理风险与处置建议；如需接入外部大模型，可在「系统设置 -> 大模型接入」手动配置。",
+                  "Built-in offline engine summarizes fleet posture and safe actions with zero API keys. Optionally add external LLMs in Settings -> AI Models.",
+                )}
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      )}
 
       <div className="lg-filter-bar" style={{ justifyContent: "space-between" }}>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>

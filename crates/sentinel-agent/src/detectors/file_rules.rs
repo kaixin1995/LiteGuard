@@ -101,8 +101,12 @@ impl Detector for FileDetector {
                             findings.push(webshell_content(event, ctx, assessment));
                         }
                     } else if event.field("is_web_path") == Some("true")
-                        && (event.field("executable") == Some("true")
-                            || is_suspicious_web_upload_script_path(&path))
+                        && (is_suspicious_web_upload_script_path(&path)
+                            || (event.field("executable") == Some("true")
+                                && !is_non_executable_static_web_asset(
+                                    &path,
+                                    &string_field(event, "extension"),
+                                )))
                     {
                         findings.push(executable_web_file(event, ctx));
                     }
@@ -474,6 +478,75 @@ fn has_web_input_markers(markers: &std::collections::BTreeSet<String>) -> bool {
 
 fn has_encoded_payload_markers(markers: &std::collections::BTreeSet<String>) -> bool {
     markers.contains("base64_decode") || markers.contains("long_base64")
+}
+
+fn is_non_executable_static_web_asset(path: &str, extension: &str) -> bool {
+    let ext = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let effective_ext = if !ext.is_empty() {
+        ext
+    } else {
+        path.rsplit('/')
+            .next()
+            .and_then(|name| name.rsplit_once('.'))
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let filename = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(filename.as_str(), ".htaccess" | "robots.txt" | "favicon.ico") {
+        return true;
+    }
+    matches!(
+        effective_ext.as_str(),
+        "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "map"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "eot"
+            | "otf"
+            | "svg"
+            | "ico"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "avif"
+            | "txt"
+            | "md"
+            | "json"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "sql"
+            | "db"
+            | "db3"
+            | "sqlite"
+            | "sqlite3"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "zip"
+            | "pdf"
+            | "mp3"
+            | "mp4"
+            | "webm"
+            | "php"
+            | "inc"
+    )
 }
 
 fn is_script_like_event(event: &RawEvent) -> bool {
@@ -880,5 +953,38 @@ mod tests {
         let findings = FileDetector.detect(&[bad_key, good_key, exposed_env], &ctx);
         let key_findings: Vec<_> = findings.iter().filter(|f| f.rule_id == "KEY-001").collect();
         assert_eq!(key_findings.len(), 2);
+    }
+
+    #[test]
+    fn file003_ignores_static_web_assets_with_exec_bit_but_flags_real_bins_and_upload_scripts() {
+        let ctx = DetectContext::new(Arc::new(SentinelConfig::default()));
+        let static_css = RawEvent::new("file_integrity", "file_snapshot")
+            .with_field("path", "/home/wwwroot/site/static/layer.css")
+            .with_field("is_web_path", "true")
+            .with_field("executable", "true")
+            .with_field("extension", "css");
+        let static_woff = RawEvent::new("file_integrity", "file_snapshot")
+            .with_field("path", "/home/wwwroot/site/fonts/font.woff2")
+            .with_field("is_web_path", "true")
+            .with_field("executable", "true")
+            .with_field("extension", "woff2");
+        let real_bin = RawEvent::new("file_integrity", "file_snapshot")
+            .with_field("path", "/home/wwwroot/site/backdoor.bin")
+            .with_field("is_web_path", "true")
+            .with_field("executable", "true")
+            .with_field("extension", "bin");
+        let upload_php = RawEvent::new("file_integrity", "file_snapshot")
+            .with_field("path", "/home/wwwroot/site/uploads/shell.php")
+            .with_field("is_web_path", "true")
+            .with_field("executable", "false")
+            .with_field("extension", "php");
+
+        let findings = FileDetector.detect(&[static_css, static_woff, real_bin, upload_php], &ctx);
+        let f3: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "FILE-003")
+            .map(|f| f.subject.as_str())
+            .collect();
+        assert_eq!(f3, vec!["/home/wwwroot/site/backdoor.bin", "/home/wwwroot/site/uploads/shell.php"]);
     }
 }

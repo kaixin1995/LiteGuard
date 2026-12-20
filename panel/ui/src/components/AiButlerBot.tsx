@@ -590,33 +590,17 @@ export function AiButlerWorkspace({
   const pendingL1InSession = proposals.filter((p) => p.status === "pending" && p.risk_tier === "L1");
 
   return (
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: compact ? "1fr" : "240px 1fr",
-        gap: 12,
-        height: compact ? "100%" : "min(74vh, 720px)",
-        minHeight: compact ? 420 : 540,
-      }}
-    >
+    <div className={`lg-bot-workspace${compact ? " compact" : ""}`}>
       {/* Session Sidebar (full workspace mode) */}
       {!compact && (
-        <aside
-          className="lg-card"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-            marginBottom: 0,
-          }}
-        >
-          <div className="lg-card-head" style={{ padding: "10px 12px" }}>
-            <strong style={{ fontSize: 13 }}>{text(language, "历史对话与记忆", "Sessions")}</strong>
+        <aside className="lg-bot-sidebar">
+          <div className="lg-bot-sidebar-head">
+            <strong style={{ fontSize: 13 }}>{text(language, "历史对话", "Sessions")}</strong>
             <button type="button" className="lg-btn sm primary" onClick={() => void handleNewSession()}>
               <MessageSquarePlus size={13} /> {text(language, "新对话", "New")}
             </button>
           </div>
-          <div style={{ flex: 1, overflowY: "auto", padding: 8, display: "grid", gap: 4, alignContent: "start" }}>
+          <div className="lg-bot-session-list">
             {sessions.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--lg-muted)", padding: 10 }}>
                 {text(language, "暂无对话，发一句话即自动创建持久会话。", "Start chatting to create a session.")}
@@ -625,36 +609,19 @@ export function AiButlerWorkspace({
               sessions.map((s) => (
                 <div
                   key={s.id}
+                  className={`lg-bot-session-item${s.id === activeSessionId && !showMemories ? " active" : ""}`}
+                  title={s.title || "未命名对话"}
                   onClick={() => {
                     setShowMemories(false);
                     setActiveSessionId(s.id);
                   }}
-                  style={{
-                    padding: "8px 10px",
-                    borderRadius: 8,
-                    cursor: "pointer",
-                    background:
-                      s.id === activeSessionId && !showMemories
-                        ? "rgba(37, 99, 235, 0.12)"
-                        : "transparent",
-                    border:
-                      s.id === activeSessionId && !showMemories
-                        ? "1px solid rgba(37, 99, 235, 0.35)"
-                        : "1px solid transparent",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 6,
-                  }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {s.title || "未命名对话"}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--lg-muted)", marginTop: 2 }}>
-                      {formatTime(s.updated_at, language)}
+                  <div className="lg-bot-session-meta">
+                    <div className="lg-bot-session-title">{s.title || "未命名对话"}</div>
+                    <div className="lg-bot-session-sub">
+                      <span>{formatTime(s.updated_at, language)}</span>
                       {(s.pending_proposals ?? 0) > 0 && (
-                        <span style={{ color: "#d97706", marginLeft: 6, fontWeight: 600 }}>
+                        <span style={{ color: "#d97706", fontWeight: 700 }}>
                           · {s.pending_proposals} 待批
                         </span>
                       )}
@@ -663,15 +630,14 @@ export function AiButlerWorkspace({
                   {s.id !== "butler-patrol-feed" && (
                     <button
                       type="button"
-                      className="lg-btn sm"
-                      style={{ padding: "2px 5px", opacity: 0.7 }}
+                      className="lg-bot-session-del"
                       title={text(language, "删除会话", "Delete")}
                       onClick={(e) => {
                         e.stopPropagation();
                         void handleDeleteSession(s.id);
                       }}
                     >
-                      <Trash2 size={12} />
+                      <Trash2 size={13} />
                     </button>
                   )}
                 </div>
@@ -679,7 +645,7 @@ export function AiButlerWorkspace({
             )}
           </div>
           {patrolSettings && (
-            <div style={{ borderTop: "1px solid var(--lg-border)", padding: "10px 12px", display: "grid", gap: 6, fontSize: 12 }}>
+            <div style={{ borderTop: "1px solid var(--lg-border)", padding: "10px 12px", display: "grid", gap: 6, fontSize: 12, flexShrink: 0 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <strong>{text(language, "后台定时巡检", "Auto Patrol")}</strong>
                 <input
@@ -692,7 +658,7 @@ export function AiButlerWorkspace({
                 <span style={{ color: "var(--lg-muted)" }}>{text(language, "周期", "Every")}</span>
                 <select
                   className="lg-select"
-                  style={{ height: 26, fontSize: 12, flex: 1 }}
+                  style={{ height: 26, fontSize: 12, flex: 1, minWidth: 0 }}
                   value={patrolSettings.interval_hours}
                   onChange={(e) => void handleTogglePatrol(patrolSettings.enabled, Number(e.target.value))}
                 >
@@ -702,8 +668,8 @@ export function AiButlerWorkspace({
                 </select>
               </div>
               {patrolSettings.last_run_at && (
-                <div style={{ fontSize: 11, color: "var(--lg-muted)" }}>
-                  上次巡检：{formatTime(patrolSettings.last_run_at, language)}
+                <div style={{ fontSize: 11, color: "var(--lg-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  上次：{formatTime(patrolSettings.last_run_at, language)}
                 </div>
               )}
             </div>
@@ -712,28 +678,9 @@ export function AiButlerWorkspace({
       )}
 
       {/* Main Chat + Proposal Column */}
-      <section
-        className="lg-card"
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          overflow: "hidden",
-          marginBottom: 0,
-          height: "100%",
-        }}
-      >
+      <section className="lg-bot-main">
         {/* Top Controls Bar */}
-        <div
-          className="lg-card-head"
-          style={{
-            padding: "8px 12px",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 8,
-            flexWrap: "wrap",
-          }}
-        >
+        <div className="lg-bot-header">
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <Bot size={16} style={{ color: "var(--lg-accent)" }} />
             <strong style={{ fontSize: 13.5 }}>
@@ -918,48 +865,31 @@ export function AiButlerWorkspace({
             )}
 
             {/* Chat Message Timeline */}
-            <div
-              style={{
-                flex: 1,
-                overflowY: "auto",
-                padding: 14,
-                display: "grid",
-                gap: 12,
-                alignContent: "start",
-              }}
-            >
+            <div className="lg-bot-stream">
               {messages.length === 0 ? (
-                <div style={{ display: "grid", gap: 12, padding: "12px 4px" }}>
-                  <div style={{ textAlign: "center", padding: "10px 8px" }}>
-                    <Bot size={28} style={{ color: "var(--lg-accent)", marginBottom: 6 }} />
-                    <div style={{ fontWeight: 600, fontSize: 14.5 }}>
+                <div style={{ display: "grid", gap: 14, padding: "18px 6px", maxWidth: 680, margin: "0 auto", width: "100%" }}>
+                  <div style={{ textAlign: "center", padding: "8px 8px" }}>
+                    <Bot size={32} style={{ color: "var(--lg-accent)", marginBottom: 8 }} />
+                    <div style={{ fontWeight: 700, fontSize: 15.5 }}>
                       {text(language, "你好，我是你的 LiteGuard 安全运维超级管家", "Hi, I'm your LiteGuard AI Security Butler")}
                     </div>
-                    <div style={{ fontSize: 12.5, color: "var(--lg-muted)", marginTop: 4 }}>
+                    <div style={{ fontSize: 12.5, color: "var(--lg-muted)", marginTop: 6, lineHeight: 1.55 }}>
                       {text(
                         language,
-                        "我会记住你的多轮上下文和业务偏好，主动排查真假风险并生成可一键执行的安全提案（仅限安全运维范畴）。",
+                        "支持多轮连续追问与长期业务记忆；我会自动排查真假风险并整理成待拍板卡片，你点同意我就安全执行并复检。",
                         "Multi-turn context + long-term memory + 1-click guarded remediation proposals.",
                       )}
                     </div>
                   </div>
-                  <div style={{ display: "grid", gap: 6 }}>
+                  <div className="lg-bot-quick-grid">
                     {QUICK_PROMPTS.map((q) => (
                       <button
                         key={q}
                         type="button"
-                        className="lg-btn"
-                        style={{
-                          justifyContent: "flex-start",
-                          textAlign: "left",
-                          height: "auto",
-                          padding: "8px 12px",
-                          fontSize: 12.5,
-                          whiteSpace: "normal",
-                        }}
+                        className="lg-bot-quick-card"
                         onClick={() => void handleSend(q)}
                       >
-                        <Sparkles size={13} style={{ flexShrink: 0, color: "var(--lg-accent)" }} />
+                        <Sparkles size={14} style={{ flexShrink: 0, marginTop: 2, color: "var(--lg-accent)" }} />
                         <span>{q}</span>
                       </button>
                     ))}
@@ -973,16 +903,17 @@ export function AiButlerWorkspace({
                         key={msg.id}
                         style={{
                           fontSize: 12,
-                          padding: "6px 10px",
-                          borderRadius: 8,
-                          background: "var(--lg-surface-2, rgba(148,163,184,0.12))",
+                          padding: "7px 11px",
+                          borderRadius: 9,
+                          background: "var(--lg-surface-muted)",
+                          border: "1px dashed var(--lg-border)",
                           color: "var(--lg-muted)",
                           display: "flex",
                           justifyContent: "space-between",
                           gap: 8,
                         }}
                       >
-                        <span>{msg.content}</span>
+                        <span style={{ minWidth: 0, wordBreak: "break-word" }}>{msg.content}</span>
                         <span style={{ flexShrink: 0, fontSize: 11 }}>{formatTime(msg.created_at, language)}</span>
                       </div>
                     );
@@ -993,41 +924,30 @@ export function AiButlerWorkspace({
                     <div
                       key={msg.id}
                       style={{
-                        display: "grid",
+                        display: "flex",
+                        flexDirection: "column",
                         gap: 8,
-                        justifyItems: isUser ? "end" : "stretch",
+                        minWidth: 0,
                       }}
                     >
-                      <div
-                        style={{
-                          maxWidth: isUser ? "86%" : "100%",
-                          padding: isUser ? "9px 13px" : "11px 14px",
-                          borderRadius: 12,
-                          background: isUser
-                            ? "var(--lg-accent, #2563eb)"
-                            : "var(--lg-surface-2, rgba(148,163,184,0.1))",
-                          color: isUser ? "#fff" : "var(--lg-text)",
-                          border: isUser ? "none" : "1px solid var(--lg-border)",
-                        }}
-                      >
-                        {isUser ? (
-                          <div style={{ fontSize: 13.5, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>{msg.content}</div>
-                        ) : (
-                          <>
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 6, fontSize: 11, color: "var(--lg-muted)" }}>
-                              <span>
-                                {msg.provider_name || "AI 管家"}
-                                {msg.model_name ? ` · ${msg.model_name}` : ""}
-                                {msg.tool_calls_count > 0 ? ` · 实时查证 ${msg.tool_calls_count} 次` : ""}
-                              </span>
-                              <span>{formatTime(msg.created_at, language)}</span>
-                            </div>
-                            {renderFormattedReply(msg.content)}
-                          </>
-                        )}
-                      </div>
+                      {isUser ? (
+                        <div className="lg-bot-bubble-user">{msg.content}</div>
+                      ) : (
+                        <div className="lg-bot-bubble-ai">
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8, fontSize: 11.5, color: "var(--lg-muted)" }}>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              <Bot size={13} style={{ color: "var(--lg-accent)", flexShrink: 0 }} />
+                              <strong>{msg.provider_name || "AI 管家"}</strong>
+                              {msg.model_name ? `· ${msg.model_name}` : ""}
+                              {msg.tool_calls_count > 0 ? `· 已实时查证 ${msg.tool_calls_count} 项` : ""}
+                            </span>
+                            <span style={{ flexShrink: 0 }}>{formatTime(msg.created_at, language)}</span>
+                          </div>
+                          {renderFormattedReply(msg.content)}
+                        </div>
+                      )}
                       {attached.length > 0 && (
-                        <div style={{ display: "grid", gap: 8, paddingLeft: compact ? 0 : 8 }}>
+                        <div style={{ display: "grid", gap: 8 }}>
                           {attached.map((p) => (
                             <AiButlerProposalCard
                               key={p.id}
@@ -1058,7 +978,7 @@ export function AiButlerWorkspace({
             </div>
 
             {/* Bottom Input Composer */}
-            <div style={{ borderTop: "1px solid var(--lg-border)", padding: "10px 12px", display: "grid", gap: 6 }}>
+            <div className="lg-bot-composer">
               <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
                 <textarea
                   className="lg-input"

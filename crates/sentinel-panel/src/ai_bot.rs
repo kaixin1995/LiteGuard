@@ -34,6 +34,7 @@ const SETTING_PATROL_ENABLED: &str = "ai_bot_patrol_enabled";
 const SETTING_PATROL_INTERVAL_HOURS: &str = "ai_bot_patrol_interval_hours";
 const SETTING_PATROL_LAST_RUN_AT: &str = "ai_bot_patrol_last_run_at";
 const SETTING_PATROL_LAST_SUMMARY: &str = "ai_bot_patrol_last_summary";
+const SETTING_MAINTENANCE_QUIET_UNTIL: &str = "maintenance_quiet_until";
 
 const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维超级管家 Bot」，专门负责多台 Linux 服务器的安全巡检、风险研判、误报治理与合规加固。
 职责边界与核心原则：
@@ -1447,12 +1448,28 @@ pub(super) async fn bot_session_chat(
             }
         }
 
+fn build_clean_session_title(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '，' | ',' | '。' | '.' | '？' | '?' | '！' | '!' | '：' | ':' | '"' | '\''));
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 14 {
+        trimmed.to_string()
+    } else {
+        let head: String = chars.into_iter().take(13).collect();
+        format!(
+            "{}…",
+            head.trim_end_matches(|c: char| matches!(c, '，' | ',' | '、' | '的' | '用' | '并'))
+        )
+    }
+}
+
         let next_title = if (current_title == "新安全运维对话" || current_title.is_empty())
             && !parsed_turn.session_title.is_empty()
         {
-            parsed_turn.session_title
+            build_clean_session_title(&parsed_turn.session_title)
         } else if current_title == "新安全运维对话" {
-            user_msg.chars().take(18).collect()
+            build_clean_session_title(&user_msg)
         } else {
             current_title
         };
@@ -2174,6 +2191,98 @@ pub(super) async fn bot_patrol_run(
         })
         .await;
     Ok(json_with_request_id(&request_id, out))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct MaintenanceModeRequest {
+    pub enabled: bool,
+    #[serde(default = "default_maintenance_minutes")]
+    pub duration_minutes: i64,
+}
+
+fn default_maintenance_minutes() -> i64 {
+    60
+}
+
+pub(super) async fn maintenance_mode_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let body = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let now = Utc::now();
+        let until_raw = read_panel_setting(&conn, SETTING_MAINTENANCE_QUIET_UNTIL).unwrap_or_default();
+        let remaining_minutes = chrono::DateTime::parse_from_rfc3339(until_raw.trim())
+            .ok()
+            .map(|dt| (dt.with_timezone(&Utc) - now).num_minutes())
+            .filter(|m| *m > 0)
+            .unwrap_or(0);
+        json!({
+            "enabled": remaining_minutes > 0,
+            "quiet_until": if remaining_minutes > 0 { until_raw } else { String::new() },
+            "remaining_minutes": remaining_minutes,
+        })
+    };
+    Ok(json_with_request_id(&request_id, body))
+}
+
+pub(super) async fn maintenance_mode_update(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<MaintenanceModeRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    let mins = req.duration_minutes.clamp(5, 480);
+    let (quiet_until, remaining) = if req.enabled {
+        ((Utc::now() + Duration::minutes(mins)).to_rfc3339(), mins)
+    } else {
+        (String::new(), 0)
+    };
+    {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        write_panel_setting(&conn, SETTING_MAINTENANCE_QUIET_UNTIL, &quiet_until);
+    }
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&actor.id),
+            actor: &actor.username,
+            action: if req.enabled {
+                "maintenance_mode_enabled"
+            } else {
+                "maintenance_mode_disabled"
+            },
+            target_type: "system",
+            target_id: "maintenance",
+            result: "success",
+            detail: json!({ "enabled": req.enabled, "duration_minutes": remaining }),
+            source_ip: &remote_addr.ip().to_string(),
+            request_id: &request_id,
+        })
+        .await;
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "enabled": req.enabled,
+            "quiet_until": quiet_until,
+            "remaining_minutes": remaining,
+        }),
+    ))
 }
 
 /// Spawn lightweight background patrol scheduler so AI Butler periodically scans the fleet
