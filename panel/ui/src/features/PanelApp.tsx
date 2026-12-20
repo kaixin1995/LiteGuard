@@ -24,6 +24,7 @@ import {
   Users,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AiButlerFloatingDrawer } from "@/components/AiButlerBot";
 import { AiIntelView } from "@/components/AiIntelView";
 import { AccountSecurityModal, InitWizard, LoginGate, UserAdminModal } from "@/components/AuthModals";
 import { text } from "@/components/ConsoleCommon";
@@ -50,6 +51,7 @@ import {
 } from "@/components/ConsoleViews";
 import {
   clearPanelToken,
+  fetchBotProposalsV2,
   fetchCurrentUser,
   fetchJson,
   fetchNodesV2,
@@ -155,10 +157,10 @@ const CONSOLE_MENUS: MenuItem[] = [
     id: "ai",
     group: "intel",
     path: "/ai",
-    zh: "AI 与情报",
-    en: "AI & Intel",
-    descZh: "使用已接入模型研判告警、同步 CrowdSec 情报与核查 Tailscale 防连锁底线",
-    descEn: "AI risk assistant, CrowdSec threat intel, and Tailscale/anti-lockout shields",
+    zh: "AI 安全管家",
+    en: "AI Security Bot",
+    descZh: "持久记忆的多轮安全运维 Bot、待拍板治理提案、自动巡检与威胁情报",
+    descEn: "Persistent AI Security Butler Bot, guarded approvals, auto-patrol, and threat intel",
     icon: <Bot size={17} />,
   },
   {
@@ -249,6 +251,8 @@ export function PanelApp() {
   const streamActiveRef = useRef(false);
   const reconnectRef = useRef<number | null>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
+  const [botDrawerOpen, setBotDrawerOpen] = useState(false);
+  const [botPendingCount, setBotPendingCount] = useState(0);
 
   const isAuthenticated = role === "private" || Boolean(authUser);
   const canReview = Boolean(
@@ -259,6 +263,20 @@ export function PanelApp() {
     language,
     refreshTick,
   });
+
+  const refreshBotBadge = useCallback(async () => {
+    if (!settingsLoaded || !isAuthenticated) return;
+    try {
+      const res = await fetchBotProposalsV2({ status: "pending", limit: 1 });
+      setBotPendingCount(res.pending_count || 0);
+    } catch {
+      /* ignore */
+    }
+  }, [settingsLoaded, isAuthenticated]);
+
+  useEffect(() => {
+    void refreshBotBadge();
+  }, [refreshBotBadge, refreshTick]);
 
   useEffect(() => {
     if (!selectedEvent || showSecurityModal || showAdminModal || emergency.activePopup) return undefined;
@@ -660,6 +678,32 @@ export function PanelApp() {
                   : translate(language, "waiting")}
             </span>
 
+            <button
+              className="lg-btn sm primary"
+              type="button"
+              onClick={() => setBotDrawerOpen((v) => !v)}
+              title={text(language, "随时呼出 AI 安全运维管家 Bot", "Open AI Security Bot")}
+              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+            >
+              <Bot size={14} />
+              <span>{text(language, "AI 管家", "AI Bot")}</span>
+              {botPendingCount > 0 && (
+                <span
+                  style={{
+                    background: "#ef4444",
+                    color: "#fff",
+                    borderRadius: 999,
+                    padding: "0 6px",
+                    fontSize: 11,
+                    fontWeight: 700,
+                    lineHeight: "17px",
+                  }}
+                >
+                  {botPendingCount}
+                </span>
+              )}
+            </button>
+
             <AlertBellMenu
               language={language}
               alerts={emergency.alerts}
@@ -802,6 +846,7 @@ export function PanelApp() {
                 onNavigate={(m, st) => navigate(m, { presetStatus: st })}
                 onSelectEvent={setSelectedEvent}
                 onSelectNode={(nodeId) => navigate("nodes", { nodeId })}
+                onOpenButler={() => setBotDrawerOpen(true)}
                 onRefreshUser={async () => {
                   const me = await fetchCurrentUser();
                   setAuthUser(me.user);
@@ -943,6 +988,63 @@ export function PanelApp() {
           onDismiss={emergency.dismissPopup}
         />
       )}
+
+      {!botDrawerOpen && (
+        <button
+          type="button"
+          onClick={() => setBotDrawerOpen(true)}
+          aria-label={text(language, "打开 AI 安全管家 Bot", "Open AI Security Bot")}
+          style={{
+            position: "fixed",
+            right: 22,
+            bottom: 22,
+            zIndex: 80,
+            height: 46,
+            padding: "0 16px",
+            borderRadius: 999,
+            border: "none",
+            background: "var(--lg-accent, #2563eb)",
+            color: "#fff",
+            boxShadow: "0 10px 28px rgba(37, 99, 235, 0.38)",
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+            fontWeight: 600,
+            fontSize: 13.5,
+            cursor: "pointer",
+          }}
+        >
+          <Bot size={18} />
+          <span>{text(language, "AI 安全管家", "AI Bot")}</span>
+          {botPendingCount > 0 && (
+            <span
+              style={{
+                background: "#ef4444",
+                color: "#fff",
+                borderRadius: 999,
+                padding: "1px 7px",
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              {botPendingCount}
+            </span>
+          )}
+        </button>
+      )}
+
+      <AiButlerFloatingDrawer
+        open={botDrawerOpen}
+        onClose={() => setBotDrawerOpen(false)}
+        language={language}
+        currentUser={authUser}
+        nodes={nodeOptions}
+        selectedNodeId={globalNodeId}
+        onDataChanged={() => {
+          setRefreshTick((n) => n + 1);
+          void refreshBotBadge();
+        }}
+      />
 
       <ToastStack />
     </main>

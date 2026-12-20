@@ -1113,3 +1113,68 @@ export interface V2ReviewSuppression {
   hit_count: number;
   last_hit_at: string;
 }
+
+export interface V2BotSession {
+  id: string;
+  title: string;
+  node_scope: string;
+  owner_username: string;
+  summary_text?: string;
+  created_at: string;
+  updated_at: string;
+  message_count?: number;
+  pending_proposals?: number;
+}
+
+export interface V2BotMessage {
+  id: string;
+  role: "user" | "assistant" | "system_note";
+  content: string;
+  tool_calls_count: number;
+  provider_name: string;
+  model_name: string;
+  created_at: string;
+}
+
+export interface V2BotProposal {
+  id: string;
+  session_id: string;
+  message_id: string;
+  source: "chat" | "patrol" | string;
+  node_id: string;
+  node_name: string;
+  title: string;
+  plain_reason: string;
+  impact_summary: string;
+  rollback_hint: string;
+  risk_tier: "L1" | "L2" | string;
+  action_kind: "node_command" | "triage_events" | string;
+  command_type: string;
+  args: Record<string, unknown>;
+  status: "pending" | "executing" | "succeeded" | "failed" | "rejected" | string;
+  command_id: string;
+  result_detail: string;
+  decided_by: string;
+  decided_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface V2BotMemory {
+  id: string;
+  node_id: string;
+  node_name?: string;
+  category: string;
+  fact_text: string;
+  source: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface V2BotPatrolSettings {
+  enabled: boolean;
+  interval_hours: number;
+  last_run_at: string;
+  last_summary: string;
+}

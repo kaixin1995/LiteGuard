@@ -61,24 +61,24 @@ async fn read_bounded_response_text(
 }
 
 #[derive(Debug, Clone)]
-struct LoadedAiProvider {
-    id: String,
-    name: String,
-    protocol: String,
-    endpoint_mode: String,
-    base_url: String,
-    model: String,
-    api_key: String,
-    allow_private_network: bool,
-    enabled: bool,
-    rpc_bin_path: String,
-    context_window: i64,
-    max_tokens: i64,
-    temperature: f64,
-    top_p: f64,
-    timeout_seconds: i64,
-    max_tool_turns: i64,
-    system_prompt: String,
+pub(super) struct LoadedAiProvider {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) protocol: String,
+    pub(super) endpoint_mode: String,
+    pub(super) base_url: String,
+    pub(super) model: String,
+    pub(super) api_key: String,
+    pub(super) allow_private_network: bool,
+    pub(super) enabled: bool,
+    pub(super) rpc_bin_path: String,
+    pub(super) context_window: i64,
+    pub(super) max_tokens: i64,
+    pub(super) temperature: f64,
+    pub(super) top_p: f64,
+    pub(super) timeout_seconds: i64,
+    pub(super) max_tool_turns: i64,
+    pub(super) system_prompt: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,7 +414,7 @@ fn extract_model_ids_from_response(parsed: &Value) -> Vec<String> {
     seen.into_iter().take(120).collect()
 }
 
-fn prompt_char_budget(provider: &LoadedAiProvider) -> (usize, usize, usize) {
+pub(super) fn prompt_char_budget(provider: &LoadedAiProvider) -> (usize, usize, usize) {
     let ctx = clamp_context_window(provider.context_window);
     let max_out = provider.max_tokens.clamp(128, (ctx / 2).clamp(128, 32_768));
     let avail = (ctx - max_out).max(1024);
@@ -801,7 +801,7 @@ fn compact_anthropic_messages(
     changed
 }
 
-fn compose_system_prompt(base: &str, provider: &LoadedAiProvider) -> String {
+pub(super) fn compose_system_prompt(base: &str, provider: &LoadedAiProvider) -> String {
     let extra = provider.system_prompt.trim();
     if extra.is_empty() {
         return base.to_string();
@@ -935,7 +935,7 @@ fn offline_virtual_provider() -> LoadedAiProvider {
     }
 }
 
-fn try_load_provider_or_offline(
+pub(super) fn try_load_provider_or_offline(
     state: &AppState,
     provider_id: &str,
     request_id: &str,
@@ -2437,10 +2437,31 @@ fn pi_tool_schemas() -> Vec<Value> {
                 "properties": {}
             }
         }),
+        json!({
+            "name": "inspect_pending_events",
+            "description": "List grouped pending security events across all nodes or one node (rule_id, severity, subject, count, sample evidence) to separate real threats from benign noise.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Optional node UUID filter" },
+                    "limit": { "type": "integer", "description": "Max grouped items (default 25)" }
+                }
+            }
+        }),
+        json!({
+            "name": "inspect_security_memories",
+            "description": "Read user-confirmed long-term business facts and security preferences remembered by the AI Security Butler across sessions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" }
+                }
+            }
+        }),
     ]
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
+pub(super) fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
     } else {
@@ -2493,6 +2514,80 @@ fn execute_readonly_security_tool(
             let geo_guard = state.geoip.read().ok();
             super::report_v2::build_posture_report_snapshot(&conn, geo_guard.as_deref(), nid, None)
                 .unwrap_or_else(|e| json!({ "error": e.detail }))
+        }
+        "inspect_pending_events" => {
+            let nid = args["node_id"].as_str().map(str::trim).unwrap_or("");
+            let limit = args["limit"].as_u64().unwrap_or(25).clamp(1, 60) as i64;
+            let mut items = Vec::new();
+            let sql = if nid.is_empty() {
+                "SELECT f.node_id, COALESCE(n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title)
+                 FROM findings f
+                 LEFT JOIN nodes n ON n.node_id = f.node_id
+                 LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
+                 WHERE COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
+                 GROUP BY f.node_id, f.rule_id, f.subject
+                 ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
+                 LIMIT ?1"
+            } else {
+                "SELECT f.node_id, COALESCE(n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title)
+                 FROM findings f
+                 LEFT JOIN nodes n ON n.node_id = f.node_id
+                 LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
+                 WHERE f.node_id = ?1 AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
+                 GROUP BY f.node_id, f.rule_id, f.subject
+                 ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
+                 LIMIT ?2"
+            };
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                let mapper = |r: &rusqlite::Row<'_>| {
+                    Ok(json!({
+                        "node_id": r.get::<_, String>(0)?,
+                        "node_name": r.get::<_, String>(1)?,
+                        "rule_id": r.get::<_, String>(2)?,
+                        "severity": r.get::<_, String>(3)?,
+                        "subject": r.get::<_, String>(4)?,
+                        "count": r.get::<_, i64>(5)?,
+                        "last_seen": r.get::<_, String>(6)?,
+                        "title": r.get::<_, String>(7)?,
+                    }))
+                };
+                if nid.is_empty() {
+                    if let Ok(rows) = stmt.query_map(params![limit], mapper) {
+                        items.extend(rows.flatten());
+                    }
+                } else if let Ok(rows) = stmt.query_map(params![nid, limit], mapper) {
+                    items.extend(rows.flatten());
+                }
+            }
+            json!({ "pending_groups": items })
+        }
+        "inspect_security_memories" => {
+            let nid = args["node_id"].as_str().map(str::trim).unwrap_or("");
+            let mut items = Vec::new();
+            let sql = if nid.is_empty() {
+                "SELECT id, node_id, category, fact_text, updated_at FROM ai_bot_memories ORDER BY updated_at DESC LIMIT 40"
+            } else {
+                "SELECT id, node_id, category, fact_text, updated_at FROM ai_bot_memories WHERE node_id = '' OR node_id = ?1 ORDER BY updated_at DESC LIMIT 40"
+            };
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                let mapper = |r: &rusqlite::Row<'_>| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "node_id": r.get::<_, String>(1)?,
+                        "category": r.get::<_, String>(2)?,
+                        "fact_text": r.get::<_, String>(3)?,
+                        "updated_at": r.get::<_, String>(4)?,
+                    }))
+                };
+                if nid.is_empty() {
+                    if let Ok(rows) = stmt.query_map([], mapper) {
+                        items.extend(rows.flatten());
+                    }
+                } else if let Ok(rows) = stmt.query_map(params![nid], mapper) {
+                    items.extend(rows.flatten());
+                }
+            }
+            json!({ "memories": items })
         }
         _ => json!({ "error": format!("unknown read-only tool: {name}") }),
     };
@@ -2926,8 +3021,24 @@ async fn run_pi_completion(
     user_prompt: &str,
     enable_tools: bool,
 ) -> Result<(String, usize, bool), String> {
+    let history = vec![("user".to_string(), user_prompt.to_string())];
+    run_pi_conversation(state, provider, system_prompt, &history, enable_tools).await
+}
+
+pub(super) async fn run_pi_conversation(
+    state: &AppState,
+    provider: &LoadedAiProvider,
+    system_prompt: &str,
+    history: &[(String, String)],
+    enable_tools: bool,
+) -> Result<(String, usize, bool), String> {
     if provider.protocol == "pi-rpc" {
-        let text = run_pi_rpc_subprocess(provider, system_prompt, user_prompt).await?;
+        let joined = history
+            .iter()
+            .map(|(r, c)| format!("[{r}]: {c}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let text = run_pi_rpc_subprocess(provider, system_prompt, &joined).await?;
         return Ok((text, 0, false));
     }
 
@@ -2965,7 +3076,7 @@ async fn run_pi_completion(
                 &endpoint_url,
                 provider,
                 system_prompt,
-                user_prompt,
+                history,
                 &tools,
             )
             .await
@@ -2977,7 +3088,7 @@ async fn run_pi_completion(
                 &endpoint_url,
                 provider,
                 system_prompt,
-                user_prompt,
+                history,
                 &tools,
             )
             .await
@@ -2989,7 +3100,7 @@ async fn run_pi_completion(
                 &endpoint_url,
                 provider,
                 system_prompt,
-                user_prompt,
+                history,
                 &tools,
             )
             .await
@@ -3011,7 +3122,7 @@ async fn run_pi_completion(
                         &endpoint_url,
                         provider,
                         system_prompt,
-                        user_prompt,
+                        history,
                         &[],
                     )
                     .await
@@ -3023,7 +3134,7 @@ async fn run_pi_completion(
                         &endpoint_url,
                         provider,
                         system_prompt,
-                        user_prompt,
+                        history,
                         &[],
                     )
                     .await
@@ -3035,7 +3146,7 @@ async fn run_pi_completion(
                         &endpoint_url,
                         provider,
                         system_prompt,
-                        user_prompt,
+                        history,
                         &[],
                     )
                     .await
@@ -3053,13 +3164,14 @@ async fn run_openai_completions_loop(
     endpoint: &reqwest::Url,
     provider: &LoadedAiProvider,
     system_prompt: &str,
-    user_prompt: &str,
+    history: &[(String, String)],
     tools: &[Value],
 ) -> Result<(String, usize, bool), String> {
-    let mut messages = vec![
-        json!({ "role": "system", "content": system_prompt }),
-        json!({ "role": "user", "content": user_prompt }),
-    ];
+    let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+    for (role, content) in history {
+        let r = if role == "assistant" { "assistant" } else { "user" };
+        messages.push(json!({ "role": r, "content": content }));
+    }
     let tool_defs: Vec<Value> = tools
         .iter()
         .map(|t| {
@@ -3187,13 +3299,16 @@ async fn run_openai_responses_loop(
     endpoint: &reqwest::Url,
     provider: &LoadedAiProvider,
     system_prompt: &str,
-    user_prompt: &str,
+    history: &[(String, String)],
     tools: &[Value],
 ) -> Result<(String, usize, bool), String> {
-    let mut input_items = vec![json!({
-        "role": "user",
-        "content": user_prompt,
-    })];
+    let mut input_items: Vec<Value> = history
+        .iter()
+        .map(|(role, content)| {
+            let r = if role == "assistant" { "assistant" } else { "user" };
+            json!({ "role": r, "content": content })
+        })
+        .collect();
     let tool_defs: Vec<Value> = tools
         .iter()
         .map(|t| {
@@ -3332,13 +3447,16 @@ async fn run_anthropic_messages_loop(
     endpoint: &reqwest::Url,
     provider: &LoadedAiProvider,
     system_prompt: &str,
-    user_prompt: &str,
+    history: &[(String, String)],
     tools: &[Value],
 ) -> Result<(String, usize, bool), String> {
-    let mut messages = vec![json!({
-        "role": "user",
-        "content": user_prompt,
-    })];
+    let mut messages: Vec<Value> = history
+        .iter()
+        .map(|(role, content)| {
+            let r = if role == "assistant" { "assistant" } else { "user" };
+            json!({ "role": r, "content": content })
+        })
+        .collect();
     let tool_defs: Vec<Value> = tools
         .iter()
         .map(|t| {
@@ -3739,7 +3857,7 @@ fn normalize_ai_structured_output(raw_text: &str, fallback_title: &str) -> Parse
     }
 }
 
-fn cli_fallback_for_action(command_type: &str, args: &Value) -> String {
+pub(super) fn cli_fallback_for_action(command_type: &str, args: &Value) -> String {
     match command_type {
         "contain_ip" => {
             let ip = args["ip"].as_str().unwrap_or("<IP>");
@@ -3749,13 +3867,17 @@ fn cli_fallback_for_action(command_type: &str, args: &Value) -> String {
         "remediate_risk" => {
             let action = args["action"].as_str().unwrap_or("fix_ssh_key_permissions");
             match action {
-                "firewall_block_public_port" | "firewall_unblock_public_port" => {
+                "firewall_block_public_port" | "firewall_allow_public_port" => {
                     let port = args["port"].as_u64().unwrap_or(0);
                     let proto = args["protocol"].as_str().unwrap_or("tcp");
                     format!("sudo vps-sentinel remediate {action} --port {port} --protocol {proto}")
                 }
-                "set_ssh_password_auth" | "set_ssh_root_login" => {
-                    let mode = args["mode"].as_str().unwrap_or("disable");
+                "allowlist_add_port" | "allowlist_remove_port" => {
+                    let port = args["port"].as_u64().unwrap_or(0);
+                    format!("sudo vps-sentinel config allowlist-add listening-port {port}")
+                }
+                "ssh_set_root_login" | "ssh_enable_password_auth" => {
+                    let mode = args["mode"].as_str().unwrap_or("prohibit-password");
                     format!("sudo vps-sentinel remediate {action} --mode {mode}")
                 }
                 "fix_path_permission" => {
@@ -3770,7 +3892,7 @@ fn cli_fallback_for_action(command_type: &str, args: &Value) -> String {
     }
 }
 
-fn risk_metadata_for_action(command_type: &str, args: &Value) -> (&'static str, &'static str) {
+pub(super) fn risk_metadata_for_action(command_type: &str, args: &Value) -> (&'static str, &'static str) {
     match command_type {
         "run_checks" => ("低风险", "只读合规扫描，不修改主机配置"),
         "temp_ban_ip" | "contain_ip" => (
@@ -3778,6 +3900,18 @@ fn risk_metadata_for_action(command_type: &str, args: &Value) -> (&'static str, 
             "到期自动解封，也可在「攻防防御」页面随时手动解封",
         ),
         "remediate_risk" => match args["action"].as_str().unwrap_or("") {
+            "allowlist_add_port" | "allowlist_remove_port" => (
+                "低风险",
+                "仅更新 allowlist.listening_ports 预期清单（自动备份原配置），不改动防火墙或业务进程，可随时撤销",
+            ),
+            "harden_sshd_log_level" => (
+                "低风险",
+                "仅将 sshd LogLevel 调整为 VERBOSE（执行前自动 sshd -t 校验并备份），不断开现有连接",
+            ),
+            "vacuum_agent_db" => (
+                "低风险",
+                "仅清理过期遥测日志并压缩 Agent 本地 SQLite 体积，不影响业务与安全规则",
+            ),
             "enable_dangerous_cmd_guard" => (
                 "低风险",
                 "仅对交互式高危破坏指令生效，可在防护中心一键关闭",
@@ -3798,18 +3932,18 @@ fn risk_metadata_for_action(command_type: &str, args: &Value) -> (&'static str, 
                 "可逆加固",
                 "受保护端口自动锁定；封锁后可在「安全防护中心」一键放行",
             ),
-            "firewall_unblock_public_port" => (
+            "firewall_allow_public_port" | "firewall_reset_port_guards" => (
                 "需复核",
                 "重新放行端口后可随时再次收口",
             ),
             "harden_ssh_password_auth"
             | "harden_ssh_root_login"
-            | "set_ssh_password_auth"
-            | "set_ssh_root_login" => (
+            | "ssh_enable_password_auth"
+            | "ssh_set_root_login" => (
                 "需复核",
                 "修改前强制校验公钥与 sshd -t 语法，面板可一键恢复",
             ),
-            "isolate_mesh_ports" => (
+            "isolate_mesh_ports" | "unisolate_mesh_ports" => (
                 "可逆加固",
                 "仅隔离非业务组网横向高危端口，可通过防火墙规则恢复",
             ),
@@ -5010,7 +5144,7 @@ fn build_routine_triage_plan(conn: &Connection, node_filter: &str) -> Option<Val
     }))
 }
 
-fn build_copilot_live_context(conn: &Connection, node_filter: &str) -> Value {
+pub(super) fn build_copilot_live_context(conn: &Connection, node_filter: &str) -> Value {
     let overview = build_fleet_overview_context(conn);
     let mut nodes_detail: Vec<Value> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(

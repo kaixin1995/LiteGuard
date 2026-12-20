@@ -829,10 +829,20 @@ pub(super) async fn agent_enroll(
             ],
         )
         .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        let enroll_remote_enabled = if body
+            .capabilities
+            .get("remote_control_enabled")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            1i64
+        } else {
+            0i64
+        };
         tx.execute(
-            "INSERT INTO node_meta (node_id, display_name, group_id, capabilities_json, os_info_json, enrolled_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![node_id, final_name, group_id, caps_json, os_json, now_str],
+            "INSERT INTO node_meta (node_id, display_name, group_id, capabilities_json, remote_control_enabled, os_info_json, enrolled_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![node_id, final_name, group_id, caps_json, enroll_remote_enabled, os_json, now_str],
         )
         .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
         tx.execute(
@@ -869,12 +879,17 @@ pub(super) async fn agent_enroll(
         vec!["nodes", "summary"],
     ));
 
+    let control_public_key_hex = super::policy_v2::ensure_control_signing_key(&state)
+        .map(|(_, pub_hex)| pub_hex)
+        .unwrap_or_default();
+
     Ok(json_with_request_id(
         &request_id,
         json!({
             "node_id": node_id,
             "key_id": key_id,
             "node_secret": node_secret,
+            "control_public_key_hex": control_public_key_hex,
             "server_time": now_str,
         }),
     ))

@@ -18,6 +18,7 @@ import {
   Waypoints,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { AiButlerWorkspace } from "@/components/AiButlerBot";
 import { copyTextToClipboard, SeverityBadge, text } from "@/components/ConsoleCommon";
 import { RecommendedActionsCard } from "@/components/SecurityActions";
 import {
@@ -53,7 +54,7 @@ import type {
   V2NodeRow,
 } from "@/types";
 
-type AiTab = "advisor" | "intel" | "tailscale";
+type AiTab = "butler" | "advisor" | "intel" | "tailscale";
 
 function formatPolicyFieldZh(key: string, val: unknown, language: Language): { label: string; value: string } {
   switch (key) {
@@ -117,7 +118,7 @@ export function AiIntelView({
 }) {
   const isAdmin = currentUser?.role === "admin";
   const canOperate = currentUser?.role === "admin" || currentUser?.role === "operator";
-  const [tab, setTab] = useState<AiTab>("advisor");
+  const [tab, setTab] = useState<AiTab>("butler");
   const [loading, setLoading] = useState(true);
   const [busyMsg, setBusyMsg] = useState("");
   const [error, setError] = useState("");
@@ -440,10 +441,17 @@ export function AiIntelView({
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button
             type="button"
+            className={`lg-btn ${tab === "butler" ? "primary" : ""}`}
+            onClick={() => setTab("butler")}
+          >
+            <Bot size={15} /> {text(language, "AI 安全管家 Bot（对话与审批）", "AI Security Bot & Approvals")}
+          </button>
+          <button
+            type="button"
             className={`lg-btn ${tab === "advisor" ? "primary" : ""}`}
             onClick={() => setTab("advisor")}
           >
-            <Bot size={15} /> {text(language, "AI 全局研判与策略顾问", "AI Risk & Policy Advisor")}
+            <Sparkles size={15} /> {text(language, "策略顾问与历史研判", "Advisor & History")}
           </button>
           <button
             type="button"
@@ -473,6 +481,16 @@ export function AiIntelView({
       )}
       {error && <div className="lg-notice danger">{error}</div>}
       {notice && <div className="lg-notice success">{notice}</div>}
+
+      {tab === "butler" && (
+        <AiButlerWorkspace
+          language={language}
+          currentUser={currentUser}
+          nodes={nodes}
+          defaultNodeId={selectedNode}
+          onDataChanged={() => void loadAll()}
+        />
+      )}
 
       {tab === "advisor" && (
         <div className="lg-stack">

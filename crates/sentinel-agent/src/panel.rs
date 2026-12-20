@@ -301,6 +301,8 @@ struct EnrollApiResponse {
     node_id: String,
     key_id: String,
     node_secret: String,
+    #[serde(default)]
+    control_public_key_hex: String,
 }
 
 pub fn canonical_host_arch() -> &'static str {
@@ -536,6 +538,16 @@ pub async fn enroll_node(
         enrolled_at: Utc::now(),
     };
     save_v2_credentials(config, store, &creds)?;
+    let pub_hex = parsed.control_public_key_hex.trim().to_ascii_lowercase();
+    if pub_hex.len() == 64 && pub_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let current_ctl = crate::control::load_control_auth(config, store).unwrap_or_default();
+        if current_ctl.updated_at.is_none() {
+            let mut next_ctl = current_ctl;
+            next_ctl.enabled = true;
+            next_ctl.panel_public_key_hex = pub_hex;
+            let _ = crate::control::save_control_auth(config, store, &next_ctl);
+        }
+    }
 
     Ok(EnrollNodeResult {
         panel_base_url: base_url,

@@ -1,0 +1,1328 @@
+"use client";
+
+import {
+  Bot,
+  Brain,
+  Check,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  Lock,
+  MessageSquarePlus,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
+  XCircle,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { text } from "@/components/ConsoleCommon";
+import { emitToast } from "@/components/EmergencyAlertsCenter";
+import {
+  approveBotProposalV2,
+  batchApproveBotProposalsV2,
+  createBotMemoryV2,
+  createBotSessionV2,
+  deleteBotMemoryV2,
+  deleteBotSessionV2,
+  fetchBotMemoriesV2,
+  fetchBotPatrolSettingsV2,
+  fetchBotProposalsV2,
+  fetchBotSessionMessagesV2,
+  fetchBotSessionsV2,
+  PanelApiError,
+  reauthSession,
+  rejectBotProposalV2,
+  runBotPatrolV2,
+  sendBotChatMessageV2,
+  updateBotPatrolSettingsV2,
+} from "@/lib/api";
+import { formatTime } from "@/lib/format";
+import type {
+  AuthUser,
+  Language,
+  V2BotMemory,
+  V2BotMessage,
+  V2BotPatrolSettings,
+  V2BotProposal,
+  V2BotSession,
+  V2NodeRow,
+} from "@/types";
+
+function renderFormattedReply(content: string): React.ReactNode {
+  const lines = content.split("\n");
+  return (
+    <div style={{ display: "grid", gap: 4, lineHeight: 1.6, fontSize: 13.5, wordBreak: "break-word" }}>
+      {lines.map((line, idx) => {
+        const trimmed = line.trim();
+        if (!trimmed) return <div key={idx} style={{ height: 4 }} />;
+        const isBullet = trimmed.startsWith("- ") || trimmed.startsWith("* ") || /^\d+\.\s/.test(trimmed);
+        const parts = trimmed.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+        const rendered = parts.map((p, i) => {
+          if (p.startsWith("**") && p.endsWith("**") && p.length > 4) {
+            return <strong key={i}>{p.slice(2, -2)}</strong>;
+          }
+          if (p.startsWith("`") && p.endsWith("`") && p.length > 2) {
+            return (
+              <code
+                key={i}
+                className="mono"
+                style={{
+                  background: "var(--lg-surface-2, rgba(148,163,184,0.16))",
+                  padding: "1px 5px",
+                  borderRadius: 4,
+                  fontSize: "0.9em",
+                }}
+              >
+                {p.slice(1, -1)}
+              </code>
+            );
+          }
+          return <span key={i}>{p}</span>;
+        });
+        if (trimmed.startsWith("> ")) {
+          return (
+            <div
+              key={idx}
+              style={{
+                borderLeft: "3px solid var(--lg-accent)",
+                paddingLeft: 8,
+                color: "var(--lg-muted)",
+                fontSize: 12.5,
+              }}
+            >
+              {rendered}
+            </div>
+          );
+        }
+        return (
+          <div key={idx} style={{ paddingLeft: isBullet ? 8 : 0 }}>
+            {rendered}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function AiButlerProposalCard({
+  proposal,
+  language,
+  canOperate,
+  onUpdated,
+  compact = false,
+}: {
+  proposal: V2BotProposal;
+  language: Language;
+  canOperate: boolean;
+  onUpdated: () => void;
+  compact?: boolean;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [errMsg, setErrMsg] = useState("");
+  const [needReauth, setNeedReauth] = useState(false);
+  const [reauthPwd, setReauthPwd] = useState("");
+  const [reauthTotp, setReauthTotp] = useState("");
+
+  const isL2 = proposal.risk_tier === "L2";
+  const isPending = proposal.status === "pending" || proposal.status === "failed";
+
+  async function doApprove() {
+    setBusy(true);
+    setErrMsg("");
+    try {
+      const res = await approveBotProposalV2(proposal.id);
+      setNeedReauth(false);
+      emitToast(
+        res.status === "succeeded"
+          ? text(language, `已完成：${proposal.title}`, `Done: ${proposal.title}`)
+          : text(language, `已下发至节点执行：${proposal.title}`, `Dispatched: ${proposal.title}`),
+        "ok",
+      );
+      onUpdated();
+    } catch (e) {
+      if (e instanceof PanelApiError && e.code === "reauth_required") {
+        setNeedReauth(true);
+        setErrMsg(text(language, "L2 高危操作需要 5 分钟内二次身份确认", "L2 high-risk action requires 5-minute reauthentication"));
+      } else {
+        setErrMsg(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitReauthAndApprove(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErrMsg("");
+    try {
+      await reauthSession({
+        current_password: reauthPwd,
+        mfa_code: reauthTotp.trim() || undefined,
+      });
+      setReauthPwd("");
+      setReauthTotp("");
+      setNeedReauth(false);
+      await doApprove();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+    }
+  }
+
+  async function doReject() {
+    setBusy(true);
+    setErrMsg("");
+    try {
+      await rejectBotProposalV2(proposal.id);
+      emitToast(text(language, `已拒绝提案：${proposal.title}`, `Rejected: ${proposal.title}`), "info");
+      onUpdated();
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const statusBadge =
+    proposal.status === "succeeded" ? (
+      <span className="lg-badge pass" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <CheckCircle2 size={12} /> {text(language, "已执行完成", "Done")}
+      </span>
+    ) : proposal.status === "executing" ? (
+      <span className="lg-badge info" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <Loader2 size={12} className="lg-spin" /> {text(language, "节点执行中", "Executing")}
+      </span>
+    ) : proposal.status === "rejected" ? (
+      <span className="lg-badge unknown" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <XCircle size={12} /> {text(language, "已拒绝", "Rejected")}
+      </span>
+    ) : proposal.status === "failed" ? (
+      <span className="lg-badge high" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <ShieldAlert size={12} /> {text(language, "执行失败", "Failed")}
+      </span>
+    ) : (
+      <span className="lg-badge warn" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <Clock size={12} /> {text(language, "待您拍板", "Pending")}
+      </span>
+    );
+
+  return (
+    <div
+      style={{
+        border: "1px solid var(--lg-border)",
+        borderLeft: `3px solid ${
+          proposal.status === "succeeded"
+            ? "#16a34a"
+            : proposal.status === "rejected"
+              ? "#94a3b8"
+              : isL2
+                ? "#f59e0b"
+                : "#2563eb"
+        }`,
+        borderRadius: 10,
+        padding: compact ? "10px 12px" : "12px 14px",
+        background: "var(--lg-surface)",
+        display: "grid",
+        gap: 6,
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <span className={`lg-badge ${isL2 ? "warn" : "pass"}`}>
+            {isL2 ? text(language, "L2 高危·二次确认", "L2 High Risk") : text(language, "L1 低风险·一键直执", "L1 One-Click")}
+          </span>
+          {proposal.node_name && <span className="lg-badge unknown mono">{proposal.node_name}</span>}
+          {statusBadge}
+        </div>
+        {isPending && canOperate && (
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              type="button"
+              className="lg-btn sm primary"
+              disabled={busy}
+              onClick={() => void doApprove()}
+            >
+              {busy ? <Loader2 size={13} className="lg-spin" /> : <Check size={13} />}
+              {proposal.status === "failed"
+                ? text(language, "重试执行", "Retry")
+                : text(language, "同意执行", "Approve & Run")}
+            </button>
+            <button
+              type="button"
+              className="lg-btn sm"
+              disabled={busy}
+              onClick={() => void doReject()}
+            >
+              <X size={13} /> {text(language, "拒绝", "Reject")}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div style={{ fontWeight: 600, fontSize: compact ? 13 : 13.5 }}>{proposal.title}</div>
+      {proposal.plain_reason && (
+        <div style={{ fontSize: 12.5, color: "var(--lg-muted)", lineHeight: 1.5 }}>{proposal.plain_reason}</div>
+      )}
+      {!compact && (proposal.impact_summary || proposal.rollback_hint) && (
+        <div style={{ fontSize: 11.5, color: "var(--lg-muted)", display: "flex", gap: 12, flexWrap: "wrap" }}>
+          {proposal.impact_summary && <span>影响：{proposal.impact_summary}</span>}
+          {proposal.rollback_hint && <span>回滚：{proposal.rollback_hint}</span>}
+        </div>
+      )}
+
+      {proposal.result_detail && (
+        <div
+          className="mono"
+          style={{
+            fontSize: 11.5,
+            padding: "6px 8px",
+            borderRadius: 6,
+            background: "var(--lg-surface-2, rgba(148,163,184,0.1))",
+            color: proposal.status === "failed" ? "#dc2626" : "var(--lg-text)",
+          }}
+        >
+          {proposal.result_detail}
+        </div>
+      )}
+
+      {errMsg && <div className="lg-notice error" style={{ fontSize: 12, padding: "6px 8px" }}>{errMsg}</div>}
+
+      {needReauth && (
+        <form
+          onSubmit={(e) => void submitReauthAndApprove(e)}
+          style={{
+            display: "flex",
+            gap: 6,
+            flexWrap: "wrap",
+            alignItems: "center",
+            padding: "8px 10px",
+            borderRadius: 8,
+            background: "rgba(245, 158, 11, 0.08)",
+            border: "1px solid rgba(245, 158, 11, 0.35)",
+          }}
+        >
+          <Lock size={14} style={{ color: "#d97706" }} />
+          <input
+            type="password"
+            className="lg-input"
+            style={{ width: 150, height: 30, fontSize: 12 }}
+            placeholder={text(language, "当前登录密码", "Password")}
+            value={reauthPwd}
+            onChange={(e) => setReauthPwd(e.target.value)}
+            required
+          />
+          <input
+            type="text"
+            className="lg-input mono"
+            style={{ width: 130, height: 30, fontSize: 12 }}
+            placeholder={text(language, "6位 TOTP 验证码", "TOTP 6-digit")}
+            value={reauthTotp}
+            onChange={(e) => setReauthTotp(e.target.value)}
+          />
+          <button type="submit" className="lg-btn sm primary" disabled={busy}>
+            {text(language, "验证并执行", "Verify & Run")}
+          </button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+const QUICK_PROMPTS = [
+  "全面体检所有服务器，把真风险和误报分开，能一键修的直接出提案让我点同意",
+  "检查哪些服务器有文件权限、SSH 日志或数据库水位问题，帮我出修复提案",
+  "把待处理告警里属于正常业务或噪音的挑出来，给我批量静默提案",
+  "总结目前全部服务器的安全态势，用大白话出一份简明运维报告",
+];
+
+export function AiButlerWorkspace({
+  language,
+  currentUser,
+  nodes,
+  defaultNodeId = "",
+  compact = false,
+  onDataChanged,
+}: {
+  language: Language;
+  currentUser: AuthUser | null;
+  nodes: V2NodeRow[];
+  defaultNodeId?: string;
+  compact?: boolean;
+  onDataChanged?: () => void;
+}) {
+  const canOperate = Boolean(currentUser && (currentUser.role === "admin" || currentUser.role === "operator"));
+  const [sessions, setSessions] = useState<V2BotSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>("");
+  const [messages, setMessages] = useState<V2BotMessage[]>([]);
+  const [proposals, setProposals] = useState<V2BotProposal[]>([]);
+  const [memories, setMemories] = useState<V2BotMemory[]>([]);
+  const [patrolSettings, setPatrolSettings] = useState<V2BotPatrolSettings | null>(null);
+
+  const [nodeScope, setNodeScope] = useState<string>(defaultNodeId);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [patrolling, setPatrolling] = useState(false);
+  const [showMemories, setShowMemories] = useState(false);
+  const [newMemFact, setNewMemFact] = useState("");
+  const [newMemNode, setNewMemNode] = useState("");
+  const [error, setError] = useState("");
+
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (defaultNodeId) setNodeScope(defaultNodeId);
+  }, [defaultNodeId]);
+
+  const loadSessions = useCallback(async () => {
+    try {
+      const res = await fetchBotSessionsV2();
+      setSessions(res.items);
+      setActiveSessionId((prev) => {
+        if (prev && res.items.some((s) => s.id === prev)) return prev;
+        return res.items[0]?.id ?? "";
+      });
+    } catch {
+      /* ignore transient */
+    }
+  }, []);
+
+  const loadActiveSession = useCallback(async (sid: string) => {
+    if (!sid) {
+      setMessages([]);
+      setProposals([]);
+      return;
+    }
+    try {
+      const res = await fetchBotSessionMessagesV2(sid);
+      setMessages(res.messages);
+      setProposals(res.proposals);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const loadMemoriesAndPatrol = useCallback(async () => {
+    try {
+      const [m, p] = await Promise.all([fetchBotMemoriesV2(), fetchBotPatrolSettingsV2()]);
+      setMemories(m.items);
+      setPatrolSettings(p);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+    void loadMemoriesAndPatrol();
+  }, [loadSessions, loadMemoriesAndPatrol]);
+
+  useEffect(() => {
+    if (activeSessionId) {
+      void loadActiveSession(activeSessionId);
+    }
+  }, [activeSessionId, loadActiveSession]);
+
+  // Auto-poll executing proposals every 3s until nodes finish and report receipts
+  const hasExecuting = proposals.some((p) => p.status === "executing");
+  useEffect(() => {
+    if (!hasExecuting || !activeSessionId) return;
+    const timer = window.setInterval(() => {
+      void loadActiveSession(activeSessionId);
+      onDataChanged?.();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasExecuting, activeSessionId, loadActiveSession, onDataChanged]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, proposals.length]);
+
+  const proposalsByMessage = useMemo(() => {
+    const map = new Map<string, V2BotProposal[]>();
+    for (const p of proposals) {
+      const list = map.get(p.message_id) ?? [];
+      list.push(p);
+      map.set(p.message_id, list);
+    }
+    return map;
+  }, [proposals]);
+
+  async function handleNewSession() {
+    setError("");
+    try {
+      const created = await createBotSessionV2({
+        title: text(language, "新安全运维对话", "New Security Chat"),
+        node_scope: nodeScope,
+      });
+      await loadSessions();
+      setActiveSessionId(created.id);
+      setMessages([]);
+      setProposals([]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleDeleteSession(sid: string) {
+    try {
+      await deleteBotSessionV2(sid);
+      await loadSessions();
+      if (activeSessionId === sid) {
+        setActiveSessionId("");
+        setMessages([]);
+        setProposals([]);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleSend(customText?: string) {
+    const content = (customText ?? draft).trim();
+    if (!content || sending) return;
+    setSending(true);
+    setError("");
+    if (!customText) setDraft("");
+    try {
+      let sid = activeSessionId;
+      if (!sid) {
+        const created = await createBotSessionV2({
+          title: content.slice(0, 18),
+          node_scope: nodeScope,
+        });
+        sid = created.id;
+        setActiveSessionId(sid);
+      }
+      // Optimistically show user message immediately
+      const tempUserMsg: V2BotMessage = {
+        id: `temp-${Date.now()}`,
+        role: "user",
+        content,
+        tool_calls_count: 0,
+        provider_name: "",
+        model_name: "",
+        created_at: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, tempUserMsg]);
+
+      const res = await sendBotChatMessageV2(sid, {
+        message: content,
+        node_scope: nodeScope,
+      });
+      await Promise.all([loadActiveSession(sid), loadSessions(), loadMemoriesAndPatrol()]);
+      if (res.saved_memories.length > 0) {
+        emitToast(
+          text(
+            language,
+            `AI 管家已记住 ${res.saved_memories.length} 条长期业务事实`,
+            `Remembered ${res.saved_memories.length} security facts`,
+          ),
+          "info",
+        );
+      }
+      onDataChanged?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function handleRunPatrol() {
+    if (patrolling) return;
+    setPatrolling(true);
+    setError("");
+    try {
+      const res = await runBotPatrolV2({ node_id: nodeScope });
+      await Promise.all([loadSessions(), loadMemoriesAndPatrol()]);
+      setActiveSessionId(res.session_id);
+      await loadActiveSession(res.session_id);
+      emitToast(
+        text(
+          language,
+          `全盘巡检完成，新增 ${res.new_proposals_count} 项待拍板提案`,
+          `Patrol complete (${res.new_proposals_count} new proposals)`,
+        ),
+        "ok",
+      );
+      onDataChanged?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPatrolling(false);
+    }
+  }
+
+  async function handleAddMemory(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newMemFact.trim()) return;
+    try {
+      await createBotMemoryV2({
+        node_id: newMemNode,
+        category: "ops_preference",
+        fact_text: newMemFact.trim(),
+      });
+      setNewMemFact("");
+      await loadMemoriesAndPatrol();
+      emitToast(text(language, "已写入管家长期记忆", "Memory saved"), "ok");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleTogglePatrol(enabled: boolean, hours: number) {
+    try {
+      const res = await updateBotPatrolSettingsV2({ enabled, interval_hours: hours });
+      setPatrolSettings((prev) =>
+        prev ? { ...prev, enabled: res.enabled, interval_hours: res.interval_hours } : null,
+      );
+      emitToast(text(language, "定时自动巡检设置已更新", "Patrol schedule updated"), "ok");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const pendingL1InSession = proposals.filter((p) => p.status === "pending" && p.risk_tier === "L1");
+
+  return (
+    <div
+      style={{
+        display: "grid",
+        gridTemplateColumns: compact ? "1fr" : "240px 1fr",
+        gap: 12,
+        height: compact ? "100%" : "min(74vh, 720px)",
+        minHeight: compact ? 420 : 540,
+      }}
+    >
+      {/* Session Sidebar (full workspace mode) */}
+      {!compact && (
+        <aside
+          className="lg-card"
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            overflow: "hidden",
+            marginBottom: 0,
+          }}
+        >
+          <div className="lg-card-head" style={{ padding: "10px 12px" }}>
+            <strong style={{ fontSize: 13 }}>{text(language, "历史对话与记忆", "Sessions")}</strong>
+            <button type="button" className="lg-btn sm primary" onClick={() => void handleNewSession()}>
+              <MessageSquarePlus size={13} /> {text(language, "新对话", "New")}
+            </button>
+          </div>
+          <div style={{ flex: 1, overflowY: "auto", padding: 8, display: "grid", gap: 4, alignContent: "start" }}>
+            {sessions.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--lg-muted)", padding: 10 }}>
+                {text(language, "暂无对话，发一句话即自动创建持久会话。", "Start chatting to create a session.")}
+              </div>
+            ) : (
+              sessions.map((s) => (
+                <div
+                  key={s.id}
+                  onClick={() => {
+                    setShowMemories(false);
+                    setActiveSessionId(s.id);
+                  }}
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    cursor: "pointer",
+                    background:
+                      s.id === activeSessionId && !showMemories
+                        ? "rgba(37, 99, 235, 0.12)"
+                        : "transparent",
+                    border:
+                      s.id === activeSessionId && !showMemories
+                        ? "1px solid rgba(37, 99, 235, 0.35)"
+                        : "1px solid transparent",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {s.title || "未命名对话"}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--lg-muted)", marginTop: 2 }}>
+                      {formatTime(s.updated_at, language)}
+                      {(s.pending_proposals ?? 0) > 0 && (
+                        <span style={{ color: "#d97706", marginLeft: 6, fontWeight: 600 }}>
+                          · {s.pending_proposals} 待批
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {s.id !== "butler-patrol-feed" && (
+                    <button
+                      type="button"
+                      className="lg-btn sm"
+                      style={{ padding: "2px 5px", opacity: 0.7 }}
+                      title={text(language, "删除会话", "Delete")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteSession(s.id);
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+          {patrolSettings && (
+            <div style={{ borderTop: "1px solid var(--lg-border)", padding: "10px 12px", display: "grid", gap: 6, fontSize: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <strong>{text(language, "后台定时巡检", "Auto Patrol")}</strong>
+                <input
+                  type="checkbox"
+                  checked={patrolSettings.enabled}
+                  onChange={(e) => void handleTogglePatrol(e.target.checked, patrolSettings.interval_hours)}
+                />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <span style={{ color: "var(--lg-muted)" }}>{text(language, "周期", "Every")}</span>
+                <select
+                  className="lg-select"
+                  style={{ height: 26, fontSize: 12, flex: 1 }}
+                  value={patrolSettings.interval_hours}
+                  onChange={(e) => void handleTogglePatrol(patrolSettings.enabled, Number(e.target.value))}
+                >
+                  <option value={6}>每 6 小时</option>
+                  <option value={12}>每 12 小时</option>
+                  <option value={24}>每天 1 次</option>
+                </select>
+              </div>
+              {patrolSettings.last_run_at && (
+                <div style={{ fontSize: 11, color: "var(--lg-muted)" }}>
+                  上次巡检：{formatTime(patrolSettings.last_run_at, language)}
+                </div>
+              )}
+            </div>
+          )}
+        </aside>
+      )}
+
+      {/* Main Chat + Proposal Column */}
+      <section
+        className="lg-card"
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          overflow: "hidden",
+          marginBottom: 0,
+          height: "100%",
+        }}
+      >
+        {/* Top Controls Bar */}
+        <div
+          className="lg-card-head"
+          style={{
+            padding: "8px 12px",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <Bot size={16} style={{ color: "var(--lg-accent)" }} />
+            <strong style={{ fontSize: 13.5 }}>
+              {text(language, "AI 安全运维超级管家", "AI Security Butler Bot")}
+            </strong>
+            {compact && (
+              <select
+                className="lg-select"
+                style={{ height: 28, fontSize: 12, maxWidth: 150 }}
+                value={activeSessionId}
+                onChange={(e) => {
+                  setShowMemories(false);
+                  setActiveSessionId(e.target.value);
+                }}
+              >
+                {sessions.length === 0 && <option value="">新对话</option>}
+                {sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.title}
+                  </option>
+                ))}
+              </select>
+            )}
+            <select
+              className="lg-select"
+              style={{ height: 28, fontSize: 12, maxWidth: 150 }}
+              value={nodeScope}
+              onChange={(e) => setNodeScope(e.target.value)}
+            >
+              <option value="">{text(language, "全部服务器", "All Servers")}</option>
+              {nodes.map((n) => (
+                <option key={n.node_id} value={n.node_id}>
+                  {n.node_name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {compact && (
+              <button
+                type="button"
+                className="lg-btn sm"
+                onClick={() => {
+                  setShowMemories(false);
+                  void handleNewSession();
+                }}
+                title={text(language, "新对话", "New Chat")}
+              >
+                <MessageSquarePlus size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              className={`lg-btn sm ${showMemories ? "primary" : ""}`}
+              onClick={() => setShowMemories((v) => !v)}
+            >
+              <Brain size={13} /> {text(language, `记忆库 (${memories.length})`, `Memory (${memories.length})`)}
+            </button>
+            <button
+              type="button"
+              className="lg-btn sm"
+              disabled={patrolling}
+              onClick={() => void handleRunPatrol()}
+            >
+              {patrolling ? <Loader2 size={13} className="lg-spin" /> : <Sparkles size={13} />}
+              {text(language, "立即巡检", "Patrol")}
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div className="lg-notice error" style={{ margin: "8px 12px 0", fontSize: 12 }}>
+            {error}
+          </div>
+        )}
+
+        {/* Memory Panel OR Chat Stream */}
+        {showMemories ? (
+          <div style={{ flex: 1, overflowY: "auto", padding: 14, display: "grid", gap: 12, alignContent: "start" }}>
+            <div style={{ fontSize: 12.5, color: "var(--lg-muted)" }}>
+              {text(
+                language,
+                "管家会在对话中自动记住您确认的业务端口、可信程序和运维偏好（跨会话永久生效）；您也可以手动补充或删除。",
+                "Long-term business facts and security preferences remembered across all conversations.",
+              )}
+            </div>
+            <form onSubmit={(e) => void handleAddMemory(e)} style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <select
+                className="lg-select"
+                style={{ width: 140, height: 34 }}
+                value={newMemNode}
+                onChange={(e) => setNewMemNode(e.target.value)}
+              >
+                <option value="">{text(language, "全局通用", "Global")}</option>
+                {nodes.map((n) => (
+                  <option key={n.node_id} value={n.node_id}>
+                    {n.node_name}
+                  </option>
+                ))}
+              </select>
+              <input
+                className="lg-input"
+                style={{ flex: 1, minWidth: 200, height: 34 }}
+                placeholder={text(language, "例：dmit.io 的 5029 端口是我自用的 AI 服务，不要禁", "e.g. dmit.io port 5029 is my normal AI service")}
+                value={newMemFact}
+                onChange={(e) => setNewMemFact(e.target.value)}
+              />
+              <button type="submit" className="lg-btn primary" style={{ height: 34 }}>
+                {text(language, "记住这条", "Save")}
+              </button>
+            </form>
+            <div style={{ display: "grid", gap: 8 }}>
+              {memories.length === 0 ? (
+                <div className="lg-empty">{text(language, "暂无已记住的业务偏好。", "No memories yet.")}</div>
+              ) : (
+                memories.map((m) => (
+                  <div
+                    key={m.id}
+                    className="lg-evidence-item"
+                    style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}
+                  >
+                    <div>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
+                        <span className="lg-badge unknown">{m.node_name || text(language, "全局", "Global")}</span>
+                        <span className="lg-badge info">{m.category}</span>
+                        <span style={{ fontSize: 11, color: "var(--lg-muted)" }}>{formatTime(m.updated_at, language)}</span>
+                      </div>
+                      <div style={{ fontSize: 13 }}>{m.fact_text}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="lg-btn sm"
+                      onClick={() => void deleteBotMemoryV2(m.id).then(() => loadMemoriesAndPatrol())}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Batch approve bar if multiple pending L1 proposals in session */}
+            {pendingL1InSession.length >= 2 && canOperate && (
+              <div
+                style={{
+                  padding: "8px 12px",
+                  borderBottom: "1px solid var(--lg-border)",
+                  background: "rgba(37, 99, 235, 0.06)",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12.5,
+                }}
+              >
+                <span>
+                  {text(
+                    language,
+                    `本会话有 ${pendingL1InSession.length} 项 L1 低风险提案待您拍板`,
+                    `${pendingL1InSession.length} L1 low-risk proposals ready`,
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="lg-btn sm primary"
+                  onClick={async () => {
+                    try {
+                      await batchApproveBotProposalsV2(pendingL1InSession.map((p) => p.id));
+                      emitToast(text(language, "已批量下发 L1 低风险提案", "Batch approved L1 proposals"), "ok");
+                      await loadActiveSession(activeSessionId);
+                      onDataChanged?.();
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : String(e));
+                    }
+                  }}
+                >
+                  <ShieldCheck size={13} /> {text(language, "一键同意全部 L1", "Approve All L1")}
+                </button>
+              </div>
+            )}
+
+            {/* Chat Message Timeline */}
+            <div
+              style={{
+                flex: 1,
+                overflowY: "auto",
+                padding: 14,
+                display: "grid",
+                gap: 12,
+                alignContent: "start",
+              }}
+            >
+              {messages.length === 0 ? (
+                <div style={{ display: "grid", gap: 12, padding: "12px 4px" }}>
+                  <div style={{ textAlign: "center", padding: "10px 8px" }}>
+                    <Bot size={28} style={{ color: "var(--lg-accent)", marginBottom: 6 }} />
+                    <div style={{ fontWeight: 600, fontSize: 14.5 }}>
+                      {text(language, "你好，我是你的 LiteGuard 安全运维超级管家", "Hi, I'm your LiteGuard AI Security Butler")}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--lg-muted)", marginTop: 4 }}>
+                      {text(
+                        language,
+                        "我会记住你的多轮上下文和业务偏好，主动排查真假风险并生成可一键执行的安全提案（仅限安全运维范畴）。",
+                        "Multi-turn context + long-term memory + 1-click guarded remediation proposals.",
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ display: "grid", gap: 6 }}>
+                    {QUICK_PROMPTS.map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        className="lg-btn"
+                        style={{
+                          justifyContent: "flex-start",
+                          textAlign: "left",
+                          height: "auto",
+                          padding: "8px 12px",
+                          fontSize: 12.5,
+                          whiteSpace: "normal",
+                        }}
+                        onClick={() => void handleSend(q)}
+                      >
+                        <Sparkles size={13} style={{ flexShrink: 0, color: "var(--lg-accent)" }} />
+                        <span>{q}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                messages.map((msg) => {
+                  if (msg.role === "system_note") {
+                    return (
+                      <div
+                        key={msg.id}
+                        style={{
+                          fontSize: 12,
+                          padding: "6px 10px",
+                          borderRadius: 8,
+                          background: "var(--lg-surface-2, rgba(148,163,184,0.12))",
+                          color: "var(--lg-muted)",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <span>{msg.content}</span>
+                        <span style={{ flexShrink: 0, fontSize: 11 }}>{formatTime(msg.created_at, language)}</span>
+                      </div>
+                    );
+                  }
+                  const isUser = msg.role === "user";
+                  const attached = proposalsByMessage.get(msg.id) ?? [];
+                  return (
+                    <div
+                      key={msg.id}
+                      style={{
+                        display: "grid",
+                        gap: 8,
+                        justifyItems: isUser ? "end" : "stretch",
+                      }}
+                    >
+                      <div
+                        style={{
+                          maxWidth: isUser ? "86%" : "100%",
+                          padding: isUser ? "9px 13px" : "11px 14px",
+                          borderRadius: 12,
+                          background: isUser
+                            ? "var(--lg-accent, #2563eb)"
+                            : "var(--lg-surface-2, rgba(148,163,184,0.1))",
+                          color: isUser ? "#fff" : "var(--lg-text)",
+                          border: isUser ? "none" : "1px solid var(--lg-border)",
+                        }}
+                      >
+                        {isUser ? (
+                          <div style={{ fontSize: 13.5, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>{msg.content}</div>
+                        ) : (
+                          <>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 6, fontSize: 11, color: "var(--lg-muted)" }}>
+                              <span>
+                                {msg.provider_name || "AI 管家"}
+                                {msg.model_name ? ` · ${msg.model_name}` : ""}
+                                {msg.tool_calls_count > 0 ? ` · 实时查证 ${msg.tool_calls_count} 次` : ""}
+                              </span>
+                              <span>{formatTime(msg.created_at, language)}</span>
+                            </div>
+                            {renderFormattedReply(msg.content)}
+                          </>
+                        )}
+                      </div>
+                      {attached.length > 0 && (
+                        <div style={{ display: "grid", gap: 8, paddingLeft: compact ? 0 : 8 }}>
+                          {attached.map((p) => (
+                            <AiButlerProposalCard
+                              key={p.id}
+                              proposal={p}
+                              language={language}
+                              canOperate={canOperate}
+                              compact={compact}
+                              onUpdated={() => {
+                                void loadActiveSession(activeSessionId);
+                                void loadSessions();
+                                onDataChanged?.();
+                              }}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+              {sending && (
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--lg-muted)", padding: "4px 6px" }}>
+                  <Loader2 size={14} className="lg-spin" />
+                  {text(language, "管家正在实时核查服务器态势并生成处理方案…", "Butler is inspecting live telemetry...")}
+                </div>
+              )}
+              <div ref={bottomRef} />
+            </div>
+
+            {/* Bottom Input Composer */}
+            <div style={{ borderTop: "1px solid var(--lg-border)", padding: "10px 12px", display: "grid", gap: 6 }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
+                <textarea
+                  className="lg-input"
+                  rows={2}
+                  style={{ flex: 1, resize: "none", padding: "8px 10px", fontSize: 13, lineHeight: 1.45 }}
+                  placeholder={text(
+                    language,
+                    "直接交代任务或追问，例如：“把 dmit.io 的 5029 加入白名单，并把几台机器异常权限修了” (Enter 发送)",
+                    "Ask or instruct your Security Butler (Enter to send)...",
+                  )}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSend();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="lg-btn primary"
+                  style={{ height: 42, padding: "0 14px" }}
+                  disabled={sending || !draft.trim()}
+                  onClick={() => void handleSend()}
+                >
+                  {sending ? <Loader2 size={15} className="lg-spin" /> : <Send size={15} />}
+                </button>
+              </div>
+              <div style={{ fontSize: 11, color: "var(--lg-muted)", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <span>{text(language, "上下文与记忆自动持久化 · L1 一键直执 · L2 防失联二次确认 · 严禁任意 Shell", "Persistent context & memory · Guarded L1/L2 execution")}</span>
+                {hasExecuting && (
+                  <span style={{ color: "var(--lg-accent)" }}>
+                    {text(language, "正在同步节点执行回执…", "Syncing node receipts...")}
+                  </span>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+export function AiButlerInboxCard({
+  language,
+  currentUser,
+  selectedNodeId,
+  refreshTick,
+  onOpenButler,
+  onDataChanged,
+}: {
+  language: Language;
+  currentUser: AuthUser | null;
+  selectedNodeId: string;
+  refreshTick: number;
+  onOpenButler: () => void;
+  onDataChanged: () => void;
+}) {
+  const canOperate = Boolean(currentUser && (currentUser.role === "admin" || currentUser.role === "operator"));
+  const [proposals, setProposals] = useState<V2BotProposal[]>([]);
+  const [patrol, setPatrol] = useState<V2BotPatrolSettings | null>(null);
+  const [patrolling, setPatrolling] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [pRes, sRes] = await Promise.all([
+        fetchBotProposalsV2({ status: "pending", node_id: selectedNodeId || undefined, limit: 8 }),
+        fetchBotPatrolSettingsV2(),
+      ]);
+      setProposals(pRes.items);
+      setPatrol(sRes);
+    } catch {
+      /* ignore */
+    }
+  }, [selectedNodeId]);
+
+  useEffect(() => {
+    void load();
+  }, [load, refreshTick]);
+
+  const l1Pending = proposals.filter((p) => p.risk_tier === "L1");
+
+  return (
+    <div className="lg-card" style={{ borderLeft: "3px solid var(--lg-accent)" }}>
+      <div className="lg-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Bot size={17} style={{ color: "var(--lg-accent)" }} />
+          <h3 style={{ margin: 0 }}>
+            {text(language, "AI 安全管家 · 待您拍板", "AI Security Butler · Approvals")}
+          </h3>
+          <span className={`lg-badge ${proposals.length > 0 ? "warn" : "pass"}`}>
+            {proposals.length > 0
+              ? text(language, `${proposals.length} 项待决断`, `${proposals.length} pending`)
+              : text(language, "暂无待批项", "All clear")}
+          </span>
+        </div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {l1Pending.length >= 2 && canOperate && (
+            <button
+              type="button"
+              className="lg-btn sm primary"
+              onClick={async () => {
+                await batchApproveBotProposalsV2(l1Pending.map((p) => p.id));
+                emitToast(text(language, `已批量同意 ${l1Pending.length} 项 L1 优化`, "Batch approved L1"), "ok");
+                void load();
+                onDataChanged();
+              }}
+            >
+              <ShieldCheck size={13} /> {text(language, `批量同意 L1 (${l1Pending.length})`, `Approve L1 (${l1Pending.length})`)}
+            </button>
+          )}
+          <button
+            type="button"
+            className="lg-btn sm"
+            disabled={patrolling}
+            onClick={async () => {
+              setPatrolling(true);
+              try {
+                const res = await runBotPatrolV2({ node_id: selectedNodeId });
+                emitToast(
+                  text(language, `巡检完成，新增 ${res.new_proposals_count} 项提案`, `Patrol finished (${res.new_proposals_count} new)`),
+                  "ok",
+                );
+                await load();
+                onDataChanged();
+              } finally {
+                setPatrolling(false);
+              }
+            }}
+          >
+            {patrolling ? <Loader2 size={13} className="lg-spin" /> : <RefreshCw size={13} />}
+            {text(language, "立即全盘巡检", "Run Patrol")}
+          </button>
+          <button type="button" className="lg-btn sm primary" onClick={onOpenButler}>
+            <Bot size={13} /> {text(language, "打开管家对话", "Open Bot")}
+          </button>
+        </div>
+      </div>
+      <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
+        {patrol?.last_summary && (
+          <div
+            style={{
+              fontSize: 12.5,
+              color: "var(--lg-muted)",
+              padding: "8px 10px",
+              borderRadius: 8,
+              background: "var(--lg-surface-2, rgba(148,163,184,0.08))",
+            }}
+          >
+            <strong>{text(language, "最近巡检简报", "Latest Patrol")}:</strong>{" "}
+            {patrol.last_summary.slice(0, 220)}
+            {patrol.last_run_at && (
+              <span style={{ marginLeft: 8, fontSize: 11 }}>({formatTime(patrol.last_run_at, language)})</span>
+            )}
+          </div>
+        )}
+        {proposals.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: "var(--lg-muted)" }}>
+            {text(
+              language,
+              "目前没有待您拍板的运维提案。点击「立即全盘巡检」或「打开管家对话」，随时让 AI 帮您检查和执行加固。",
+              "No pending approvals. Click Run Patrol or Open Bot anytime.",
+            )}
+          </div>
+        ) : (
+          <div style={{ display: "grid", gap: 8 }}>
+            {proposals.slice(0, 4).map((p) => (
+              <AiButlerProposalCard
+                key={p.id}
+                proposal={p}
+                language={language}
+                canOperate={canOperate}
+                compact
+                onUpdated={() => {
+                  void load();
+                  onDataChanged();
+                }}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function AiButlerFloatingDrawer({
+  open,
+  onClose,
+  language,
+  currentUser,
+  nodes,
+  selectedNodeId,
+  onDataChanged,
+}: {
+  open: boolean;
+  onClose: () => void;
+  language: Language;
+  currentUser: AuthUser | null;
+  nodes: V2NodeRow[];
+  selectedNodeId: string;
+  onDataChanged: () => void;
+}) {
+  if (!open) return null;
+  return (
+    <div
+      style={{
+        position: "fixed",
+        right: 18,
+        bottom: 18,
+        width: "min(560px, calc(100vw - 28px))",
+        height: "min(680px, calc(100vh - 90px))",
+        zIndex: 85,
+        boxShadow: "0 20px 60px rgba(15, 23, 42, 0.35)",
+        borderRadius: 14,
+        overflow: "hidden",
+        display: "flex",
+        flexDirection: "column",
+        background: "var(--lg-surface)",
+        border: "1px solid var(--lg-border)",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          padding: "8px 12px",
+          background: "var(--lg-accent, #2563eb)",
+          color: "#fff",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13.5 }}>
+          <Bot size={16} />
+          <span>{text(language, "LiteGuard AI 安全管家 Bot", "LiteGuard AI Security Bot")}</span>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          style={{
+            background: "transparent",
+            border: "none",
+            color: "#fff",
+            cursor: "pointer",
+            padding: 4,
+            display: "inline-flex",
+          }}
+          aria-label="close"
+        >
+          <X size={16} />
+        </button>
+      </div>
+      <div style={{ flex: 1, minHeight: 0, padding: 8 }}>
+        <AiButlerWorkspace
+          language={language}
+          currentUser={currentUser}
+          nodes={nodes}
+          defaultNodeId={selectedNodeId}
+          compact
+          onDataChanged={onDataChanged}
+        />
+      </div>
+    </div>
+  );
+}

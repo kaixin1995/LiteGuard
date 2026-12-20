@@ -34,7 +34,40 @@ pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
     "fix_all_improper_permissions",
     "harden_mysql_secure_file_priv",
     "enable_nginx_access_log",
+    "allowlist_add_port",
+    "allowlist_remove_port",
+    "harden_sshd_log_level",
+    "vacuum_agent_db",
 ];
+
+/// Classify whether a remote command is L2 high-risk (requires recent password/TOTP reauth)
+/// vs L1 low-risk reversible hygiene (can be executed with one-click approval in active admin session).
+pub fn is_high_risk_remote_command(command_type: &str, args: &Value) -> bool {
+    match command_type.trim().to_ascii_lowercase().as_str() {
+        "run_checks" => false,
+        "remediate_risk" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            !matches!(
+                action.as_str(),
+                "allowlist_add_port"
+                    | "allowlist_remove_port"
+                    | "fix_path_permission"
+                    | "fix_all_improper_permissions"
+                    | "fix_ssh_key_permissions"
+                    | "harden_sshd_log_level"
+                    | "vacuum_agent_db"
+                    | "enable_dangerous_cmd_guard"
+                    | "enable_nginx_access_log"
+                    | "harden_mysql_secure_file_priv"
+            )
+        }
+        _ => true,
+    }
+}
 pub const MESH_ISOLATE_EXCLUDED_PORTS: &[u16] = &[22, 80, 443, 8858, 10144, 41641];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -738,6 +771,17 @@ pub fn validate_remote_command(
                         "fix_path_permission mode must be one of 0440/0600/0640/0644/0700/0750/0755/1777"
                             .to_string(),
                     );
+                }
+            }
+            if matches!(action, "allowlist_add_port" | "allowlist_remove_port") {
+                let valid_port = args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+                    .filter(|p| *p > 0)
+                    .is_some();
+                if !valid_port {
+                    return Err(format!("{action} requires valid port 1..=65535"));
                 }
             }
             Ok(())

@@ -2166,3 +2166,16 @@ button:disabled {
   flex-wrap: wrap;
   flex-shrink: 0;
 }
+
+@keyframes lgSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.lg-spin {
+  animation: lgSpin 1s linear infinite;
+}

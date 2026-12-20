@@ -3,6 +3,7 @@ use crate::active_response::{
     list_managed_public_port_blocks, remove_managed_public_port_block, remove_mesh_port_isolation,
     reset_managed_public_port_blocks,
 };
+use crate::storage::SqliteStore;
 use crate::utils::command::command_output;
 use crate::utils::fs::resolve_under_root;
 use crate::utils::ssh_config::parse_ssh_config_directives;
@@ -36,6 +37,18 @@ pub fn execute_remediation_action(
 
 pub fn execute_remediation_action_with_args(
     config: &SentinelConfig,
+    sys_root: &Path,
+    action: &str,
+    args: &Value,
+) -> SentinelResult<RemediationOutcome> {
+    let mut owned = config.clone();
+    execute_remediation_action_full(&mut owned, None, None, sys_root, action, args)
+}
+
+pub fn execute_remediation_action_full(
+    config: &mut SentinelConfig,
+    config_path: Option<&Path>,
+    store: Option<&SqliteStore>,
     sys_root: &Path,
     action: &str,
     args: &Value,
@@ -227,10 +240,148 @@ pub fn execute_remediation_action_with_args(
         "fix_all_improper_permissions" => fix_all_improper_permissions(config, sys_root),
         "harden_mysql_secure_file_priv" => harden_mysql_secure_file_priv(sys_root),
         "enable_nginx_access_log" => enable_nginx_access_log(sys_root),
+        "allowlist_add_port" => {
+            let port = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| SentinelError::Config("缺少有效端口号".to_string()))?;
+            update_allowlist_listening_port(config, config_path, port, true)
+        }
+        "allowlist_remove_port" => {
+            let port = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| SentinelError::Config("缺少有效端口号".to_string()))?;
+            update_allowlist_listening_port(config, config_path, port, false)
+        }
+        "harden_sshd_log_level" => apply_sshd_directive(
+            sys_root,
+            "harden_sshd_log_level",
+            "LogLevel",
+            "VERBOSE",
+            Some("已将 SSH 日志级别收紧为 LogLevel VERBOSE（保留公钥指纹与失败明细，已通过 sshd -t 校验）。"),
+        ),
+        "vacuum_agent_db" => vacuum_agent_database(config, store),
         _ => Err(SentinelError::Config(format!(
             "unsupported remediation action '{action}'"
         ))),
     }
+}
+
+fn update_allowlist_listening_port(
+    config: &mut SentinelConfig,
+    config_path: Option<&Path>,
+    port: u16,
+    add: bool,
+) -> SentinelResult<RemediationOutcome> {
+    let action = if add {
+        "allowlist_add_port"
+    } else {
+        "allowlist_remove_port"
+    };
+    let mut ports: BTreeSet<u16> = config.allowlist.listening_ports.iter().copied().collect();
+    let changed = if add {
+        ports.insert(port)
+    } else {
+        ports.remove(&port)
+    };
+    config.allowlist.listening_ports = ports.into_iter().collect();
+
+    let mut changed_files = Vec::new();
+    let mut backup_files = Vec::new();
+    let resolved_path = config_path
+        .map(Path::to_path_buf)
+        .or_else(|| config.source_path.clone());
+    if changed {
+        if let Some(path) = resolved_path {
+            if path.exists() {
+                let bak = path.with_extension("toml.bak.allowlist");
+                if fs::copy(&path, &bak).is_ok() {
+                    backup_files.push(bak.display().to_string());
+                }
+            }
+            let serialized = toml::to_string_pretty(config)
+                .map_err(|e| SentinelError::Config(format!("序列化配置失败: {e}")))?;
+            let tmp_path = path.with_extension("toml.tmp");
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| SentinelError::io(parent, e))?;
+            }
+            fs::write(&tmp_path, serialized).map_err(|e| SentinelError::io(&tmp_path, e))?;
+            if let Err(err) = fs::rename(&tmp_path, &path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(SentinelError::io(&path, err));
+            }
+            changed_files.push(path.display().to_string());
+        }
+    }
+
+    let detail = if add {
+        if changed {
+            format!(
+                "已将业务端口 {port} 加入 allowlist.listening_ports（当前共 {} 个预期端口），SCA-008 将自动复归。",
+                config.allowlist.listening_ports.len()
+            )
+        } else {
+            format!("端口 {port} 已在 allowlist.listening_ports 白名单中，无需重复添加。")
+        }
+    } else if changed {
+        format!(
+            "已将端口 {port} 从 allowlist.listening_ports 中移除（当前剩余 {} 个预期端口）。",
+            config.allowlist.listening_ports.len()
+        )
+    } else {
+        format!("端口 {port} 当前不在 allowlist.listening_ports 中。")
+    };
+
+    Ok(RemediationOutcome {
+        action: action.to_string(),
+        status: if changed { "applied" } else { "noop" }.to_string(),
+        detail,
+        changed_files,
+        backup_files,
+    })
+}
+
+fn vacuum_agent_database(
+    config: &SentinelConfig,
+    store: Option<&SqliteStore>,
+) -> SentinelResult<RemediationOutcome> {
+    let owned;
+    let db = match store {
+        Some(s) => s,
+        None => {
+            owned = SqliteStore::open(config.storage.path.clone())?;
+            &owned
+        }
+    };
+    let before_bytes = db.stats().map(|s| s.database_bytes).unwrap_or(0);
+    let prune_days = config.storage.retention_days.clamp(3, 14);
+    let pruned = db.prune_older_than(prune_days).unwrap_or(0);
+    let target_mb = (config.storage.max_database_size_mb.saturating_mul(65) / 100).max(32);
+    let limit_deleted = db
+        .enforce_size_limit(target_mb)
+        .ok()
+        .flatten()
+        .map(|r| r.deleted_rows)
+        .unwrap_or(0);
+    db.vacuum()?;
+    let after_bytes = db.stats().map(|s| s.database_bytes).unwrap_or(0);
+    Ok(RemediationOutcome {
+        action: "vacuum_agent_db".to_string(),
+        status: "applied".to_string(),
+        detail: format!(
+            "已完成 Agent SQLite 清理与 VACUUM：体积从 {:.1} MiB 压缩至 {:.1} MiB（清理过期/超水位记录 {} 条）。",
+            before_bytes as f64 / (1024.0 * 1024.0),
+            after_bytes as f64 / (1024.0 * 1024.0),
+            pruned + limit_deleted
+        ),
+        changed_files: vec![db.path().display().to_string()],
+        backup_files: Vec::new(),
+    })
 }
 
 pub fn collect_configured_ssh_ports(sys_root: &Path) -> Vec<u16> {

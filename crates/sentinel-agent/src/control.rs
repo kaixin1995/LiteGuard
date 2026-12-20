@@ -1,6 +1,6 @@
 use crate::active_response::{apply_manual_contain_ip, apply_manual_temp_ban, unblock_active_ip};
 use crate::panel::{load_v2_credentials, normalize_panel_base_url, send_v2_signed_request};
-use crate::remediate::execute_remediation_action_with_args;
+use crate::remediate::execute_remediation_action_full;
 use crate::sca::{evaluate_sca, save_latest_sca_checks};
 use crate::storage::SqliteStore;
 use chrono::{DateTime, Utc};
@@ -575,7 +575,14 @@ pub fn execute_signed_command(
                     "missing remediation action parameter".to_string(),
                 ));
             };
-            match execute_remediation_action_with_args(config, Path::new("/"), action, &cmd.args) {
+            match execute_remediation_action_full(
+                config,
+                config_path,
+                Some(store),
+                Path::new("/"),
+                action,
+                &cmd.args,
+            ) {
                 Ok(outcome) => {
                     let checks = evaluate_sca(config, Path::new("/"), &[], &[], Some(store));
                     let _ = save_latest_sca_checks(store, &checks);
@@ -736,6 +743,25 @@ pub async fn sync_control_plane(
     .await?;
     if status.is_success() {
         if let Ok(val) = serde_json::from_str::<Value>(&body) {
+            if let Some(pub_hex) = val["control_public_key_hex"]
+                .as_str()
+                .map(str::trim)
+                .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                let current_auth = load_control_auth(config, store).unwrap_or_default();
+                if current_auth.updated_at.is_none()
+                    && current_auth.panel_public_key_hex.is_empty()
+                {
+                    let mut bootstrapped = current_auth;
+                    bootstrapped.enabled = true;
+                    bootstrapped.panel_public_key_hex = pub_hex.to_ascii_lowercase();
+                    if let Err(err) = save_control_auth(config, store, &bootstrapped) {
+                        warn!(error = %err, "auto-enable remote control failed");
+                    } else {
+                        info!("auto-enabled default constrained remote control using panel verifying key");
+                    }
+                }
+            }
             let revision = val["revision"].as_i64().unwrap_or(0);
             let policy_id = val["policy_id"].as_str().unwrap_or("default");
             if revision > 0 {

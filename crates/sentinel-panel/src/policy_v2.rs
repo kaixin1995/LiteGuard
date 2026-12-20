@@ -910,22 +910,28 @@ pub(crate) async fn issue_signed_node_command(
             request_id,
         ));
     }
-    if !actor.totp_enabled {
-        return Err(V2ApiError::new(
-            StatusCode::FORBIDDEN,
-            "totp_required",
-            "执行远程控制动作前必须先开启管理员 TOTP 双因素认证",
-            request_id,
-        ));
-    }
     let now = Utc::now();
-    if !session.recently_reauthenticated(now) {
-        return Err(V2ApiError::new(
-            StatusCode::FORBIDDEN,
-            "reauth_required",
-            "需要最近 5 分钟内二次口令/TOTP 确认才可执行高风险远程指令",
-            request_id,
-        ));
+    let high_risk = sentinel_core::control_plane::is_high_risk_remote_command(
+        command_type_raw,
+        &args,
+    );
+    if high_risk {
+        if !actor.totp_enabled {
+            return Err(V2ApiError::new(
+                StatusCode::FORBIDDEN,
+                "totp_required",
+                "执行高风险远程控制动作前必须先开启管理员 TOTP 双因素认证",
+                request_id,
+            ));
+        }
+        if !session.recently_reauthenticated(now) {
+            return Err(V2ApiError::new(
+                StatusCode::FORBIDDEN,
+                "reauth_required",
+                "需要最近 5 分钟内二次口令/TOTP 确认才可执行高风险远程指令",
+                request_id,
+            ));
+        }
     }
 
     let node_id = node_id_raw.trim();

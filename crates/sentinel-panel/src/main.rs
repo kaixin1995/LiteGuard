@@ -28,6 +28,7 @@ use tokio::sync::broadcast;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 
+mod ai_bot;
 mod ai_pi;
 mod auth;
 mod auth_handlers;
@@ -900,6 +901,7 @@ async fn main() -> Result<()> {
     let write_body_limit =
         panel_write_body_limit(args.max_body_bytes, args.panel_write_max_body_bytes);
     notify_v2::spawn_notification_worker(state.clone());
+    ai_bot::spawn_butler_patrol_scheduler(state.clone());
     let app = build_router(state, &web_dir, write_body_limit, args.max_body_bytes);
     info!(bind = %args.bind, "LiteGuard panel started");
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
@@ -1239,6 +1241,58 @@ fn build_router(
             post(ai_pi::ai_batch_review_events).layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route("/api/v2/ai/analyses", get(ai_pi::ai_analyses_list))
+        .route(
+            "/api/v2/ai/bot/sessions",
+            get(ai_bot::bot_sessions_list)
+                .post(ai_bot::bot_sessions_create)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/ai/bot/sessions/:id",
+            delete(ai_bot::bot_sessions_delete).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/ai/bot/sessions/:id/messages",
+            get(ai_bot::bot_session_messages),
+        )
+        .route(
+            "/api/v2/ai/bot/sessions/:id/chat",
+            post(ai_bot::bot_session_chat).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route("/api/v2/ai/bot/proposals", get(ai_bot::bot_proposals_list))
+        .route(
+            "/api/v2/ai/bot/proposals/batch-approve",
+            post(ai_bot::bot_proposals_batch_approve)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/ai/bot/proposals/:id/approve",
+            post(ai_bot::bot_proposal_approve).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/ai/bot/proposals/:id/reject",
+            post(ai_bot::bot_proposal_reject).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/ai/bot/memories",
+            get(ai_bot::bot_memories_list)
+                .post(ai_bot::bot_memories_create)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/ai/bot/memories/:id",
+            delete(ai_bot::bot_memories_delete).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/ai/bot/patrol/settings",
+            get(ai_bot::bot_patrol_settings_get)
+                .put(ai_bot::bot_patrol_settings_update)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/ai/bot/patrol/run",
+            post(ai_bot::bot_patrol_run).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
         .route("/api/v1/settings", get(settings))
         .route("/api/v1/dictionaries", get(dictionaries))
         .route("/api/v1/stream-ticket", get(stream_ticket))

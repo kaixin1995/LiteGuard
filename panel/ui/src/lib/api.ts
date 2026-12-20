@@ -50,6 +50,11 @@ import type {
   V2MeshSummary,
   V2NetworkInventoryResponse,
   V2PostureReportSummary,
+  V2BotMemory,
+  V2BotMessage,
+  V2BotPatrolSettings,
+  V2BotProposal,
+  V2BotSession,
 } from "@/types";
 
 export class PanelApiError extends Error {
@@ -1222,6 +1227,166 @@ export async function syncNetworkGeoMmdbV2(): Promise<{
 export async function fetchReportSummaryV2(nodeId?: string): Promise<V2PostureReportSummary> {
   const qs = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : "";
   return fetchV2Json<V2PostureReportSummary>(`/report/summary${qs}`);
+}
+
+export async function fetchBotSessionsV2(): Promise<{
+  items: V2BotSession[];
+  pending_proposals_total: number;
+}> {
+  return fetchV2Json("/ai/bot/sessions");
+}
+
+export async function createBotSessionV2(body?: {
+  title?: string;
+  node_scope?: string;
+}): Promise<V2BotSession> {
+  return fetchV2Json("/ai/bot/sessions", {
+    method: "POST",
+    body: JSON.stringify(body ?? {}),
+  });
+}
+
+export async function deleteBotSessionV2(sessionId: string): Promise<{ deleted: boolean }> {
+  return fetchV2Json(`/ai/bot/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchBotSessionMessagesV2(sessionId: string): Promise<{
+  session: V2BotSession;
+  messages: V2BotMessage[];
+  proposals: V2BotProposal[];
+}> {
+  return fetchV2Json(`/ai/bot/sessions/${encodeURIComponent(sessionId)}/messages`);
+}
+
+export async function sendBotChatMessageV2(
+  sessionId: string,
+  body: { message: string; node_scope?: string; provider_id?: string },
+): Promise<{
+  session_id: string;
+  session_title: string;
+  assistant_message: V2BotMessage;
+  proposals: V2BotProposal[];
+  saved_memories: V2BotMemory[];
+}> {
+  return fetchV2Json(
+    `/ai/bot/sessions/${encodeURIComponent(sessionId)}/chat`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+    LONG_AI_TIMEOUT_MS,
+  );
+}
+
+export async function fetchBotProposalsV2(params?: {
+  status?: string;
+  session_id?: string;
+  node_id?: string;
+  limit?: number;
+}): Promise<{
+  items: V2BotProposal[];
+  pending_count: number;
+  executing_count: number;
+}> {
+  const sp = new URLSearchParams();
+  if (params?.status) sp.set("status", params.status);
+  if (params?.session_id) sp.set("session_id", params.session_id);
+  if (params?.node_id) sp.set("node_id", params.node_id);
+  if (params?.limit) sp.set("limit", String(params.limit));
+  const qs = sp.toString();
+  return fetchV2Json(`/ai/bot/proposals${qs ? `?${qs}` : ""}`);
+}
+
+export async function approveBotProposalV2(proposalId: string): Promise<{
+  proposal_id: string;
+  status: string;
+  command_id?: string;
+  result_detail: string;
+}> {
+  return fetchV2Json(`/ai/bot/proposals/${encodeURIComponent(proposalId)}/approve`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function batchApproveBotProposalsV2(proposalIds: string[]): Promise<{
+  results: Array<{ proposal_id: string; status: string; result_detail: string }>;
+  errors: Array<{ proposal_id: string; code: string; message: string }>;
+}> {
+  return fetchV2Json("/ai/bot/proposals/batch-approve", {
+    method: "POST",
+    body: JSON.stringify({ proposal_ids: proposalIds }),
+  });
+}
+
+export async function rejectBotProposalV2(
+  proposalId: string,
+  reason?: string,
+): Promise<{ proposal_id: string; status: string }> {
+  return fetchV2Json(`/ai/bot/proposals/${encodeURIComponent(proposalId)}/reject`, {
+    method: "POST",
+    body: JSON.stringify({ reason: reason ?? "" }),
+  });
+}
+
+export async function fetchBotMemoriesV2(): Promise<{ items: V2BotMemory[] }> {
+  return fetchV2Json("/ai/bot/memories");
+}
+
+export async function createBotMemoryV2(body: {
+  node_id?: string;
+  category?: string;
+  fact_text: string;
+}): Promise<{ id: string }> {
+  return fetchV2Json("/ai/bot/memories", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function deleteBotMemoryV2(memoryId: string): Promise<{ deleted: boolean }> {
+  return fetchV2Json(`/ai/bot/memories/${encodeURIComponent(memoryId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchBotPatrolSettingsV2(): Promise<V2BotPatrolSettings> {
+  return fetchV2Json("/ai/bot/patrol/settings");
+}
+
+export async function updateBotPatrolSettingsV2(body: {
+  enabled: boolean;
+  interval_hours: number;
+}): Promise<{ enabled: boolean; interval_hours: number }> {
+  return fetchV2Json("/ai/bot/patrol/settings", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function runBotPatrolV2(body?: {
+  node_id?: string;
+  provider_id?: string;
+}): Promise<{
+  session_id: string;
+  message_id: string;
+  summary: string;
+  provider_name: string;
+  model_name: string;
+  new_proposals_count: number;
+  proposals: V2BotProposal[];
+  ran_at: string;
+}> {
+  return fetchV2Json(
+    "/ai/bot/patrol/run",
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    },
+    LONG_AI_TIMEOUT_MS,
+  );
 }
 
 export function reportExportUrlV2(format: "html" | "markdown", nodeId?: string): string {

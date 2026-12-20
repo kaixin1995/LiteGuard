@@ -25,6 +25,7 @@ import {
   AgentDistributionCard,
   useAgentUpgradeDispatcher,
 } from "@/components/AgentDistributionCard";
+import { AiButlerInboxCard } from "@/components/AiButlerBot";
 import { AiModelSettingsPanel } from "@/components/AiModelSettingsPanel";
 import {
   CheckStatusBadge,
@@ -240,6 +241,7 @@ export function OverviewConsoleView({
   onNavigate,
   onSelectEvent,
   onSelectNode,
+  onOpenButler,
   onRefreshUser,
 }: {
   language: Language;
@@ -250,6 +252,7 @@ export function OverviewConsoleView({
   onNavigate: (menu: V2MenuId, presetStatus?: string) => void;
   onSelectEvent: (target: { id: string; target_type: string }) => void;
   onSelectNode: (nodeId: string) => void;
+  onOpenButler?: () => void;
   onRefreshUser?: () => Promise<void> | void;
 }) {
   const [data, setData] = useState<OverviewV2 | null>(null);
@@ -430,6 +433,18 @@ export function OverviewConsoleView({
             </button>
           </section>
 
+          <AiButlerInboxCard
+            language={language}
+            currentUser={currentUser ?? null}
+            selectedNodeId={selectedNodeId}
+            refreshTick={refreshTick}
+            onOpenButler={() => {
+              if (onOpenButler) onOpenButler();
+              else onNavigate("ai");
+            }}
+            onDataChanged={() => void load()}
+          />
+
           <section className="lg-card">
             <div className="lg-card-head">
               <h2>
@@ -493,6 +508,18 @@ export function OverviewConsoleView({
               )}
             </div>
           </section>
+
+          <AiButlerInboxCard
+            language={language}
+            currentUser={currentUser ?? null}
+            selectedNodeId={selectedNodeId}
+            refreshTick={refreshTick}
+            onOpenButler={() => {
+              if (onOpenButler) onOpenButler();
+              else onNavigate("ai");
+            }}
+            onDataChanged={() => void load()}
+          />
 
           <section className="lg-card">
             <div className="lg-card-head">
@@ -636,6 +663,18 @@ export function OverviewConsoleView({
               </div>
             </div>
           </section>
+
+          <AiButlerInboxCard
+            language={language}
+            currentUser={currentUser ?? null}
+            selectedNodeId={selectedNodeId}
+            refreshTick={refreshTick}
+            onOpenButler={() => {
+              if (onOpenButler) onOpenButler();
+              else onNavigate("ai");
+            }}
+            onDataChanged={() => void load()}
+          />
 
           <section className="lg-card">
             <div className="lg-card-head">

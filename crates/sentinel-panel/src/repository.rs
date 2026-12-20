@@ -148,6 +148,7 @@ impl Repository {
         }
         self.ensure_table_panel_settings().await?;
         self.ensure_table_review_suppressions().await?;
+        self.ensure_table_ai_bot_tables().await?;
         self.migrate_commands_check_constraint().await?;
         Ok(())
     }
@@ -187,6 +188,82 @@ impl Repository {
              );
              CREATE INDEX IF NOT EXISTS idx_review_suppressions_lookup
                ON review_suppressions(rule_id, node_id);",
+        )?;
+        Ok(())
+    }
+
+    async fn ensure_table_ai_bot_tables(&self) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|err| anyhow!("sqlite connection lock poisoned: {err}"))?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ai_bot_sessions (
+               id TEXT PRIMARY KEY,
+               owner_user_id TEXT NOT NULL DEFAULT '',
+               owner_username TEXT NOT NULL DEFAULT '',
+               title TEXT NOT NULL DEFAULT '',
+               node_scope TEXT NOT NULL DEFAULT '',
+               summary_text TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_bot_sessions_updated
+               ON ai_bot_sessions(updated_at DESC);
+
+             CREATE TABLE IF NOT EXISTS ai_bot_messages (
+               id TEXT PRIMARY KEY,
+               session_id TEXT NOT NULL,
+               role TEXT NOT NULL,
+               content TEXT NOT NULL,
+               tool_calls_count INTEGER NOT NULL DEFAULT 0,
+               provider_name TEXT NOT NULL DEFAULT '',
+               model_name TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_bot_messages_session
+               ON ai_bot_messages(session_id, created_at ASC);
+
+             CREATE TABLE IF NOT EXISTS ai_bot_proposals (
+               id TEXT PRIMARY KEY,
+               session_id TEXT NOT NULL DEFAULT '',
+               message_id TEXT NOT NULL DEFAULT '',
+               source TEXT NOT NULL DEFAULT 'chat',
+               node_id TEXT NOT NULL DEFAULT '',
+               node_name TEXT NOT NULL DEFAULT '',
+               title TEXT NOT NULL,
+               plain_reason TEXT NOT NULL DEFAULT '',
+               impact_summary TEXT NOT NULL DEFAULT '',
+               rollback_hint TEXT NOT NULL DEFAULT '',
+               risk_tier TEXT NOT NULL DEFAULT 'L1',
+               action_kind TEXT NOT NULL DEFAULT 'node_command',
+               command_type TEXT NOT NULL DEFAULT '',
+               args_json TEXT NOT NULL DEFAULT '{}',
+               status TEXT NOT NULL DEFAULT 'pending',
+               command_id TEXT NOT NULL DEFAULT '',
+               result_detail TEXT NOT NULL DEFAULT '',
+               decided_by TEXT NOT NULL DEFAULT '',
+               decided_at TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_bot_proposals_status
+               ON ai_bot_proposals(status, updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_ai_bot_proposals_session
+               ON ai_bot_proposals(session_id, created_at ASC);
+
+             CREATE TABLE IF NOT EXISTS ai_bot_memories (
+               id TEXT PRIMARY KEY,
+               node_id TEXT NOT NULL DEFAULT '',
+               category TEXT NOT NULL DEFAULT 'general',
+               fact_text TEXT NOT NULL,
+               source TEXT NOT NULL DEFAULT 'user',
+               created_by TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_bot_memories_node
+               ON ai_bot_memories(node_id, updated_at DESC);",
         )?;
         Ok(())
     }

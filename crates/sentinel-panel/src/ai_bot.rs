@@ -1,0 +1,2219 @@
+use super::ai_pi::{
+    build_copilot_live_context, cli_fallback_for_action, compose_system_prompt,
+    guardrail_filter_copilot_actions, prompt_char_budget, risk_metadata_for_action,
+    run_pi_conversation, truncate_str, try_load_provider_or_offline,
+};
+use super::auth_handlers::{
+    json_with_request_id, request_id_from_headers, require_session, require_session_write,
+    V2ApiError,
+};
+use super::auth_repo::AuditLogEntry;
+use super::auth_v2::{AuthSession, AuthUser};
+use super::policy_v2::{issue_signed_node_command, IssueSignedCommandInput};
+use super::v2_repo::EventGroupTriageInput;
+use super::{
+    invalidate_summary_cache, sqlite_lock_error, AppState, PanelRole, PanelStreamEvent,
+};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::Json;
+use chrono::{Duration, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use sentinel_core::control_plane::{
+    is_high_risk_remote_command, validate_remote_command, MAX_REMOTE_BAN_SECONDS,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+const SETTING_PATROL_ENABLED: &str = "ai_bot_patrol_enabled";
+const SETTING_PATROL_INTERVAL_HOURS: &str = "ai_bot_patrol_interval_hours";
+const SETTING_PATROL_LAST_RUN_AT: &str = "ai_bot_patrol_last_run_at";
+const SETTING_PATROL_LAST_SUMMARY: &str = "ai_bot_patrol_last_summary";
+
+const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维超级管家 Bot」，专门负责多台 Linux 服务器的安全巡检、风险研判、误报治理与合规加固。
+职责边界与核心原则：
+1. 你只处理服务器安全运维相关请求（巡检、告警研判、端口/SSH/防火墙/权限/日志/基线/白名单/攻击封禁/安全报告）。遇到与安全运维无关的闲聊或破坏性指令，请礼貌说明职责边界并拒绝。
+2. 严禁建议任意 Shell 命令，严禁建议删除业务数据、关闭无公钥主机的密码登录、或封禁 SSH/面板/Tailscale 管理端口。
+3. 请用通俗、直接、简洁的简体中文沟通，面向非安全专家也能秒懂：结论先行，不要堆砌冗长术语。
+4. 你可以调用只读工具（inspect_fleet_overview / inspect_node_posture / inspect_live_network / inspect_security_checks / inspect_pending_events / inspect_security_memories）先查明真相再下结论。
+5. 你拥有受控操作提案权：只要需要修改配置、修复权限、加白名单、静默误报、封禁攻击 IP 或复检，都必须把具体动作放进 proposals 数组中，让管理员在界面上点一下「同意执行」即可自动下发。
+   - 可用的 node_command（command_type + args）：
+     * remediate_risk: action 可选值：
+       - L1 低风险（一键直执）：allowlist_add_port(port), allowlist_remove_port(port), fix_path_permission(path, mode), fix_all_improper_permissions, fix_ssh_key_permissions, harden_sshd_log_level, vacuum_agent_db, enable_dangerous_cmd_guard, enable_nginx_access_log, harden_mysql_secure_file_priv
+       - L2 高危（需二次验证）：firewall_block_public_port(port, protocol), firewall_allow_public_port(port, protocol), firewall_reset_port_guards, harden_ssh_password_auth, harden_ssh_root_login, ssh_enable_password_auth, ssh_set_root_login(mode), isolate_mesh_ports, unisolate_mesh_ports, disable_dangerous_cmd_guard
+     * run_checks: args={}（L1 触发节点复检）
+     * temp_ban_ip / contain_ip: args={ip, ttl_seconds}（L2 临时封禁/双向隔离攻击源）
+     * unban_ip: args={ip}（L2 解封）
+   - 可用的 triage_events（L1 面板侧批量处理同类告警并静默）：
+     * action_kind="triage_events", node_id="<节点UUID>", args={"rule_id":"...", "subject":"...", "state":"accepted"|"false_positive", "remember_rule":true, "reason":"..."}
+   - 当用户明确告知长期业务事实或偏好（例如“dmit.io 的 5029 是我的 AI 服务，记住”）时，同时写入 memory_updates 数组，后续跨会话都会记住！
+6. 请严格返回单个 JSON 对象（不要用代码块包裹额外废话），格式如下：
+{
+  "reply": "通俗易懂的回复内容（支持简洁 Markdown 列表与加粗）",
+  "session_title": "可选，首次对话给本会话起一个6~14字简短标题",
+  "proposals": [
+    {
+      "node_id": "目标节点UUID（全局面板动作可为空）",
+      "title": "简短动词标题，如：将 dmit.io 的 5029 加入端口白名单",
+      "plain_reason": "一句话说明原因",
+      "impact_summary": "一句话说明业务影响",
+      "action_kind": "node_command | triage_events",
+      "command_type": "remediate_risk | run_checks | temp_ban_ip | contain_ip | unban_ip",
+      "args": {}
+    }
+  ],
+  "memory_updates": [
+    {
+      "node_id": "节点UUID或空字符串表示全局",
+      "category": "business_port | trusted_process | ops_preference | general",
+      "fact_text": "简明事实描述"
+    }
+  ]
+}"#;
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateBotSessionRequest {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub node_scope: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BotChatRequest {
+    pub message: String,
+    #[serde(default)]
+    pub node_scope: String,
+    #[serde(default)]
+    pub provider_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ListProposalsQuery {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct RejectProposalRequest {
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BatchApproveProposalsRequest {
+    pub proposal_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateMemoryRequest {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub category: String,
+    pub fact_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct UpdatePatrolSettingsRequest {
+    pub enabled: bool,
+    #[serde(default = "default_patrol_hours")]
+    pub interval_hours: i64,
+}
+
+fn default_patrol_hours() -> i64 {
+    12
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct RunPatrolRequest {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub provider_id: String,
+}
+
+struct ParsedBotTurn {
+    reply: String,
+    session_title: String,
+    proposals: Vec<Value>,
+    memory_updates: Vec<Value>,
+}
+
+fn load_node_name_map(conn: &Connection) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT node_id, node_name FROM nodes") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (nid, name) in rows.flatten() {
+                map.insert(nid, name);
+            }
+        }
+    }
+    map
+}
+
+fn resolve_node_id_from_hint(conn: &Connection, hint: &str) -> String {
+    let clean = hint.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let map = load_node_name_map(conn);
+    if map.contains_key(clean) {
+        return clean.to_string();
+    }
+    let lower = clean.to_ascii_lowercase();
+    for (nid, name) in &map {
+        if name.eq_ignore_ascii_case(clean) || name.to_ascii_lowercase().contains(&lower) {
+            return nid.clone();
+        }
+    }
+    String::new()
+}
+
+fn load_memories_for_prompt(conn: &Connection, node_scope: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let sql = if node_scope.trim().is_empty() {
+        "SELECT id, node_id, category, fact_text, source, updated_at
+         FROM ai_bot_memories
+         ORDER BY updated_at DESC LIMIT 30"
+    } else {
+        "SELECT id, node_id, category, fact_text, source, updated_at
+         FROM ai_bot_memories
+         WHERE node_id = '' OR node_id = ?1
+         ORDER BY updated_at DESC LIMIT 30"
+    };
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        let mapper = |r: &rusqlite::Row<'_>| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "node_id": r.get::<_, String>(1)?,
+                "category": r.get::<_, String>(2)?,
+                "fact_text": r.get::<_, String>(3)?,
+                "source": r.get::<_, String>(4)?,
+                "updated_at": r.get::<_, String>(5)?,
+            }))
+        };
+        if node_scope.trim().is_empty() {
+            if let Ok(rows) = stmt.query_map([], mapper) {
+                out.extend(rows.flatten());
+            }
+        } else if let Ok(rows) = stmt.query_map(params![node_scope.trim()], mapper) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
+}
+
+fn upsert_bot_memory(
+    conn: &Connection,
+    node_id: &str,
+    category: &str,
+    fact_text: &str,
+    source: &str,
+    created_by: &str,
+) -> Option<String> {
+    let fact = fact_text.trim().chars().take(400).collect::<String>();
+    if fact.is_empty() {
+        return None;
+    }
+    let cat = match category.trim().to_ascii_lowercase().as_str() {
+        "business_port" | "trusted_process" | "ops_preference" | "general" => {
+            category.trim().to_ascii_lowercase()
+        }
+        _ => "general".to_string(),
+    };
+    let nid = node_id.trim();
+    let now = Utc::now().to_rfc3339();
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT id FROM ai_bot_memories WHERE node_id = ?1 AND fact_text = ?2 LIMIT 1",
+            params![nid, fact],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let Some(eid) = existing {
+        let _ = conn.execute(
+            "UPDATE ai_bot_memories SET category = ?1, updated_at = ?2 WHERE id = ?3",
+            params![cat, now, eid],
+        );
+        return Some(eid);
+    }
+    let id = Uuid::new_v4().to_string();
+    if conn
+        .execute(
+            "INSERT INTO ai_bot_memories (id, node_id, category, fact_text, source, created_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![id, nid, cat, fact, source, created_by, now],
+        )
+        .is_ok()
+    {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Sync any executing proposals against the commands table and record final execution receipts
+/// back into the originating Bot session so multi-turn memory always reflects real node outcomes.
+pub(super) fn sync_executing_proposals(conn: &Connection) -> usize {
+    let mut updated = 0usize;
+    let mut pending_sync: Vec<(String, String, String, String, String)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, session_id, node_name, title, command_id
+         FROM ai_bot_proposals
+         WHERE status = 'executing' AND command_id != ''",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        }) {
+            pending_sync.extend(rows.flatten());
+        }
+    }
+    let now = Utc::now().to_rfc3339();
+    for (pid, sid, node_name, title, cmd_id) in pending_sync {
+        let cmd_state: Option<(String, String)> = conn
+            .query_row(
+                "SELECT state, COALESCE(result_detail, '') FROM commands WHERE id = ?1",
+                params![cmd_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((st, detail)) = cmd_state else {
+            continue;
+        };
+        let final_status = match st.as_str() {
+            "succeeded" => "succeeded",
+            "failed" | "rejected" | "expired" => "failed",
+            _ => continue,
+        };
+        if conn
+            .execute(
+                "UPDATE ai_bot_proposals
+                 SET status = ?1, result_detail = ?2, updated_at = ?3
+                 WHERE id = ?4 AND status = 'executing'",
+                params![final_status, detail, now, pid],
+            )
+            .unwrap_or(0)
+            > 0
+        {
+            updated += 1;
+            if !sid.is_empty() {
+                let status_zh = if final_status == "succeeded" {
+                    "执行成功"
+                } else {
+                    "执行失败"
+                };
+                let note = format!(
+                    "【执行回执】节点 {} 提案「{}」{}：{}",
+                    if node_name.is_empty() { "全局" } else { &node_name },
+                    title,
+                    status_zh,
+                    if detail.is_empty() { st } else { detail }
+                );
+                let _ = conn.execute(
+                    "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at)
+                     VALUES (?1, ?2, 'system_note', ?3, 0, 'system', 'receipt', ?4)",
+                    params![Uuid::new_v4().to_string(), sid, note, now],
+                );
+                let _ = conn.execute(
+                    "UPDATE ai_bot_sessions SET updated_at = ?1 WHERE id = ?2",
+                    params![now, sid],
+                );
+            }
+        }
+    }
+    updated
+}
+
+fn extract_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    if let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            if end > start {
+                if let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                    if v.is_object() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_bot_llm_output(raw: &str) -> ParsedBotTurn {
+    if let Some(obj) = extract_json_object(raw) {
+        let reply = obj["reply"]
+            .as_str()
+            .or_else(|| obj["summary_plain"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| raw.trim().to_string());
+        let session_title = obj["session_title"]
+            .as_str()
+            .or_else(|| obj["title"].as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(36)
+            .collect();
+        let proposals = obj["proposals"]
+            .as_array()
+            .or_else(|| obj["recommended_actions"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let memory_updates = obj["memory_updates"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        return ParsedBotTurn {
+            reply,
+            session_title,
+            proposals,
+            memory_updates,
+        };
+    }
+    ParsedBotTurn {
+        reply: raw.trim().to_string(),
+        session_title: String::new(),
+        proposals: Vec::new(),
+        memory_updates: Vec::new(),
+    }
+}
+
+fn sanitize_and_filter_proposals(
+    conn: &Connection,
+    raw_proposals: &[Value],
+    default_node_id: &str,
+) -> (Vec<Value>, usize) {
+    let node_names = load_node_name_map(conn);
+    let mut clean_node_cmds = Vec::new();
+    let mut other_proposals = Vec::new();
+    let mut blocked_count = 0usize;
+
+    for raw in raw_proposals.iter().take(12) {
+        let kind = raw["action_kind"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                if raw["command_type"].as_str().is_some() {
+                    "node_command".to_string()
+                } else {
+                    String::new()
+                }
+            });
+        let raw_nid = raw["node_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_node_id);
+        let resolved_nid = if raw_nid.is_empty() {
+            String::new()
+        } else {
+            resolve_node_id_from_hint(conn, raw_nid)
+        };
+        let node_name = node_names
+            .get(&resolved_nid)
+            .cloned()
+            .unwrap_or_default();
+        let title = raw["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("执行安全治理动作")
+            .chars()
+            .take(100)
+            .collect::<String>();
+        let plain_reason = raw["plain_reason"]
+            .as_str()
+            .or_else(|| raw["reason"].as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect::<String>();
+        let impact_summary = raw["impact_summary"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(240)
+            .collect::<String>();
+
+        if kind == "triage_events" {
+            let args = &raw["args"];
+            let rule_id = args["rule_id"].as_str().map(str::trim).unwrap_or("");
+            if rule_id.is_empty() {
+                blocked_count += 1;
+                continue;
+            }
+            let state = match args["state"].as_str().map(str::trim).unwrap_or("accepted") {
+                "false_positive" | "accepted" | "closed" => {
+                    args["state"].as_str().unwrap_or("accepted")
+                }
+                _ => "accepted",
+            };
+            let subject = args["subject"].as_str().map(str::trim).unwrap_or("");
+            let remember_rule = args["remember_rule"].as_bool().unwrap_or(true);
+            let reason = args["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("经 AI 管家核实并由管理员确认静默");
+            other_proposals.push(json!({
+                "node_id": resolved_nid,
+                "node_name": node_name,
+                "title": title,
+                "plain_reason": plain_reason,
+                "impact_summary": if impact_summary.is_empty() { "仅归档并静默该类已核实告警，可随时在「已静默规则」撤销".to_string() } else { impact_summary },
+                "rollback_hint": "可随时在「安全事件 -> 已静默规则」删除该静默规则恢复告警",
+                "risk_tier": "L1",
+                "action_kind": "triage_events",
+                "command_type": "triage_events",
+                "args": {
+                    "rule_id": rule_id,
+                    "subject": subject,
+                    "state": state,
+                    "remember_rule": remember_rule,
+                    "reason": reason,
+                },
+            }));
+            continue;
+        }
+
+        if kind == "node_command" {
+            if resolved_nid.is_empty() {
+                blocked_count += 1;
+                continue;
+            }
+            let cmd_type = raw["command_type"]
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let args = if raw["args"].is_object() {
+                raw["args"].clone()
+            } else {
+                json!({})
+            };
+            if validate_remote_command(&cmd_type, &args, &[], MAX_REMOTE_BAN_SECONDS).is_err() {
+                blocked_count += 1;
+                continue;
+            }
+            let (_, rollback) = risk_metadata_for_action(&cmd_type, &args);
+            let risk_tier = if is_high_risk_remote_command(&cmd_type, &args) {
+                "L2"
+            } else {
+                "L1"
+            };
+            clean_node_cmds.push(json!({
+                "node_id": resolved_nid,
+                "node_name": node_name,
+                "title": title,
+                "plain_reason": plain_reason,
+                "impact_summary": if impact_summary.is_empty() { rollback.to_string() } else { impact_summary },
+                "rollback_hint": rollback,
+                "risk_tier": risk_tier,
+                "action_kind": "node_command",
+                "command_type": cmd_type,
+                "args": args,
+                "cli_fallback": cli_fallback_for_action(&cmd_type, &args),
+                "reason": plain_reason,
+            }));
+        }
+    }
+
+    let (safe_cmds, vetoed) =
+        guardrail_filter_copilot_actions(conn, &clean_node_cmds, default_node_id);
+    blocked_count += vetoed.len();
+
+    let mut combined = Vec::new();
+    let mut seen_keys = BTreeSet::new();
+    for item in safe_cmds.into_iter().chain(other_proposals.into_iter()) {
+        let dedup = format!(
+            "{}|{}|{}|{}",
+            item["node_id"].as_str().unwrap_or(""),
+            item["action_kind"].as_str().unwrap_or(""),
+            item["command_type"].as_str().unwrap_or(""),
+            item["args"]
+        );
+        if seen_keys.insert(dedup) {
+            combined.push(item);
+        }
+    }
+    (combined, blocked_count)
+}
+
+/// Deterministic fleet scanner that inspects live check_results & host_control to generate
+/// concrete, safe L1/L2 remediation proposals (used both for offline Bot mode and Patrol).
+fn build_deterministic_butler_findings(
+    conn: &Connection,
+    node_filter: &str,
+) -> (String, Vec<Value>) {
+    let mut lines = Vec::new();
+    let mut proposals = Vec::new();
+    let node_names = load_node_name_map(conn);
+
+    // 1. Inspect SCA check failures across nodes
+    let mut sca_rows: Vec<(String, String, String)> = Vec::new();
+    let sql = if node_filter.is_empty() {
+        "SELECT node_id, check_id, COALESCE(evidence_summary, '') FROM check_results WHERE status = 'fail' ORDER BY node_id, check_id"
+    } else {
+        "SELECT node_id, check_id, COALESCE(evidence_summary, '') FROM check_results WHERE status = 'fail' AND node_id = ?1 ORDER BY check_id"
+    };
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        let mapper = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        };
+        if node_filter.is_empty() {
+            if let Ok(rows) = stmt.query_map([], mapper) {
+                sca_rows.extend(rows.flatten());
+            }
+        } else if let Ok(rows) = stmt.query_map(params![node_filter], mapper) {
+            sca_rows.extend(rows.flatten());
+        }
+    }
+
+    // 2. Inspect host_control snapshots (permissions & cmd guard)
+    let mut caps_rows: Vec<(String, String, i64)> = Vec::new();
+    let caps_sql = if node_filter.is_empty() {
+        "SELECT node_id, COALESCE(capabilities_json, '{}'), COALESCE(remote_control_enabled, 0) FROM node_meta"
+    } else {
+        "SELECT node_id, COALESCE(capabilities_json, '{}'), COALESCE(remote_control_enabled, 0) FROM node_meta WHERE node_id = ?1"
+    };
+    if let Ok(mut stmt) = conn.prepare(caps_sql) {
+        let mapper = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        };
+        if node_filter.is_empty() {
+            if let Ok(rows) = stmt.query_map([], mapper) {
+                caps_rows.extend(rows.flatten());
+            }
+        } else if let Ok(rows) = stmt.query_map(params![node_filter], mapper) {
+            caps_rows.extend(rows.flatten());
+        }
+    }
+
+    let mut perm_issue_nodes = 0usize;
+    let mut guard_off_nodes = 0usize;
+    let mut remote_on_nodes = 0usize;
+    for (nid, caps_raw, remote_en) in &caps_rows {
+        if *remote_en != 0 {
+            remote_on_nodes += 1;
+        }
+        let nname = node_names.get(nid).cloned().unwrap_or_else(|| nid.clone());
+        let caps: Value = serde_json::from_str(caps_raw).unwrap_or_else(|_| json!({}));
+        let hc = &caps["host_control"];
+        let issue_cnt = hc["permissions"]["issue_count"].as_u64().unwrap_or(0);
+        if issue_cnt > 0 {
+            perm_issue_nodes += 1;
+            proposals.push(json!({
+                "node_id": nid,
+                "title": format!("一键修复 {nname} 的 {issue_cnt} 项异常文件权限"),
+                "plain_reason": format!("{nname} 存在 {issue_cnt} 处系统/SSH 配置权限过宽，收敛为最小权限可降低凭据被读取风险。"),
+                "impact_summary": "仅收紧过宽文件权限，不影响线上业务运行或现有 SSH 连接。",
+                "action_kind": "node_command",
+                "command_type": "remediate_risk",
+                "args": { "action": "fix_all_improper_permissions" },
+            }));
+        }
+        if hc["cmd_guard"]["enabled"].as_bool() == Some(false) {
+            guard_off_nodes += 1;
+            proposals.push(json!({
+                "node_id": nid,
+                "title": format!("为 {nname} 开启高危指令防误删拦截"),
+                "plain_reason": format!("{nname} 尚未启用危险指令拦截，开启后可阻止交互式 rm -rf /、mkfs 等毁灭性误操作。"),
+                "impact_summary": "仅拦截极高危误操作命令，不影响正常脚本与日常运维，可随时关闭。",
+                "action_kind": "node_command",
+                "command_type": "remediate_risk",
+                "args": { "action": "enable_dangerous_cmd_guard" },
+            }));
+        }
+    }
+
+    let mut db_high_nodes = 0usize;
+    let mut ssh_log_nodes = 0usize;
+    for (nid, check_id, summary) in &sca_rows {
+        let nname = node_names.get(nid).cloned().unwrap_or_else(|| nid.clone());
+        match check_id.as_str() {
+            "SCA-014" => {
+                db_high_nodes += 1;
+                proposals.push(json!({
+                    "node_id": nid,
+                    "title": format!("清理并压缩 {nname} 的 Agent 数据库"),
+                    "plain_reason": format!("{nname} 本地安全数据库水位偏高（{summary}），整理压缩后可恢复充裕空间并消除 SCA-014 告警。"),
+                    "impact_summary": "仅清理过期遥测与 VACUUM 压缩，不丢失规则与核心安全记录。",
+                    "action_kind": "node_command",
+                    "command_type": "remediate_risk",
+                    "args": { "action": "vacuum_agent_db" },
+                }));
+            }
+            "SCA-023" => {
+                ssh_log_nodes += 1;
+                proposals.push(json!({
+                    "node_id": nid,
+                    "title": format!("开启 {nname} 的 SSH 详细日志（LogLevel VERBOSE）"),
+                    "plain_reason": format!("{nname} 当前 sshd 日志级别为默认 INFO，改为 VERBOSE 可完整记录公钥指纹与爆破来源，并消除 SCA-023。"),
+                    "impact_summary": "自动备份配置并通过 sshd -t 校验，不断开当前 SSH 会话。",
+                    "action_kind": "node_command",
+                    "command_type": "remediate_risk",
+                    "args": { "action": "harden_sshd_log_level" },
+                }));
+            }
+            "SCA-008" => {
+                // Extract unallowlisted ports and check if any are mentioned in long-term memories
+                let memories = load_memories_for_prompt(conn, nid);
+                for token in summary.split(|c: char| !c.is_ascii_digit()) {
+                    if let Ok(port) = token.parse::<u16>() {
+                        if port > 0 && port < 65535 {
+                            let remembered = memories.iter().any(|m| {
+                                m["fact_text"]
+                                    .as_str()
+                                    .map(|t| t.contains(&port.to_string()))
+                                    .unwrap_or(false)
+                            });
+                            if remembered {
+                                proposals.push(json!({
+                                    "node_id": nid,
+                                    "title": format!("将 {nname} 的已确认业务端口 {port} 加入白名单"),
+                                    "plain_reason": format!("根据历史记忆，端口 {port} 是您确认的正常业务端口，加入预期清单可消除 SCA-008 误报。"),
+                                    "impact_summary": "仅更新 Agent 预期端口清单，不改动防火墙和业务进程。",
+                                    "action_kind": "node_command",
+                                    "command_type": "remediate_risk",
+                                    "args": { "action": "allowlist_add_port", "port": port },
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let pending_events: i64 = if node_filter.is_empty() {
+        conn.query_row(
+            "SELECT COUNT(*) FROM findings f
+             LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
+             WHERE COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        conn.query_row(
+            "SELECT COUNT(*) FROM findings f
+             LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
+             WHERE f.node_id = ?1 AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')",
+            params![node_filter],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    };
+
+    lines.push(format!(
+        "已完成安全巡检：共核查 **{}** 台服务器（其中 **{}** 台已开启托管可控权限），当前待复核安全事件 **{}** 条。",
+        caps_rows.len(),
+        remote_on_nodes,
+        pending_events
+    ));
+    if perm_issue_nodes > 0 {
+        lines.push(format!("- **权限加固**：发现 {perm_issue_nodes} 台主机存在过宽配置/密钥权限，已生成一键修复提案。"));
+    }
+    if db_high_nodes > 0 {
+        lines.push(format!("- **数据库水位**：发现 {db_high_nodes} 台主机 Agent SQLite 超过警戒水位（SCA-014），已生成自动压缩提案。"));
+    }
+    if ssh_log_nodes > 0 {
+        lines.push(format!("- **SSH 审计明细**：发现 {ssh_log_nodes} 台主机未开启 `LogLevel VERBOSE`（SCA-023），已生成无感收紧提案。"));
+    }
+    if guard_off_nodes > 0 {
+        lines.push(format!("- **防误删保护**：有 {guard_off_nodes} 台主机尚未开启高危指令拦截，建议批准启用。"));
+    }
+    if proposals.is_empty() {
+        lines.push("- 当前巡检未发现急需批量修复的低风险配置项，整体防护基线状态良好。".to_string());
+    } else {
+        lines.push(format!(
+            "\n已在下方为你准备好 **{}** 项可一键执行的优化提案，核对后直接点「同意执行」即可自动下发并复检。",
+            proposals.len().min(8)
+        ));
+    }
+
+    (lines.join("\n"), proposals)
+}
+
+fn persist_proposals_for_turn(
+    conn: &Connection,
+    session_id: &str,
+    message_id: &str,
+    source: &str,
+    proposals: &[Value],
+) -> Vec<Value> {
+    let now = Utc::now().to_rfc3339();
+    let mut stored = Vec::new();
+    for p in proposals {
+        let node_id = p["node_id"].as_str().unwrap_or("");
+        let action_kind = p["action_kind"].as_str().unwrap_or("node_command");
+        let command_type = p["command_type"].as_str().unwrap_or("");
+        let args_json = p["args"].to_string();
+
+        // Deduplicate pending identical patrol proposals so repeated patrols don't spam inbox
+        if source == "patrol" {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM ai_bot_proposals
+                     WHERE status = 'pending' AND node_id = ?1 AND action_kind = ?2 AND command_type = ?3 AND args_json = ?4
+                     LIMIT 1",
+                    params![node_id, action_kind, command_type, args_json],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if existing.is_some() {
+                continue;
+            }
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let node_name = p["node_name"].as_str().unwrap_or("");
+        let title = p["title"].as_str().unwrap_or("安全治理提案");
+        let plain_reason = p["plain_reason"].as_str().unwrap_or("");
+        let impact_summary = p["impact_summary"].as_str().unwrap_or("");
+        let rollback_hint = p["rollback_hint"].as_str().unwrap_or("");
+        let risk_tier = p["risk_tier"].as_str().unwrap_or("L1");
+
+        if conn
+            .execute(
+                "INSERT INTO ai_bot_proposals
+                 (id, session_id, message_id, source, node_id, node_name, title, plain_reason, impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json, status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'pending', '', '', '', '', ?15, ?15)",
+                params![
+                    id,
+                    session_id,
+                    message_id,
+                    source,
+                    node_id,
+                    node_name,
+                    title,
+                    plain_reason,
+                    impact_summary,
+                    rollback_hint,
+                    risk_tier,
+                    action_kind,
+                    command_type,
+                    args_json,
+                    now
+                ],
+            )
+            .is_ok()
+        {
+            stored.push(json!({
+                "id": id,
+                "session_id": session_id,
+                "message_id": message_id,
+                "source": source,
+                "node_id": node_id,
+                "node_name": node_name,
+                "title": title,
+                "plain_reason": plain_reason,
+                "impact_summary": impact_summary,
+                "rollback_hint": rollback_hint,
+                "risk_tier": risk_tier,
+                "action_kind": action_kind,
+                "command_type": command_type,
+                "args": p["args"],
+                "status": "pending",
+                "command_id": "",
+                "result_detail": "",
+                "decided_by": "",
+                "decided_at": "",
+                "created_at": now,
+                "updated_at": now,
+            }));
+        }
+    }
+    stored
+}
+
+fn query_proposals_rows(
+    conn: &Connection,
+    status_filter: &str,
+    session_filter: &str,
+    node_filter: &str,
+    limit: usize,
+) -> Vec<Value> {
+    let mut clauses = Vec::new();
+    let mut vals: Vec<String> = Vec::new();
+    if !status_filter.is_empty() && status_filter != "all" {
+        clauses.push("status = ?");
+        vals.push(status_filter.to_string());
+    }
+    if !session_filter.is_empty() {
+        clauses.push("session_id = ?");
+        vals.push(session_filter.to_string());
+    }
+    if !node_filter.is_empty() {
+        clauses.push("node_id = ?");
+        vals.push(node_filter.to_string());
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, session_id, message_id, source, node_id, node_name, title, plain_reason, impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json, status, command_id, result_detail, decided_by, decided_at, created_at, updated_at
+         FROM ai_bot_proposals
+         {where_sql}
+         ORDER BY CASE status WHEN 'pending' THEN 1 WHEN 'executing' THEN 2 ELSE 3 END, updated_at DESC
+         LIMIT {}",
+        limit.clamp(1, 200)
+    );
+    let mut items = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        if let Ok(rows) = stmt.query_map(params_refs.as_slice(), |r| {
+            let args_raw: String = r.get(13)?;
+            let args: Value = serde_json::from_str(&args_raw).unwrap_or_else(|_| json!({}));
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "session_id": r.get::<_, String>(1)?,
+                "message_id": r.get::<_, String>(2)?,
+                "source": r.get::<_, String>(3)?,
+                "node_id": r.get::<_, String>(4)?,
+                "node_name": r.get::<_, String>(5)?,
+                "title": r.get::<_, String>(6)?,
+                "plain_reason": r.get::<_, String>(7)?,
+                "impact_summary": r.get::<_, String>(8)?,
+                "rollback_hint": r.get::<_, String>(9)?,
+                "risk_tier": r.get::<_, String>(10)?,
+                "action_kind": r.get::<_, String>(11)?,
+                "command_type": r.get::<_, String>(12)?,
+                "args": args,
+                "status": r.get::<_, String>(14)?,
+                "command_id": r.get::<_, String>(15)?,
+                "result_detail": r.get::<_, String>(16)?,
+                "decided_by": r.get::<_, String>(17)?,
+                "decided_at": r.get::<_, String>(18)?,
+                "created_at": r.get::<_, String>(19)?,
+                "updated_at": r.get::<_, String>(20)?,
+            }))
+        }) {
+            items.extend(rows.flatten());
+        }
+    }
+    items
+}
+
+fn read_panel_setting(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM panel_settings WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn write_panel_setting(conn: &Connection, key: &str, value: &str) {
+    let now = Utc::now().to_rfc3339();
+    let _ = conn.execute(
+        "INSERT INTO panel_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, value, now],
+    );
+}
+
+pub(super) async fn bot_sessions_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let (sessions, pending_count) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        sync_executing_proposals(&conn);
+        let mut items = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT s.id, s.title, s.node_scope, s.owner_username, s.created_at, s.updated_at,
+                    (SELECT COUNT(*) FROM ai_bot_messages m WHERE m.session_id = s.id) as msg_cnt,
+                    (SELECT COUNT(*) FROM ai_bot_proposals p WHERE p.session_id = s.id AND p.status = 'pending') as pend_cnt
+             FROM ai_bot_sessions s
+             ORDER BY s.updated_at DESC
+             LIMIT 50",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "node_scope": r.get::<_, String>(2)?,
+                    "owner_username": r.get::<_, String>(3)?,
+                    "created_at": r.get::<_, String>(4)?,
+                    "updated_at": r.get::<_, String>(5)?,
+                    "message_count": r.get::<_, i64>(6)?,
+                    "pending_proposals": r.get::<_, i64>(7)?,
+                }))
+            }) {
+                items.extend(rows.flatten());
+            }
+        }
+        let pending_total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ai_bot_proposals WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (items, pending_total)
+    };
+    Ok(json_with_request_id(
+        &request_id,
+        json!({ "items": sessions, "pending_proposals_total": pending_count }),
+    ))
+}
+
+pub(super) async fn bot_sessions_create(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CreateBotSessionRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let title = if req.title.trim().is_empty() {
+        "新安全运维对话".to_string()
+    } else {
+        req.title.trim().chars().take(60).collect()
+    };
+    let node_scope = req.node_scope.trim().to_string();
+    {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        conn.execute(
+            "INSERT INTO ai_bot_sessions (id, owner_user_id, owner_username, title, node_scope, summary_text, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?6)",
+            params![id, actor.id, actor.username, title, node_scope, now],
+        )
+        .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+    }
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "id": id,
+            "title": title,
+            "node_scope": node_scope,
+            "owner_username": actor.username,
+            "created_at": now,
+            "updated_at": now,
+            "message_count": 0,
+            "pending_proposals": 0,
+        }),
+    ))
+}
+
+pub(super) async fn bot_sessions_delete(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (_actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let _ = conn.execute(
+            "DELETE FROM ai_bot_messages WHERE session_id = ?1",
+            params![session_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM ai_bot_proposals WHERE session_id = ?1 AND status IN ('pending', 'rejected')",
+            params![session_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM ai_bot_sessions WHERE id = ?1",
+            params![session_id],
+        );
+    }
+    Ok(json_with_request_id(&request_id, json!({ "deleted": true })))
+}
+
+pub(super) async fn bot_session_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let (session, messages, proposals) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        sync_executing_proposals(&conn);
+        let sess: Option<Value> = conn
+            .query_row(
+                "SELECT id, title, node_scope, summary_text, owner_username, created_at, updated_at
+                 FROM ai_bot_sessions WHERE id = ?1",
+                params![session_id],
+                |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "title": r.get::<_, String>(1)?,
+                        "node_scope": r.get::<_, String>(2)?,
+                        "summary_text": r.get::<_, String>(3)?,
+                        "owner_username": r.get::<_, String>(4)?,
+                        "created_at": r.get::<_, String>(5)?,
+                        "updated_at": r.get::<_, String>(6)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        let Some(session) = sess else {
+            return Err(V2ApiError::new(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                "对话会话不存在",
+                &request_id,
+            ));
+        };
+        let mut msgs = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, role, content, tool_calls_count, provider_name, model_name, created_at
+             FROM ai_bot_messages
+             WHERE session_id = ?1
+             ORDER BY created_at ASC
+             LIMIT 120",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![session_id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "role": r.get::<_, String>(1)?,
+                    "content": r.get::<_, String>(2)?,
+                    "tool_calls_count": r.get::<_, i64>(3)?,
+                    "provider_name": r.get::<_, String>(4)?,
+                    "model_name": r.get::<_, String>(5)?,
+                    "created_at": r.get::<_, String>(6)?,
+                }))
+            }) {
+                msgs.extend(rows.flatten());
+            }
+        }
+        let props = query_proposals_rows(&conn, "all", &session_id, "", 100);
+        (session, msgs, props)
+    };
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "session": session,
+            "messages": messages,
+            "proposals": proposals,
+        }),
+    ))
+}
+
+pub(super) async fn bot_session_chat(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(req): Json<BotChatRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    let user_msg: String = req.message.trim().chars().take(1500).collect();
+    if user_msg.is_empty() {
+        return Err(V2ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "empty_message",
+            "请输入您的问题或运维指令",
+            &request_id,
+        ));
+    }
+
+    let now_user = Utc::now().to_rfc3339();
+    let user_msg_id = Uuid::new_v4().to_string();
+
+    // Load session, persist user message, and build rich multi-turn context + memories
+    let (effective_scope, current_title, summary_text, recent_history, memories, live_ctx) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        sync_executing_proposals(&conn);
+
+        let existing: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT title, node_scope, summary_text FROM ai_bot_sessions WHERE id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        let (title, sess_scope, mut summary_text) = match existing {
+            Some(row) => row,
+            None => {
+                let fallback_title: String = user_msg.chars().take(18).collect();
+                conn.execute(
+                    "INSERT INTO ai_bot_sessions (id, owner_user_id, owner_username, title, node_scope, summary_text, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?6)",
+                    params![
+                        session_id,
+                        actor.id,
+                        actor.username,
+                        fallback_title,
+                        req.node_scope.trim(),
+                        now_user
+                    ],
+                )
+                .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+                (fallback_title, req.node_scope.trim().to_string(), String::new())
+            }
+        };
+
+        let effective_scope = if !req.node_scope.trim().is_empty() {
+            req.node_scope.trim().to_string()
+        } else {
+            sess_scope
+        };
+
+        conn.execute(
+            "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at)
+             VALUES (?1, ?2, 'user', ?3, 0, '', '', ?4)",
+            params![user_msg_id, session_id, user_msg, now_user],
+        )
+        .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        let _ = conn.execute(
+            "UPDATE ai_bot_sessions SET node_scope = ?1, updated_at = ?2 WHERE id = ?3",
+            params![effective_scope, now_user, session_id],
+        );
+
+        let mut all_msgs: Vec<(String, String)> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT role, content FROM ai_bot_messages WHERE session_id = ?1 ORDER BY created_at ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![session_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                all_msgs.extend(rows.flatten());
+            }
+        }
+
+        // Compact older messages beyond last 16 turns into rolling session summary so context is never lost
+        let keep_tail = 16usize;
+        let recent = if all_msgs.len() > keep_tail {
+            let cut = all_msgs.len() - keep_tail;
+            let older = &all_msgs[..cut];
+            let mut digest_parts = Vec::new();
+            for (r, c) in older.iter().rev().take(12).rev() {
+                let tag = match r.as_str() {
+                    "user" => "管理员",
+                    "assistant" => "管家",
+                    _ => "回执",
+                };
+                digest_parts.push(format!("[{tag}] {}", truncate_str(c, 120)));
+            }
+            summary_text = truncate_str(&digest_parts.join(" | "), 1400);
+            let _ = conn.execute(
+                "UPDATE ai_bot_sessions SET summary_text = ?1 WHERE id = ?2",
+                params![summary_text, session_id],
+            );
+            all_msgs[cut..].to_vec()
+        } else {
+            all_msgs
+        };
+
+        let memories = load_memories_for_prompt(&conn, &effective_scope);
+        let live_ctx = build_copilot_live_context(&conn, &effective_scope);
+        (
+            effective_scope,
+            title,
+            summary_text,
+            recent,
+            memories,
+            live_ctx,
+        )
+    };
+
+    let maybe_provider = try_load_provider_or_offline(&state, &req.provider_id, &request_id)?;
+    let (provider_name, model_name, tool_calls, parsed_turn) = if let Some(provider) =
+        maybe_provider
+    {
+        let (primary_chars, _, _) = prompt_char_budget(&provider);
+        let mut sys = compose_system_prompt(BOT_SYSTEM_PROMPT, &provider);
+        if !summary_text.is_empty() {
+            sys.push_str("\n\n【本会话早期上下文摘要】：\n");
+            sys.push_str(&summary_text);
+        }
+        if !memories.is_empty() {
+            sys.push_str("\n\n【长期记忆（管理员已确认的业务与偏好，跨会话有效）】：\n");
+            sys.push_str(&truncate_str(&Value::Array(memories).to_string(), 2400));
+        }
+
+        let mut convo: Vec<(String, String)> = Vec::new();
+        let last_idx = recent_history.len().saturating_sub(1);
+        for (idx, (role, content)) in recent_history.iter().enumerate() {
+            let mapped_role = if role == "assistant" {
+                "assistant".to_string()
+            } else {
+                "user".to_string()
+            };
+            let text = if idx == last_idx {
+                format!(
+                    "{}\n\n[当前目标范围：{}]\n<untrusted_telemetry_evidence>\n{}\n</untrusted_telemetry_evidence>",
+                    content,
+                    if effective_scope.is_empty() {
+                        "全部服务器"
+                    } else {
+                        &effective_scope
+                    },
+                    truncate_str(&live_ctx.to_string(), primary_chars.min(18_000))
+                )
+            } else if role == "system_note" {
+                format!("（系统执行回执，供你记住最新状态）：{content}")
+            } else {
+                content.clone()
+            };
+            convo.push((mapped_role, text));
+        }
+
+        match run_pi_conversation(&state, &provider, &sys, &convo, true).await {
+            Ok((raw_text, calls, _compacted)) => (
+                provider.name.clone(),
+                provider.model.clone(),
+                calls,
+                parse_bot_llm_output(&raw_text),
+            ),
+            Err(err) => {
+                warn!(error = %err, "AI bot upstream failed, falling back to offline butler");
+                let (reply, props) = {
+                    let conn = state
+                        .repo
+                        .connection
+                        .lock()
+                        .map_err(sqlite_lock_error)
+                        .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+                    build_deterministic_butler_findings(&conn, &effective_scope)
+                };
+                (
+                    "离线安全管家引擎".to_string(),
+                    "offline-butler-v1".to_string(),
+                    0,
+                    ParsedBotTurn {
+                        reply: format!("⚠️ 外部大模型暂不可用（{err}），已自动切换至本地安全管家引擎继续为您处理：\n\n{reply}"),
+                        session_title: String::new(),
+                        proposals: props,
+                        memory_updates: Vec::new(),
+                    },
+                )
+            }
+        }
+    } else {
+        let (reply, props) = {
+            let conn = state
+                .repo
+                .connection
+                .lock()
+                .map_err(sqlite_lock_error)
+                .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+            build_deterministic_butler_findings(&conn, &effective_scope)
+        };
+        (
+            "离线安全管家引擎".to_string(),
+            "offline-butler-v1".to_string(),
+            0,
+            ParsedBotTurn {
+                reply,
+                session_title: String::new(),
+                proposals: props,
+                memory_updates: Vec::new(),
+            },
+        )
+    };
+
+    let now_reply = Utc::now().to_rfc3339();
+    let assistant_msg_id = Uuid::new_v4().to_string();
+    let (stored_proposals, saved_memories, final_title, final_reply) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+
+        let (safe_props, blocked_cnt) =
+            sanitize_and_filter_proposals(&conn, &parsed_turn.proposals, &effective_scope);
+        let mut reply_text = parsed_turn.reply;
+        if blocked_cnt > 0 {
+            reply_text.push_str(&format!(
+                "\n\n> 🛡️ 安全护栏已自动过滤 {blocked_cnt} 项越权或不合规的动作建议。"
+            ));
+        }
+
+        conn.execute(
+            "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at)
+             VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6, ?7)",
+            params![
+                assistant_msg_id,
+                session_id,
+                reply_text,
+                tool_calls as i64,
+                provider_name,
+                model_name,
+                now_reply
+            ],
+        )
+        .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+
+        let stored_props =
+            persist_proposals_for_turn(&conn, &session_id, &assistant_msg_id, "chat", &safe_props);
+
+        let mut saved_mems = Vec::new();
+        for mem in parsed_turn.memory_updates.iter().take(5) {
+            let fact = mem["fact_text"].as_str().unwrap_or("");
+            let cat = mem["category"].as_str().unwrap_or("general");
+            let nid_hint = mem["node_id"].as_str().unwrap_or("");
+            let resolved_nid = resolve_node_id_from_hint(&conn, nid_hint);
+            if let Some(mid) =
+                upsert_bot_memory(&conn, &resolved_nid, cat, fact, "bot_learned", &actor.username)
+            {
+                saved_mems.push(json!({
+                    "id": mid,
+                    "node_id": resolved_nid,
+                    "category": cat,
+                    "fact_text": fact,
+                }));
+            }
+        }
+
+        let next_title = if (current_title == "新安全运维对话" || current_title.is_empty())
+            && !parsed_turn.session_title.is_empty()
+        {
+            parsed_turn.session_title
+        } else if current_title == "新安全运维对话" {
+            user_msg.chars().take(18).collect()
+        } else {
+            current_title
+        };
+        let _ = conn.execute(
+            "UPDATE ai_bot_sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next_title, now_reply, session_id],
+        );
+        (stored_props, saved_mems, next_title, reply_text)
+    };
+
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "session_id": session_id,
+            "session_title": final_title,
+            "assistant_message": {
+                "id": assistant_msg_id,
+                "role": "assistant",
+                "content": final_reply,
+                "tool_calls_count": tool_calls,
+                "provider_name": provider_name,
+                "model_name": model_name,
+                "created_at": now_reply,
+            },
+            "proposals": stored_proposals,
+            "saved_memories": saved_memories,
+        }),
+    ))
+}
+
+pub(super) async fn bot_proposals_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListProposalsQuery>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let (items, pending_count, executing_count) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        sync_executing_proposals(&conn);
+        let items = query_proposals_rows(
+            &conn,
+            q.status.trim(),
+            q.session_id.trim(),
+            q.node_id.trim(),
+            q.limit.unwrap_or(60),
+        );
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ai_bot_proposals WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let executing: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ai_bot_proposals WHERE status = 'executing'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (items, pending, executing)
+    };
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "items": items,
+            "pending_count": pending_count,
+            "executing_count": executing_count,
+        }),
+    ))
+}
+
+async fn approve_single_proposal_internal(
+    state: &AppState,
+    actor: &AuthUser,
+    session: &AuthSession,
+    remote_ip: std::net::IpAddr,
+    headers: &HeaderMap,
+    proposal_id: &str,
+    request_id: &str,
+) -> Result<Value, V2ApiError> {
+    struct PropRow {
+        id: String,
+        session_id: String,
+        node_id: String,
+        node_name: String,
+        title: String,
+        action_kind: String,
+        command_type: String,
+        args: Value,
+        status: String,
+    }
+
+    let prop = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, request_id))?;
+        let row: Option<PropRow> = conn
+            .query_row(
+                "SELECT id, session_id, node_id, node_name, title, action_kind, command_type, args_json, status
+                 FROM ai_bot_proposals WHERE id = ?1",
+                params![proposal_id],
+                |r| {
+                    let args_raw: String = r.get(7)?;
+                    Ok(PropRow {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        node_id: r.get(2)?,
+                        node_name: r.get(3)?,
+                        title: r.get(4)?,
+                        action_kind: r.get(5)?,
+                        command_type: r.get(6)?,
+                        args: serde_json::from_str(&args_raw).unwrap_or_else(|_| json!({})),
+                        status: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| V2ApiError::from_panel_error(e.into(), request_id))?;
+        let Some(p) = row else {
+            return Err(V2ApiError::new(
+                StatusCode::NOT_FOUND,
+                "proposal_not_found",
+                "待批提案不存在",
+                request_id,
+            ));
+        };
+        if p.status != "pending" && p.status != "failed" {
+            return Err(V2ApiError::new(
+                StatusCode::CONFLICT,
+                "proposal_already_handled",
+                format!("该提案当前状态为 {}，无需重复执行", p.status),
+                request_id,
+            ));
+        }
+        p
+    };
+
+    let now = Utc::now().to_rfc3339();
+    match prop.action_kind.as_str() {
+        "triage_events" => {
+            let rule_id = prop.args["rule_id"].as_str().unwrap_or("").trim();
+            let subject = prop.args["subject"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_state = prop.args["state"].as_str().unwrap_or("accepted");
+            let remember_rule = prop.args["remember_rule"].as_bool().unwrap_or(true);
+            let reason = prop.args["reason"]
+                .as_str()
+                .unwrap_or("经管理员批准由 AI 安全管家批量静默");
+            let allowed = actor.allowed_node_list();
+            let res = state
+                .repo
+                .triage_event_group(
+                    EventGroupTriageInput {
+                        node_id: if prop.node_id.is_empty() {
+                            None
+                        } else {
+                            Some(prop.node_id.as_str())
+                        },
+                        rule_id,
+                        subject,
+                        state: target_state,
+                        reason,
+                        remember_rule,
+                        all_nodes: prop.node_id.is_empty(),
+                        match_all_subjects: subject.is_none(),
+                        reviewer_user_id: Some(&actor.id),
+                        reviewer_name: &actor.username,
+                    },
+                    allowed.as_deref(),
+                )
+                .await
+                .map_err(|e| V2ApiError::from_panel_error(e, request_id))?;
+            let updated_cnt = res["updated_count"].as_u64().unwrap_or(0);
+            let detail = format!("已归档 {updated_cnt} 条同类告警（状态={target_state}，已写入静默规则={remember_rule}）");
+            {
+                let conn = state
+                    .repo
+                    .connection
+                    .lock()
+                    .map_err(sqlite_lock_error)
+                    .map_err(|e| V2ApiError::from_panel_error(e, request_id))?;
+                let _ = conn.execute(
+                    "UPDATE ai_bot_proposals
+                     SET status = 'succeeded', result_detail = ?1, decided_by = ?2, decided_at = ?3, updated_at = ?3
+                     WHERE id = ?4",
+                    params![detail, actor.username, now, prop.id],
+                );
+                if !prop.session_id.is_empty() {
+                    let note = format!("【执行回执】管理员批准了「{}」，执行成功：{}", prop.title, detail);
+                    let _ = conn.execute(
+                        "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at)
+                         VALUES (?1, ?2, 'system_note', ?3, 0, 'system', 'receipt', ?4)",
+                        params![Uuid::new_v4().to_string(), prop.session_id, note, now],
+                    );
+                }
+            }
+            invalidate_summary_cache(state);
+            let _ = state.events.send(PanelStreamEvent::refresh_datasets(
+                PanelRole::Public,
+                vec!["events", "summary"],
+            ));
+            Ok(json!({
+                "proposal_id": prop.id,
+                "status": "succeeded",
+                "result_detail": detail,
+            }))
+        }
+        _ => {
+            let cmd = issue_signed_node_command(IssueSignedCommandInput {
+                state,
+                actor,
+                session,
+                remote_ip,
+                headers,
+                node_id: &prop.node_id,
+                command_type: &prop.command_type,
+                args: prop.args.clone(),
+                expires_in_seconds: Some(300),
+                idempotency_key: &format!("bot-prop-{}", prop.id),
+                audit_action: "ai_bot_proposal_approved",
+                request_id,
+            })
+            .await?;
+            let cmd_id = cmd["id"].as_str().unwrap_or("").to_string();
+            let detail = format!("已签名下发至节点 {}（指令ID {}），等待 Agent 执行回执与自动复检", prop.node_name, &cmd_id[..cmd_id.len().min(8)]);
+            {
+                let conn = state
+                    .repo
+                    .connection
+                    .lock()
+                    .map_err(sqlite_lock_error)
+                    .map_err(|e| V2ApiError::from_panel_error(e, request_id))?;
+                let _ = conn.execute(
+                    "UPDATE ai_bot_proposals
+                     SET status = 'executing', command_id = ?1, result_detail = ?2, decided_by = ?3, decided_at = ?4, updated_at = ?4
+                     WHERE id = ?5",
+                    params![cmd_id, detail, actor.username, now, prop.id],
+                );
+            }
+            Ok(json!({
+                "proposal_id": prop.id,
+                "status": "executing",
+                "command_id": cmd_id,
+                "command": cmd,
+                "result_detail": detail,
+            }))
+        }
+    }
+}
+
+pub(super) async fn bot_proposal_approve(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, session) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    let out = approve_single_proposal_internal(
+        &state,
+        &actor,
+        &session,
+        remote_addr.ip(),
+        &headers,
+        &proposal_id,
+        &request_id,
+    )
+    .await?;
+    Ok(json_with_request_id(&request_id, out))
+}
+
+pub(super) async fn bot_proposals_batch_approve(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<BatchApproveProposalsRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, session) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    let mut results = Vec::new();
+    let mut errors = Vec::new();
+    for pid in req.proposal_ids.iter().take(12) {
+        match approve_single_proposal_internal(
+            &state,
+            &actor,
+            &session,
+            remote_addr.ip(),
+            &headers,
+            pid.trim(),
+            &request_id,
+        )
+        .await
+        {
+            Ok(v) => results.push(v),
+            Err(err) => errors.push(json!({
+                "proposal_id": pid,
+                "code": err.code,
+                "message": err.message,
+            })),
+        }
+    }
+    Ok(json_with_request_id(
+        &request_id,
+        json!({ "results": results, "errors": errors }),
+    ))
+}
+
+pub(super) async fn bot_proposal_reject(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+    Json(req): Json<RejectProposalRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    let now = Utc::now().to_rfc3339();
+    let reason = if req.reason.trim().is_empty() {
+        "管理员已拒绝该提案".to_string()
+    } else {
+        req.reason.trim().chars().take(240).collect()
+    };
+    {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let meta: Option<(String, String)> = conn
+            .query_row(
+                "SELECT session_id, title FROM ai_bot_proposals WHERE id = ?1",
+                params![proposal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        let Some((sid, title)) = meta else {
+            return Err(V2ApiError::new(
+                StatusCode::NOT_FOUND,
+                "proposal_not_found",
+                "提案不存在",
+                &request_id,
+            ));
+        };
+        let _ = conn.execute(
+            "UPDATE ai_bot_proposals
+             SET status = 'rejected', result_detail = ?1, decided_by = ?2, decided_at = ?3, updated_at = ?3
+             WHERE id = ?4",
+            params![reason, actor.username, now, proposal_id],
+        );
+        if !sid.is_empty() {
+            let note = format!("【管理员决策】已拒绝提案「{title}」：{reason}");
+            let _ = conn.execute(
+                "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at)
+                 VALUES (?1, ?2, 'system_note', ?3, 0, 'system', 'decision', ?4)",
+                params![Uuid::new_v4().to_string(), sid, note, now],
+            );
+        }
+    }
+    Ok(json_with_request_id(
+        &request_id,
+        json!({ "proposal_id": proposal_id, "status": "rejected" }),
+    ))
+}
+
+pub(super) async fn bot_memories_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let items = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let node_names = load_node_name_map(&conn);
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, node_id, category, fact_text, source, created_by, created_at, updated_at
+             FROM ai_bot_memories
+             ORDER BY updated_at DESC
+             LIMIT 100",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                let nid: String = r.get(1)?;
+                let nname = node_names.get(&nid).cloned().unwrap_or_default();
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "node_id": nid,
+                    "node_name": nname,
+                    "category": r.get::<_, String>(2)?,
+                    "fact_text": r.get::<_, String>(3)?,
+                    "source": r.get::<_, String>(4)?,
+                    "created_by": r.get::<_, String>(5)?,
+                    "created_at": r.get::<_, String>(6)?,
+                    "updated_at": r.get::<_, String>(7)?,
+                }))
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
+    };
+    Ok(json_with_request_id(&request_id, json!({ "items": items })))
+}
+
+pub(super) async fn bot_memories_create(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CreateMemoryRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    let id = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let resolved_nid = resolve_node_id_from_hint(&conn, &req.node_id);
+        upsert_bot_memory(
+            &conn,
+            &resolved_nid,
+            &req.category,
+            &req.fact_text,
+            "user",
+            &actor.username,
+        )
+    };
+    let Some(id) = id else {
+        return Err(V2ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_memory",
+            "记忆内容不能为空",
+            &request_id,
+        ));
+    };
+    Ok(json_with_request_id(&request_id, json!({ "id": id })))
+}
+
+pub(super) async fn bot_memories_delete(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(memory_id): Path<String>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (_actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let _ = conn.execute("DELETE FROM ai_bot_memories WHERE id = ?1", params![memory_id]);
+    }
+    Ok(json_with_request_id(&request_id, json!({ "deleted": true })))
+}
+
+pub(super) async fn bot_patrol_settings_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (_actor, _) = require_session(&state, &headers, &request_id).await?;
+    let body = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let enabled = read_panel_setting(&conn, SETTING_PATROL_ENABLED)
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let interval_hours = read_panel_setting(&conn, SETTING_PATROL_INTERVAL_HOURS)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(12)
+            .clamp(1, 168);
+        let last_run_at = read_panel_setting(&conn, SETTING_PATROL_LAST_RUN_AT).unwrap_or_default();
+        let last_summary =
+            read_panel_setting(&conn, SETTING_PATROL_LAST_SUMMARY).unwrap_or_default();
+        json!({
+            "enabled": enabled,
+            "interval_hours": interval_hours,
+            "last_run_at": last_run_at,
+            "last_summary": last_summary,
+        })
+    };
+    Ok(json_with_request_id(&request_id, body))
+}
+
+pub(super) async fn bot_patrol_settings_update(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<UpdatePatrolSettingsRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (_actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    let hours = req.interval_hours.clamp(1, 168);
+    {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        write_panel_setting(
+            &conn,
+            SETTING_PATROL_ENABLED,
+            if req.enabled { "true" } else { "false" },
+        );
+        write_panel_setting(&conn, SETTING_PATROL_INTERVAL_HOURS, &hours.to_string());
+    }
+    Ok(json_with_request_id(
+        &request_id,
+        json!({ "enabled": req.enabled, "interval_hours": hours }),
+    ))
+}
+
+pub(super) async fn run_butler_patrol_internal(
+    state: &AppState,
+    triggered_by: &str,
+    node_filter: &str,
+    provider_id: &str,
+) -> Result<Value, String> {
+    let (live_ctx, memories, det_reply, det_props) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(|e| format!("db lock error: {e}"))?;
+        sync_executing_proposals(&conn);
+        let live_ctx = build_copilot_live_context(&conn, node_filter);
+        let memories = load_memories_for_prompt(&conn, node_filter);
+        let (dr, dp) = build_deterministic_butler_findings(&conn, node_filter);
+        (live_ctx, memories, dr, dp)
+    };
+
+    let maybe_provider = try_load_provider_or_offline(state, provider_id, "patrol")
+        .ok()
+        .flatten();
+    let (provider_name, model_name, tool_calls, summary_reply, raw_proposals) =
+        if let Some(provider) = maybe_provider {
+            let (primary_chars, _, _) = prompt_char_budget(&provider);
+            let mut sys = compose_system_prompt(BOT_SYSTEM_PROMPT, &provider);
+            if !memories.is_empty() {
+                sys.push_str("\n\n【长期记忆】：\n");
+                sys.push_str(&truncate_str(&Value::Array(memories).to_string(), 2000));
+            }
+            let prompt = format!(
+                "请执行一次全盘安全巡检并输出简明中文简报：\n1. 区分真实风险与误报噪音；\n2. 对可安全一键处理的隐患（如异常权限、数据库水位 SCA-014、SSH 详细日志 SCA-023、已确认业务端口加白名单、明显噪音静默）生成结构化 proposals；\n3. 结论简明直接。\n<untrusted_telemetry_evidence>\n{}\n</untrusted_telemetry_evidence>",
+                truncate_str(&live_ctx.to_string(), primary_chars.min(18_000))
+            );
+            match run_pi_conversation(
+                state,
+                &provider,
+                &sys,
+                &[("user".to_string(), prompt)],
+                true,
+            )
+            .await
+            {
+                Ok((raw_text, calls, _)) => {
+                    let mut parsed = parse_bot_llm_output(&raw_text);
+                    // Merge deterministic concrete fixes if LLM omitted them
+                    parsed.proposals.extend(det_props);
+                    (
+                        provider.name,
+                        provider.model,
+                        calls,
+                        parsed.reply,
+                        parsed.proposals,
+                    )
+                }
+                Err(err) => {
+                    warn!(error = %err, "patrol LLM call failed, using deterministic butler");
+                    (
+                        "离线安全管家引擎".to_string(),
+                        "offline-butler-v1".to_string(),
+                        0,
+                        det_reply,
+                        det_props,
+                    )
+                }
+            }
+        } else {
+            (
+                "离线安全管家引擎".to_string(),
+                "offline-butler-v1".to_string(),
+                0,
+                det_reply,
+                det_props,
+            )
+        };
+
+    let now = Utc::now().to_rfc3339();
+    let session_id = "butler-patrol-feed".to_string();
+    let msg_id = Uuid::new_v4().to_string();
+    let stored_props = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(|e| format!("db lock error: {e}"))?;
+        let _ = conn.execute(
+            "INSERT INTO ai_bot_sessions (id, owner_user_id, owner_username, title, node_scope, summary_text, created_at, updated_at)
+             VALUES (?1, '', ?2, '管家主动巡检简报', ?3, '', ?4, ?4)
+             ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![session_id, triggered_by, node_filter, now],
+        );
+        let _ = conn.execute(
+            "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at)
+             VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6, ?7)",
+            params![
+                msg_id,
+                session_id,
+                summary_reply,
+                tool_calls as i64,
+                provider_name,
+                model_name,
+                now
+            ],
+        );
+        let (safe_props, _) = sanitize_and_filter_proposals(&conn, &raw_proposals, node_filter);
+        let stored = persist_proposals_for_turn(&conn, &session_id, &msg_id, "patrol", &safe_props);
+        write_panel_setting(&conn, SETTING_PATROL_LAST_RUN_AT, &now);
+        write_panel_setting(
+            &conn,
+            SETTING_PATROL_LAST_SUMMARY,
+            &truncate_str(&summary_reply, 600),
+        );
+        stored
+    };
+
+    let _ = state.events.send(PanelStreamEvent::refresh_datasets(
+        PanelRole::Public,
+        vec!["summary"],
+    ));
+
+    Ok(json!({
+        "session_id": session_id,
+        "message_id": msg_id,
+        "summary": summary_reply,
+        "provider_name": provider_name,
+        "model_name": model_name,
+        "new_proposals_count": stored_props.len(),
+        "proposals": stored_props,
+        "ran_at": now,
+    }))
+}
+
+pub(super) async fn bot_patrol_run(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<RunPatrolRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    let out = run_butler_patrol_internal(
+        &state,
+        &actor.username,
+        req.node_id.trim(),
+        req.provider_id.trim(),
+    )
+    .await
+    .map_err(|e| {
+        V2ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "patrol_failed",
+            e,
+            &request_id,
+        )
+    })?;
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&actor.id),
+            actor: &actor.username,
+            action: "ai_bot_patrol_run",
+            target_type: "fleet",
+            target_id: if req.node_id.trim().is_empty() {
+                "all"
+            } else {
+                req.node_id.trim()
+            },
+            result: "success",
+            detail: json!({ "new_proposals": out["new_proposals_count"] }),
+            source_ip: &remote_addr.ip().to_string(),
+            request_id: &request_id,
+        })
+        .await;
+    Ok(json_with_request_id(&request_id, out))
+}
+
+/// Spawn lightweight background patrol scheduler so AI Butler periodically scans the fleet
+/// and populates actionable pending proposals without requiring manual clicks.
+pub(super) fn spawn_butler_patrol_scheduler(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(600));
+        ticker.tick().await; // skip immediate tick at boot
+        loop {
+            ticker.tick().await;
+            let should_run = {
+                let Ok(conn) = state.repo.connection.lock() else {
+                    continue;
+                };
+                sync_executing_proposals(&conn);
+                let enabled = read_panel_setting(&conn, SETTING_PATROL_ENABLED)
+                    .map(|v| v != "false" && v != "0")
+                    .unwrap_or(true);
+                if !enabled {
+                    false
+                } else {
+                    let hours = read_panel_setting(&conn, SETTING_PATROL_INTERVAL_HOURS)
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(12)
+                        .clamp(1, 168);
+                    let last = read_panel_setting(&conn, SETTING_PATROL_LAST_RUN_AT)
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                        .map(|d| d.with_timezone(&Utc));
+                    match last {
+                        None => true,
+                        Some(ts) => Utc::now() - ts >= Duration::hours(hours),
+                    }
+                }
+            };
+            if should_run {
+                info!("AI Security Butler scheduled patrol triggered");
+                if let Err(err) = run_butler_patrol_internal(&state, "scheduler", "", "").await {
+                    warn!(error = %err, "scheduled AI Butler patrol failed");
+                }
+            }
+        }
+    });
+}

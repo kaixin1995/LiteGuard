@@ -5117,3 +5117,157 @@ async fn at_v052_posture_auto_recovery_on_heartbeat() {
     assert!(remaining.contains(&"MESH-002::::5700".to_string()));
     assert!(remaining.contains(&"KEY-001:/var/www/.env".to_string()));
 }
+
+#[tokio::test]
+async fn at_v060_ai_security_bot_sessions_memory_and_l1_l2_approvals() {
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let app = build_router(
+        state.clone(),
+        Path::new("panel/web"),
+        64 * 1024,
+        1024 * 1024,
+    );
+
+    let (_, a_headers, a_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "botadmin",
+            "password": "correct-horse-battery-staple"
+        })),
+    )
+    .await;
+    let cookie = extract_session_cookie(&a_headers);
+    let csrf = a_body["csrf_token"].as_str().unwrap().to_string();
+
+    // Enroll controllable node and verify enroll returns control_public_key_hex
+    let (_, _, enr) = send_req(
+        &app,
+        "POST",
+        "/api/v2/enrollments",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "label": "dmit-bot" })),
+    )
+    .await;
+    let tok = enr["enrollment_token"].as_str().unwrap().to_string();
+    let (st_enr, _, enrolled) = send_req(
+        &app,
+        "POST",
+        "/api/v2/agent/enroll",
+        None,
+        None,
+        Some(json!({
+            "enrollment_token": tok,
+            "hostname": "dmit-bot",
+            "agent_version": "0.6.0",
+            "capabilities": {
+                "remote_control_enabled": true,
+                "host_control": {
+                    "permissions": { "checked_count": 18, "issue_count": 1, "issues": [] },
+                    "cmd_guard": { "enabled": false }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_enr, StatusCode::OK);
+    let node_id = enrolled["node_id"].as_str().unwrap().to_string();
+    assert_eq!(enrolled["control_public_key_hex"].as_str().unwrap().len(), 64);
+
+    // Seed SCA-008 failure for port 5029 + save long-term Bot memory for 5029
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO check_results (id, node_id, check_id, title, category, severity, status, evidence_summary, rationale, remediation, business_impact, verification, rule_version, applicable_distros, checked_at, received_at)
+             VALUES ('c1', ?1, 'SCA-008', '公网监听端口', 'network', 'medium', 'fail', '发现未在 allowlist.listening_ports 中的公网绑定端口: 5029', '', '', '', '', '1', 'linux', ?2, ?2)",
+            rusqlite::params![node_id, now],
+        )
+        .unwrap();
+    }
+
+    let (st_mem, _, mem_created) = send_req(
+        &app,
+        "POST",
+        "/api/v2/ai/bot/memories",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "node_id": node_id,
+            "category": "business_port",
+            "fact_text": "dmit-bot 的 5029 端口是我自用的 AI 服务"
+        })),
+    )
+    .await;
+    assert_eq!(st_mem, StatusCode::OK);
+    assert!(!mem_created["id"].as_str().unwrap().is_empty());
+
+    // Create persistent Bot session and chat (offline fallback uses live telemetry + memory)
+    let (st_sess, _, sess) = send_req(
+        &app,
+        "POST",
+        "/api/v2/ai/bot/sessions",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "title": "dmit 巡检", "node_scope": node_id })),
+    )
+    .await;
+    assert_eq!(st_sess, StatusCode::OK);
+    let sid = sess["id"].as_str().unwrap().to_string();
+
+    let (st_chat, _, chat_res) = send_req(
+        &app,
+        "POST",
+        &format!("/api/v2/ai/bot/sessions/{sid}/chat"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "message": "帮我全面检查一下 dmit-bot 并给出可一键执行的提案" })),
+    )
+    .await;
+    assert_eq!(st_chat, StatusCode::OK);
+    let proposals = chat_res["proposals"].as_array().unwrap();
+    assert!(
+        proposals.iter().any(|p| p["args"]["action"] == "allowlist_add_port" && p["args"]["port"] == 5029),
+        "expected bot to propose allowlist_add_port 5029 from memory + SCA-008, got {proposals:?}"
+    );
+    let allow_prop = proposals
+        .iter()
+        .find(|p| p["args"]["action"] == "allowlist_add_port")
+        .unwrap();
+    assert_eq!(allow_prop["risk_tier"], "L1");
+    let prop_id = allow_prop["id"].as_str().unwrap().to_string();
+
+    // L1 proposal approves in 1 click WITHOUT needing TOTP/reauth!
+    let (st_app, _, app_res) = send_req(
+        &app,
+        "POST",
+        &format!("/api/v2/ai/bot/proposals/{prop_id}/approve"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_app, StatusCode::OK);
+    assert_eq!(app_res["status"], "executing");
+    assert!(!app_res["command_id"].as_str().unwrap().is_empty());
+
+    // Verify conversation history persisted across requests
+    let (st_hist, _, hist) = send_req(
+        &app,
+        "GET",
+        &format!("/api/v2/ai/bot/sessions/{sid}/messages"),
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_hist, StatusCode::OK);
+    assert!(hist["messages"].as_array().unwrap().len() >= 2);
+}
