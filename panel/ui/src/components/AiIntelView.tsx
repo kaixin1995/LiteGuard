@@ -420,71 +420,61 @@ export function AiIntelView({
   }
 
   return (
-    <div className="lg-stack">
-      {tab !== "butler" && (
-        <div className="lg-notice">
-          <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-            <Sparkles size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <strong>{text(language, "安全诊断（支持离线） · 威胁情报 · 组网隔离", "Security Advisor (Offline & AI), Threat Intel & Mesh Defense")}</strong>
-              <div style={{ fontSize: 12.5, marginTop: 4 }}>
-                {text(
-                  language,
-                  "内置离线引擎无需外部 API 即可汇总节点健康、未处理风险与处置建议；如需接入外部大模型，可在「系统设置 -> 大模型接入」手动配置。",
-                  "Built-in offline engine summarizes fleet posture and safe actions with zero API keys. Optionally add external LLMs in Settings -> AI Models.",
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <div className="lg-filter-bar" style={{ justifyContent: "space-between" }}>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+    <div className="lg-ai-page">
+      <div className="lg-ai-tabbar">
+        <div className="lg-ai-tab-strip" role="tablist">
           <button
             type="button"
-            className={`lg-btn ${tab === "butler" ? "primary" : ""}`}
+            role="tab"
+            aria-selected={tab === "butler"}
+            className={`lg-ai-tab-btn${tab === "butler" ? " active" : ""}`}
             onClick={() => setTab("butler")}
           >
-            <Bot size={15} /> {text(language, "AI 安全管家 Bot（对话与审批）", "AI Security Bot & Approvals")}
+            <Bot size={15} /> {text(language, "AI 安全管家 Bot", "AI Security Bot")}
           </button>
           <button
             type="button"
-            className={`lg-btn ${tab === "advisor" ? "primary" : ""}`}
+            role="tab"
+            aria-selected={tab === "advisor"}
+            className={`lg-ai-tab-btn${tab === "advisor" ? " active" : ""}`}
             onClick={() => setTab("advisor")}
           >
             <Sparkles size={15} /> {text(language, "策略顾问与历史研判", "Advisor & History")}
           </button>
           <button
             type="button"
-            className={`lg-btn ${tab === "intel" ? "primary" : ""}`}
+            role="tab"
+            aria-selected={tab === "intel"}
+            className={`lg-ai-tab-btn${tab === "intel" ? " active" : ""}`}
             onClick={() => setTab("intel")}
           >
             <Database size={15} /> {text(language, "CrowdSec 与威胁情报", "CrowdSec & Threat Intel")}
           </button>
           <button
             type="button"
-            className={`lg-btn ${tab === "tailscale" ? "primary" : ""}`}
+            role="tab"
+            aria-selected={tab === "tailscale"}
+            className={`lg-ai-tab-btn${tab === "tailscale" ? " active" : ""}`}
             onClick={() => setTab("tailscale")}
           >
             <Waypoints size={15} /> {text(language, "Tailscale 防连锁 & 防失联底线", "Tailscale & Anti-Lockout")}
           </button>
         </div>
         <button type="button" className="lg-btn sm" onClick={() => void loadAll()} disabled={loading}>
-          <RefreshCw size={13} /> {text(language, "刷新", "Refresh")}
+          <RefreshCw size={13} className={loading ? "lg-spin" : undefined} /> {text(language, "刷新", "Refresh")}
         </button>
       </div>
 
       {busyMsg && (
-        <div className="lg-notice">
+        <div className="lg-notice" style={{ flexShrink: 0 }}>
           <Activity size={14} style={{ marginRight: 6 }} />
           {busyMsg}
         </div>
       )}
-      {error && <div className="lg-notice danger">{error}</div>}
-      {notice && <div className="lg-notice success">{notice}</div>}
+      {error && <div className="lg-notice danger" style={{ flexShrink: 0 }}>{error}</div>}
+      {notice && <div className="lg-notice success" style={{ flexShrink: 0 }}>{notice}</div>}
 
-      {tab === "butler" && (
+      {tab === "butler" ? (
         <AiButlerWorkspace
           language={language}
           currentUser={currentUser}
@@ -492,7 +482,24 @@ export function AiIntelView({
           defaultNodeId={selectedNode}
           onDataChanged={() => void loadAll()}
         />
-      )}
+      ) : (
+        <div className="lg-ai-tab-panel">
+          <div className="lg-stack">
+            <div className="lg-notice">
+              <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                <Sparkles size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <strong>{text(language, "安全诊断（支持离线） · 威胁情报 · 组网隔离", "Security Advisor (Offline & AI), Threat Intel & Mesh Defense")}</strong>
+                  <div style={{ fontSize: 12.5, marginTop: 4 }}>
+                    {text(
+                      language,
+                      "内置离线引擎无需外部 API 即可汇总节点健康、未处理风险与处置建议；如需接入外部大模型，可在「系统设置 -> 大模型接入」手动配置。",
+                      "Built-in offline engine summarizes fleet posture and safe actions with zero API keys. Optionally add external LLMs in Settings -> AI Models.",
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
 
       {tab === "advisor" && (
         <div className="lg-stack">
@@ -1314,6 +1321,9 @@ export function AiIntelView({
                 </pre>
               </div>
             </div>
+          </div>
+        </div>
+      )}
           </div>
         </div>
       )}

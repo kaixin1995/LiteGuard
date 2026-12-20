@@ -25,7 +25,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AiButlerFloatingDrawer } from "@/components/AiButlerBot";
+import { AiButlerFloatingDrawer, AiButlerFloatingLauncher } from "@/components/AiButlerBot";
 import { AiIntelView } from "@/components/AiIntelView";
 import { AccountSecurityModal, InitWizard, LoginGate, UserAdminModal } from "@/components/AuthModals";
 import { text } from "@/components/ConsoleCommon";
@@ -884,7 +884,7 @@ export function PanelApp() {
           </div>
         </header>
 
-        <div className="lg-content-scroll">
+        <div className={`lg-content-scroll${menu === "ai" ? " lg-viewport-locked" : ""}`}>
           <section className="lg-content">
             {emergency.showBanner && (
               <EmergencyBanner
@@ -1049,48 +1049,12 @@ export function PanelApp() {
         />
       )}
 
-      {!botDrawerOpen && (
-        <button
-          type="button"
-          onClick={() => setBotDrawerOpen(true)}
-          aria-label={text(language, "打开 AI 安全管家 Bot", "Open AI Security Bot")}
-          style={{
-            position: "fixed",
-            right: 22,
-            bottom: 22,
-            zIndex: 80,
-            height: 46,
-            padding: "0 16px",
-            borderRadius: 999,
-            border: "none",
-            background: "var(--lg-accent, #2563eb)",
-            color: "#fff",
-            boxShadow: "0 10px 28px rgba(37, 99, 235, 0.38)",
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 8,
-            fontWeight: 600,
-            fontSize: 13.5,
-            cursor: "pointer",
-          }}
-        >
-          <Bot size={18} />
-          <span>{text(language, "AI 安全管家", "AI Bot")}</span>
-          {botPendingCount > 0 && (
-            <span
-              style={{
-                background: "#ef4444",
-                color: "#fff",
-                borderRadius: 999,
-                padding: "1px 7px",
-                fontSize: 11,
-                fontWeight: 700,
-              }}
-            >
-              {botPendingCount}
-            </span>
-          )}
-        </button>
+      {!botDrawerOpen && menu !== "ai" && (
+        <AiButlerFloatingLauncher
+          language={language}
+          pendingCount={botPendingCount}
+          onOpen={() => setBotDrawerOpen(true)}
+        />
       )}
 
       <AiButlerFloatingDrawer
@@ -1100,6 +1064,7 @@ export function PanelApp() {
         currentUser={authUser}
         nodes={nodeOptions}
         selectedNodeId={globalNodeId}
+        pendingCount={botPendingCount}
         onDataChanged={() => {
           setRefreshTick((n) => n + 1);
           void refreshBotBadge();
