@@ -327,6 +327,7 @@ impl Repository {
         if sql.contains("'contain_ip'")
             && sql.contains("'remediate_risk'")
             && sql.contains("'upgrade_agent'")
+            && sql.contains("'inspect_forensics'")
         {
             return Ok(());
         }
@@ -336,7 +337,7 @@ impl Repository {
              CREATE TABLE commands_migrated (
                id TEXT PRIMARY KEY,
                node_id TEXT NOT NULL,
-               command_type TEXT NOT NULL CHECK (command_type IN ('temp_ban_ip', 'contain_ip', 'unban_ip', 'apply_policy', 'run_checks', 'remediate_risk', 'upgrade_agent')),
+               command_type TEXT NOT NULL CHECK (command_type IN ('temp_ban_ip', 'contain_ip', 'unban_ip', 'apply_policy', 'run_checks', 'remediate_risk', 'upgrade_agent', 'inspect_forensics')),
                args_json TEXT NOT NULL,
                state TEXT NOT NULL CHECK (state IN ('queued', 'delivered', 'accepted', 'running', 'succeeded', 'failed', 'rejected', 'expired', 'canceled')),
                idempotency_key TEXT NOT NULL DEFAULT '',
@@ -737,7 +738,9 @@ impl Repository {
                 .or(self.finding_review_value(id).await?)
                 .unwrap_or(Value::Null);
         }
-        redact_panel_value(&mut detail);
+        if should_redact_dataset("findings", role) {
+            redact_panel_value(&mut detail);
+        }
         scope_panel_value(&mut detail, role);
         Ok(detail)
     }
@@ -805,7 +808,9 @@ impl Repository {
                     .await?)
                 .unwrap_or(Value::Null);
         }
-        redact_panel_value(&mut detail);
+        if should_redact_dataset("incidents", role) {
+            redact_panel_value(&mut detail);
+        }
         scope_panel_value(&mut detail, role);
         Ok(detail)
     }

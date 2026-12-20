@@ -1479,15 +1479,15 @@ pub(super) async fn agent_command_result(
         let tx = conn
             .transaction()
             .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
-        let existing: Option<String> = tx
+        let existing: Option<(String, String)> = tx
             .query_row(
-                "SELECT state FROM commands WHERE id = ?1 AND node_id = ?2",
+                "SELECT state, command_type FROM commands WHERE id = ?1 AND node_id = ?2",
                 params![command_id, node_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
-        let Some(existing_state) = existing else {
+        let Some((existing_state, command_type)) = existing else {
             return Err(V2ApiError::new(
                 StatusCode::NOT_FOUND,
                 "command_not_found",
@@ -1501,6 +1501,11 @@ pub(super) async fn agent_command_result(
                 json!({ "ok": true, "ignored": true, "state": existing_state }),
             ));
         }
+        let detail_limit = if command_type == "inspect_forensics" {
+            24_000
+        } else {
+            240
+        };
         tx.execute(
             "UPDATE commands SET state = ?1, updated_at = ?2 WHERE id = ?3 AND state NOT IN ('canceled', 'expired')",
             params![st, now_str, command_id],
@@ -1519,7 +1524,7 @@ pub(super) async fn agent_command_result(
                 command_id,
                 req.attempt.max(1),
                 st,
-                req.detail.trim().chars().take(240).collect::<String>(),
+                req.detail.trim().chars().take(detail_limit).collect::<String>(),
                 req.actual_firewall_state.trim().chars().take(240).collect::<String>(),
                 now_str
             ],
@@ -1536,4 +1541,310 @@ pub(super) async fn agent_command_result(
     ));
 
     Ok(json_with_request_id(&request_id, json!({ "ok": true })))
+}
+
+/// Dispatch a constrained, Ed25519-signed read-only `inspect_forensics` command to an online
+/// node and await its structured receipt for AI root-cause investigation.
+pub(crate) async fn dispatch_readonly_forensic_command(
+    state: &AppState,
+    node_ref: &str,
+    args: Value,
+    actor_name: &str,
+    allowed_nodes: Option<&[String]>,
+    timeout_secs: u64,
+) -> Value {
+    let trimmed_ref = node_ref.trim();
+    if trimmed_ref.is_empty() {
+        return json!({
+            "ok": false,
+            "error": "missing_node_id",
+            "detail": "必须提供目标节点的 node_id 或节点名称"
+        });
+    }
+
+    if let Err(err) = validate_remote_command("inspect_forensics", &args, &[], 3600) {
+        return json!({
+            "ok": false,
+            "error": "forensic_validation_failed",
+            "detail": err
+        });
+    }
+
+    struct ForensicTargetNode {
+        node_id: String,
+        node_name: String,
+        remote_enabled: bool,
+        node_status: String,
+        last_seen_at: String,
+    }
+
+    let resolved: Result<Option<ForensicTargetNode>, String> = {
+        match state.repo.connection.lock() {
+            Ok(conn) => conn
+                .query_row(
+                    "SELECT n.node_id,
+                            COALESCE(NULLIF(m.display_name, ''), n.node_name),
+                            COALESCE(m.remote_control_enabled, 0),
+                            COALESCE(m.status, 'active'),
+                            COALESCE(n.last_seen_at, '')
+                     FROM nodes n
+                     LEFT JOIN node_meta m ON m.node_id = n.node_id
+                     WHERE n.node_id = ?1
+                        OR LOWER(n.node_name) = LOWER(?1)
+                        OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+                     LIMIT 1",
+                    params![trimmed_ref],
+                    |r| {
+                        Ok(ForensicTargetNode {
+                            node_id: r.get::<_, String>(0)?,
+                            node_name: r.get::<_, String>(1)?,
+                            remote_enabled: r.get::<_, i64>(2)? != 0,
+                            node_status: r.get::<_, String>(3)?,
+                            last_seen_at: r.get::<_, String>(4)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string()),
+            Err(err) => Err(err.to_string()),
+        }
+    };
+
+    let ForensicTargetNode {
+        node_id,
+        node_name,
+        remote_enabled,
+        node_status,
+        last_seen_at,
+    } = match resolved {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return json!({
+                "ok": false,
+                "error": "node_not_found",
+                "detail": format!("未找到节点: {trimmed_ref}")
+            });
+        }
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "error": "db_error",
+                "detail": err
+            });
+        }
+    };
+
+    if let Some(allowed) = allowed_nodes {
+        if !allowed.iter().any(|n| n == &node_id) {
+            return json!({
+                "ok": false,
+                "error": "forbidden_node_scope",
+                "node_id": node_id,
+                "node_name": node_name,
+                "detail": "当前登录账号无权对目标节点发起现场取证"
+            });
+        }
+    }
+
+    if node_status == "revoked" {
+        return json!({
+            "ok": false,
+            "error": "node_revoked",
+            "node_id": node_id,
+            "node_name": node_name,
+            "detail": "目标节点凭据已吊销，禁止下发取证指令"
+        });
+    }
+    if !remote_enabled {
+        return json!({
+            "ok": false,
+            "error": "remote_control_disabled",
+            "node_id": node_id,
+            "node_name": node_name,
+            "detail": "目标节点处于仅监控模式，尚未开启受控远控，无法实时拉取现场取证"
+        });
+    }
+
+    let now = Utc::now();
+    if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&last_seen_at) {
+        let age_secs = (now - ts.with_timezone(&Utc)).num_seconds();
+        if age_secs > 300 {
+            return json!({
+                "ok": false,
+                "error": "node_offline",
+                "node_id": node_id,
+                "node_name": node_name,
+                "last_seen_at": last_seen_at,
+                "detail": "目标节点当前离线（超过 5 分钟未心跳），无法实时拉取现场取证"
+            });
+        }
+    }
+
+    let (pkcs8, _) = match ensure_control_signing_key(state) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "error": "control_key_error",
+                "detail": err
+            });
+        }
+    };
+
+    let command_id = Uuid::new_v4().to_string();
+    let idempotency_key = command_id.clone();
+    let expires_at = (now + Duration::seconds(60)).to_rfc3339();
+    let now_str = now.to_rfc3339();
+    let args_canonical = canonical_json_string(&args);
+    let sig_hex = match sign_command_ed25519(
+        &pkcs8,
+        &SignedCommandEnvelope {
+            command_id: &command_id,
+            node_id: &node_id,
+            command_type: "inspect_forensics",
+            args_canonical_json: &args_canonical,
+            idempotency_key: &idempotency_key,
+            expires_at_rfc3339: &expires_at,
+        },
+    ) {
+        Ok(sig) => sig,
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "error": "command_sign_error",
+                "detail": err.to_string()
+            });
+        }
+    };
+
+    let actor_label = if actor_name.trim().is_empty() {
+        "ai-butler"
+    } else {
+        actor_name.trim()
+    };
+
+    {
+        let conn = match state.repo.connection.lock() {
+            Ok(c) => c,
+            Err(err) => {
+                return json!({ "ok": false, "error": "db_lock", "detail": err.to_string() });
+            }
+        };
+        let pending_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE node_id = ?1 AND state IN ('queued', 'delivered', 'accepted', 'running')",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if pending_count >= MAX_PENDING_COMMANDS_PER_NODE {
+            return json!({
+                "ok": false,
+                "error": "command_rate_limited",
+                "node_id": node_id,
+                "node_name": node_name,
+                "detail": "节点待处理指令队列已满，请稍后再发起实时取证"
+            });
+        }
+        if let Err(err) = conn.execute(
+            "INSERT INTO commands
+             (id, node_id, command_type, args_json, state, idempotency_key, signature_hex, requested_by, approved_by, expires_at, created_at, updated_at)
+             VALUES (?1, ?2, 'inspect_forensics', ?3, 'queued', ?4, ?5, ?6, ?6, ?7, ?8, ?8)",
+            params![
+                command_id,
+                node_id,
+                args_canonical,
+                idempotency_key,
+                sig_hex,
+                actor_label,
+                expires_at,
+                now_str
+            ],
+        ) {
+            return json!({
+                "ok": false,
+                "error": "command_insert_failed",
+                "detail": err.to_string()
+            });
+        }
+    }
+
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: None,
+            actor: actor_label,
+            action: "ai_forensic_inspect",
+            target_type: "command",
+            target_id: &command_id,
+            result: "queued",
+            detail: json!({
+                "node_id": node_id,
+                "node_name": node_name,
+                "args": args,
+            }),
+            source_ip: "127.0.0.1",
+            request_id: &command_id,
+        })
+        .await;
+
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(timeout_secs.clamp(4, 25));
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let poll_res: Option<(String, String)> = state
+            .repo
+            .connection
+            .lock()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT c.state, COALESCE(r.detail, '')
+                     FROM commands c
+                     LEFT JOIN command_results r ON r.command_id = c.id
+                     WHERE c.id = ?1",
+                    params![command_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+        let Some((st, detail)) = poll_res else {
+            break;
+        };
+        match st.as_str() {
+            "succeeded" => {
+                let parsed = serde_json::from_str::<Value>(&detail)
+                    .unwrap_or_else(|_| json!({ "raw_detail": detail }));
+                return json!({
+                    "ok": true,
+                    "node_id": node_id,
+                    "node_name": node_name,
+                    "command_id": command_id,
+                    "forensic": parsed
+                });
+            }
+            "failed" | "rejected" | "expired" | "canceled" => {
+                return json!({
+                    "ok": false,
+                    "node_id": node_id,
+                    "node_name": node_name,
+                    "command_id": command_id,
+                    "state": st,
+                    "detail": detail
+                });
+            }
+            _ => {}
+        }
+    }
+
+    json!({
+        "ok": false,
+        "timeout": true,
+        "node_id": node_id,
+        "node_name": node_name,
+        "command_id": command_id,
+        "detail": "节点在等待窗口内未返回实时取证回执（可能是该节点 Agent 尚未升级至 v0.7.0 或网络延迟），请基于已有证据说明并建议升级节点 Agent。"
+    })
 }

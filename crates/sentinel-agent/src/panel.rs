@@ -2738,27 +2738,39 @@ fn truncate_node_location_value(value: &str) -> String {
     value[..end].to_string()
 }
 
+fn should_redact_panel_ips(config: &SentinelConfig) -> bool {
+    config.panel.privacy_mode.eq_ignore_ascii_case("strict") || config.privacy.mask_ip
+}
+
 fn redact_subject(config: &SentinelConfig, value: &str) -> String {
     redact_text(config, value)
 }
 
-fn redact_text(_config: &SentinelConfig, value: &str) -> String {
-    remove_ips_in_text(value)
+fn redact_text(config: &SentinelConfig, value: &str) -> String {
+    if should_redact_panel_ips(config) {
+        remove_ips_in_text(value)
+    } else {
+        value.to_string()
+    }
 }
 
 fn redact_evidence_value(config: &SentinelConfig, key: &str, value: &str) -> String {
     let normalized_key = key.to_ascii_lowercase();
-    let mut redacted = if normalized_key.contains("ip") || normalized_key.contains("addr") {
-        remove_ip(value)
+    let mut out = if should_redact_panel_ips(config) {
+        if normalized_key.contains("ip") || normalized_key.contains("addr") {
+            remove_ip(value)
+        } else {
+            remove_ips_in_text(value)
+        }
     } else {
-        remove_ips_in_text(value)
+        value.to_string()
     };
-    if config.panel.privacy_mode == "strict"
+    if config.panel.privacy_mode.eq_ignore_ascii_case("strict")
         && (normalized_key.contains("command") || normalized_key == "cmdline")
     {
-        redacted = mask_command_args(&redacted);
+        out = mask_command_args(&out);
     }
-    redacted
+    out
 }
 
 fn truncate_panel_value(value: &str) -> String {

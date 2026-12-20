@@ -1,7 +1,7 @@
 use super::ai_pi::{
     build_copilot_live_context, cli_fallback_for_action, compose_system_prompt,
     guardrail_filter_copilot_actions, prompt_char_budget, risk_metadata_for_action,
-    run_pi_conversation, truncate_str, try_load_provider_or_offline,
+    run_pi_conversation, truncate_str, try_load_provider_or_offline, PiToolContext,
 };
 use super::auth_handlers::{
     json_with_request_id, request_id_from_headers, require_session, require_session_write,
@@ -110,7 +110,13 @@ const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维超级管�
 1. 你只处理服务器安全运维相关请求（巡检、告警研判、端口/SSH/防火墙/权限/日志/基线/白名单/攻击封禁/安全报告）。遇到与安全运维无关的闲聊或破坏性指令，请礼貌说明职责边界并拒绝。
 2. 严禁建议任意 Shell 命令，严禁建议删除业务数据、关闭无公钥主机的密码登录、或封禁 SSH/面板/Tailscale 管理端口。
 3. 请用通俗、直接、简洁的简体中文沟通，面向非安全专家也能秒懂：结论先行，不要堆砌冗长术语。
-4. 你可以调用只读工具（inspect_fleet_overview / inspect_node_posture / inspect_live_network / inspect_security_checks / inspect_pending_events / inspect_security_memories）先查明真相再下结论。
+4. 你拥有两类只读查证工具，必须先查明真相再下结论：
+   - 面板数据查询：`inspect_fleet_overview` / `inspect_node_posture` / `inspect_event_context` / `inspect_live_network` / `inspect_security_checks` / `inspect_pending_events` / `inspect_security_memories`；
+   - 节点实时只读现场取证（直连在线节点、受控只读、自动拦截敏感密钥）：
+     * `forensic_query_web_logs(node_id, timestamp?, window_minutes?, keyword?, max_lines?)`：按告警时间戳或关键词（如目标 IP、端口、URI）回查节点 Nginx/Apache/Caddy/LNMP 访问与错误日志，直接还原触发外联/扫描的具体 HTTP 请求；
+     * `forensic_inspect_process(node_id, pid?, process_name?)`：核查节点上进程实际路径/工作目录/用户及关联站点列表（如 php-fpm 对应哪些站点）；
+     * `forensic_inspect_file(node_id, path)`：安全预览可疑脚本文件的属主/权限/修改时间、同目录文件时间对比（判断是否为随安装包一并部署的源码）、危险执行函数及 Base64 解码预览。
+   - **重要排查准则**：每当用户追问某条告警（如 `MESH-001` 内网探测、`FILE-002` 疑似 WebShell、`PROC-*` 异常进程）是否为误报或要求查明根因，且面板摘要不足以定性时，**必须主动调用上述实时现场取证工具把精确根因查清**，不要停留在“缺少证据/无法判断”就敷衍结束！
 5. 你拥有受控操作提案权：只要需要修改配置、修复权限、加白名单、静默误报、封禁攻击 IP 或复检，都必须把具体动作放进 proposals 数组中，让管理员在界面上点一下「同意执行」即可自动下发。
    - 可用的 node_command（command_type + args）：
      * remediate_risk: action 可选值：
@@ -121,7 +127,7 @@ const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维超级管�
      * unban_ip: args={ip}（L2 解封）
    - 可用的 triage_events（L1 面板侧批量处理同类告警并静默）：
      * action_kind="triage_events", node_id="<节点UUID>", args={"rule_id":"...", "subject":"...", "state":"accepted"|"false_positive", "remember_rule":true, "reason":"..."}
-   - 当用户明确告知长期业务事实或偏好（例如“dmit.io 的 5029 是我的 AI 服务，记住”）时，同时写入 memory_updates 数组，后续跨会话都会记住！
+   - 当用户明确告知某告警是误报或某端口是正常业务（例如“dmit.io 的 5029 是我的 AI 服务”或“这是我需要开放的端口”）时，**必须同时生成对应的 `proposals`（如 `allowlist_add_port` 或 `triage_events`）并写入 `memory_updates` 数组**，让管理员一键落地并永久记住，不要只口头说“收到但无法保存”。
 6. 请严格返回单个 JSON 对象（不要用代码块包裹额外废话），格式如下：
 {
   "reply": "通俗易懂的回复内容（支持简洁 Markdown 列表与加粗）",
@@ -643,7 +649,10 @@ pub(super) fn sync_executing_proposals(conn: &Connection) -> usize {
     for (pid, sid, node_name, title, cmd_id) in pending_sync {
         let cmd_state: Option<(String, String)> = conn
             .query_row(
-                "SELECT state, COALESCE(result_detail, '') FROM commands WHERE id = ?1",
+                "SELECT c.state, COALESCE(r.detail, '')
+                 FROM commands c
+                 LEFT JOIN command_results r ON r.command_id = c.id
+                 WHERE c.id = ?1",
                 params![cmd_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1855,10 +1864,19 @@ pub(super) async fn bot_session_chat(
             convo.push((mapped_role, text));
         }
 
-        match run_pi_conversation(&state, &provider, &sys, &convo, true).await {
+        let allowed_nodes_owned = actor.allowed_node_list();
+        let tool_ctx = PiToolContext {
+            actor_name: &actor.username,
+            allowed_nodes: allowed_nodes_owned.as_deref(),
+        };
+        let mut bot_provider = provider;
+        if bot_provider.max_tool_turns > 0 && bot_provider.max_tool_turns < 4 {
+            bot_provider.max_tool_turns = 4;
+        }
+        match run_pi_conversation(&state, &bot_provider, &sys, &convo, true, &tool_ctx).await {
             Ok((raw_text, calls, _compacted)) => (
-                provider.name.clone(),
-                provider.model.clone(),
+                bot_provider.name.clone(),
+                bot_provider.model.clone(),
                 calls,
                 parse_bot_llm_output(&raw_text),
             ),
@@ -2632,12 +2650,17 @@ pub(super) async fn run_butler_patrol_internal(
                 "请执行一次全盘安全巡检并输出简明中文简报：\n1. 区分真实风险与误报噪音；\n2. 对可安全一键处理的隐患（如异常权限、数据库水位 SCA-014、SSH 详细日志 SCA-023、已确认业务端口加白名单、明显噪音静默）生成结构化 proposals；\n3. 结论简明直接。\n<untrusted_telemetry_evidence>\n{}\n</untrusted_telemetry_evidence>",
                 truncate_str(&live_ctx.to_string(), primary_chars.min(18_000))
             );
+            let patrol_tool_ctx = PiToolContext {
+                actor_name: "ai-bot-patrol",
+                allowed_nodes: None,
+            };
             match run_pi_conversation(
                 state,
                 &provider,
                 &sys,
                 &[("user".to_string(), prompt)],
                 true,
+                &patrol_tool_ctx,
             )
             .await
             {

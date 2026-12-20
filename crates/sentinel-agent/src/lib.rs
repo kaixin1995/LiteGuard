@@ -14,6 +14,7 @@ pub(crate) mod findings;
 pub mod fleet;
 pub mod forensics;
 pub mod incident;
+pub mod live_forensics;
 pub(crate) mod local_behavior;
 pub mod maintenance;
 pub mod node_metrics;

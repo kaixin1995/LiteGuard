@@ -238,7 +238,55 @@ async fn repository_read_paths_redact_legacy_raw_ip_rows() {
         .await
         .expect("insert incident");
 
-    let (page, total) = repo
+    // Public role MUST redact raw IPs completely
+    let (pub_page, pub_total) = repo
+        .query_page(
+            PanelDataset {
+                table: "findings",
+                order_column: "timestamp",
+                active_filter: None,
+                search_columns: &["title", "subject"],
+                columns: &[
+                    "id",
+                    "timestamp",
+                    "node_id",
+                    "severity",
+                    "rule_id",
+                    "category",
+                    "subject",
+                    "title",
+                ],
+            },
+            &PageRequest {
+                from: None,
+                to: None,
+                query: None,
+                limit: 10,
+                offset: 0,
+            },
+            PanelRole::Public,
+            None,
+        )
+        .await
+        .expect("public page query");
+    let pub_finding_detail = repo
+        .finding_detail("finding-raw", PanelRole::Public, None)
+        .await
+        .expect("public finding detail");
+    let pub_incident_detail = repo
+        .incident_detail("incident-raw", PanelRole::Public, None)
+        .await
+        .expect("public incident detail");
+    let pub_output =
+        serde_json::to_string(&(pub_page, pub_finding_detail, pub_incident_detail)).expect("json");
+
+    assert_eq!(pub_total, 1);
+    assert!(!pub_output.contains("203.0.113"));
+    assert!(!pub_output.contains("198.51.100"));
+    assert!(pub_output.contains("redacted"));
+
+    // Private authenticated admin role preserves exact IPs for root-cause forensics
+    let (priv_page, priv_total) = repo
         .query_page(
             PanelDataset {
                 table: "findings",
@@ -267,21 +315,21 @@ async fn repository_read_paths_redact_legacy_raw_ip_rows() {
             None,
         )
         .await
-        .expect("page query");
-    let finding_detail = repo
+        .expect("private page query");
+    let priv_finding_detail = repo
         .finding_detail("finding-raw", PanelRole::Private, None)
         .await
-        .expect("finding detail");
-    let incident_detail = repo
+        .expect("private finding detail");
+    let priv_incident_detail = repo
         .incident_detail("incident-raw", PanelRole::Private, None)
         .await
-        .expect("incident detail");
-    let output = serde_json::to_string(&(page, finding_detail, incident_detail)).expect("json");
+        .expect("private incident detail");
+    let priv_output = serde_json::to_string(&(priv_page, priv_finding_detail, priv_incident_detail))
+        .expect("json");
 
-    assert_eq!(total, 1);
-    assert!(!output.contains("203.0.113"));
-    assert!(!output.contains("198.51.100"));
-    assert!(output.contains("redacted"));
+    assert_eq!(priv_total, 1);
+    assert!(priv_output.contains("203.0.113.44"));
+    assert!(priv_output.contains("198.51.100.8"));
 }
 
 #[tokio::test]
@@ -5400,4 +5448,117 @@ async fn v2_ai_bot_rbac_blocks_viewer_writes_and_self_artifact_rejects_tmp_spoof
             "viewer must be forbidden on {method} {path}"
         );
     }
+}
+
+#[tokio::test]
+async fn forensic_command_dispatch_enforces_scope_and_preserves_full_receipt() {
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let now = Utc::now().to_rfc3339();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO nodes (node_id, node_name, host_id, hostname, agent_version, privacy_mode, enabled_features_json, storage_json, metrics_json, last_seen_at, updated_at)
+             VALUES ('node-for-1', 'aliyun-shanghai', 'h-for', 'h-for', '0.7.0', 'normal', '[]', '{}', '{}', ?, ?)",
+            &[DbValue::Text(now.clone()), DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO node_meta (node_id, display_name, status, remote_control_enabled, updated_at)
+             VALUES ('node-for-1', 'aliyun-shanghai', 'active', 1, ?)",
+            &[DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+
+    // 1. Restricted node scope must be denied
+    let denied = crate::policy_v2::dispatch_readonly_forensic_command(
+        &state,
+        "aliyun-shanghai",
+        json!({ "mode": "process_context", "process_name": "php-fpm" }),
+        "operator1",
+        Some(&["other-node".to_string()]),
+        4,
+    )
+    .await;
+    assert_eq!(denied["ok"], json!(false));
+    assert_eq!(denied["error"], json!("forbidden_node_scope"));
+
+    // 2. Forbidden secret path must be rejected before queuing
+    let secret_denied = crate::policy_v2::dispatch_readonly_forensic_command(
+        &state,
+        "aliyun-shanghai",
+        json!({ "mode": "file_summary", "path": "/etc/shadow" }),
+        "admin",
+        None,
+        4,
+    )
+    .await;
+    assert_eq!(secret_denied["ok"], json!(false));
+    assert_eq!(secret_denied["error"], json!("forensic_validation_failed"));
+
+    // 3. Simulated online agent picks up signed `inspect_forensics` command and posts >240-char JSON receipt
+    let bg_state = state.clone();
+    let responder = tokio::spawn(async move {
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let cmd_row: Option<(String, String)> = bg_state
+                .repo
+                .connection
+                .lock()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT id, signature_hex FROM commands WHERE node_id = 'node-for-1' AND command_type = 'inspect_forensics' AND state = 'queued' LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok()
+                });
+            if let Some((cmd_id, sig_hex)) = cmd_row {
+                assert!(!sig_hex.is_empty(), "forensic command must be Ed25519 signed");
+                let large_line = format!("2026-12-17 18:42:57 GET /favicon/index2.php?url=http://100.89.110.106:5244 {}", "x".repeat(400));
+                let receipt = json!({
+                    "mode": "web_logs",
+                    "matched_lines": 1,
+                    "matches": [{ "file": "/home/wwwroot/lnmp01/domain/hao/logs/access.log", "line": large_line }]
+                })
+                .to_string();
+                let ts = Utc::now().to_rfc3339();
+                let conn = bg_state.repo.connection.lock().unwrap();
+                conn.execute(
+                    "UPDATE commands SET state = 'succeeded', updated_at = ?1 WHERE id = ?2",
+                    rusqlite::params![ts, cmd_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO command_results (command_id, attempt, state, detail, actual_firewall_state, reported_at)
+                     VALUES (?1, 1, 'succeeded', ?2, '', ?3)",
+                    rusqlite::params![cmd_id, receipt, ts],
+                )
+                .unwrap();
+                break;
+            }
+        }
+    });
+
+    let res = crate::policy_v2::dispatch_readonly_forensic_command(
+        &state,
+        "aliyun-shanghai",
+        json!({ "mode": "web_logs", "keyword": "5244" }),
+        "admin",
+        None,
+        6,
+    )
+    .await;
+    responder.await.unwrap();
+    assert_eq!(res["ok"], json!(true), "unexpected forensic result: {res}");
+    assert_eq!(res["node_id"], json!("node-for-1"));
+    assert_eq!(res["forensic"]["matched_lines"], json!(1));
+    let matched_line = res["forensic"]["matches"][0]["line"].as_str().unwrap_or("");
+    assert!(matched_line.contains("100.89.110.106:5244"));
+    assert!(matched_line.len() > 400, "forensic JSON receipt must not be truncated at 240 chars");
 }

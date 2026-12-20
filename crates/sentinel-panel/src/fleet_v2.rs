@@ -6,8 +6,7 @@ use super::auth_repo::AuditLogEntry;
 use super::auth_v2::{effective_client_ip, generate_random_token, sha256_hex};
 use super::notify_v2::{enqueue_event_notifications, EventNotifyInput};
 use super::{
-    invalidate_summary_cache, redact_ip_text, redact_panel_value, sqlite_lock_error, AppState,
-    PanelRole, PanelStreamEvent,
+    invalidate_summary_cache, sqlite_lock_error, AppState, PanelRole, PanelStreamEvent,
 };
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
@@ -1144,8 +1143,7 @@ pub(super) async fn agent_heartbeat(
         .unwrap_or(0);
     let features_json =
         serde_json::to_string(&payload.enabled_features).unwrap_or_else(|_| "[]".to_string());
-    let mut metrics_val = payload.metrics.unwrap_or_else(|| json!({}));
-    redact_panel_value(&mut metrics_val);
+    let metrics_val = payload.metrics.unwrap_or_else(|| json!({}));
     let storage_val = payload.storage.unwrap_or_else(|| json!({}));
     let scan_val = payload.scan.unwrap_or_else(|| json!({}));
 
@@ -1430,10 +1428,11 @@ pub(super) async fn agent_events(
             }
             let composite_id = format!("{node_id}:{eid}");
             let kind = item.kind.trim().to_ascii_lowercase();
-            let title = redact_ip_text(item.title.trim());
-            let subject = redact_ip_text(item.summary.trim());
-            let mut ev_val = Value::Array(item.evidence.clone());
-            redact_panel_value(&mut ev_val);
+            // Keep raw source/target IPs intact in private admin storage so admins & AI Butler
+            // can investigate exact root causes; public read endpoints still apply full redaction.
+            let title = item.title.trim().to_string();
+            let subject = item.summary.trim().to_string();
+            let ev_val = Value::Array(item.evidence.clone());
 
             if kind == "baseline_drift" {
                 let inserted = tx
@@ -1575,7 +1574,7 @@ pub(super) async fn agent_events(
                     chk.category.trim().to_ascii_lowercase(),
                     chk.severity.trim().to_ascii_lowercase(),
                     st,
-                    redact_ip_text(&chk.evidence_summary),
+                    chk.evidence_summary.trim(),
                     chk.rationale,
                     chk.remediation,
                     chk.business_impact,
@@ -1614,7 +1613,7 @@ pub(super) async fn agent_events(
                     blk.ip.trim(),
                     blk.rule_id.trim(),
                     blk.finding_id.trim(),
-                    redact_ip_text(&blk.reason),
+                    blk.reason.trim(),
                     blk.backend.trim(),
                     blk.blocked_at.to_rfc3339(),
                     blk.expires_at.map(|d| d.to_rfc3339()),

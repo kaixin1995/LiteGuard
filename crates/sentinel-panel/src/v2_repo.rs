@@ -1,6 +1,5 @@
 use super::{
-    panel_node_status, redact_ip_text, redact_panel_value, sqlite_lock_error, PanelApiError,
-    Repository, ReviewTargetType,
+    panel_node_status, sqlite_lock_error, PanelApiError, Repository, ReviewTargetType,
 };
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
@@ -562,7 +561,7 @@ impl Repository {
                     "title": title,
                     "severity": severity.to_ascii_lowercase(),
                     "category": category,
-                    "subject": redact_ip_text(&subject),
+                    "subject": subject,
                     "timestamp": timestamp,
                     "status": state,
                 }));
@@ -771,10 +770,7 @@ impl Repository {
                 "updated_at": now.to_rfc3339(),
             }
         });
-        redact_panel_value(&mut resp);
-        // Attach cross-node correlations after general response IP redaction:
-        // indicators are strictly limited to SHA-256 SSH key fingerprints or public attacker IPs
-        // (matching active_blocks/probe_sources visibility; private/internal IPs are excluded).
+        // Private authenticated v2 API preserves raw IPs for admin investigation & AI forensics.
         resp["cross_node_correlations"] = json!(cross_node_correlations);
         Ok(resp)
     }
@@ -925,7 +921,7 @@ impl Repository {
                 .get("host_control")
                 .cloned()
                 .unwrap_or(Value::Null);
-            let mut val = json!({
+            let val = json!({
                 "node_id": node_id,
                 "node_name": effective_name,
                 "raw_node_name": node_name,
@@ -950,7 +946,6 @@ impl Repository {
                 "clock_skew_seconds": clock_skew_seconds,
                 "enrolled_at": enrolled_at,
             });
-            redact_panel_value(&mut val);
             items.push(val);
         }
         let total = items.len() as i64;
@@ -1177,7 +1172,7 @@ impl Repository {
                 "severity": severity.to_ascii_lowercase(),
                 "confidence": confidence,
                 "category": category,
-                "subject": redact_ip_text(&subject),
+                "subject": subject,
                 "timestamp": timestamp,
                 "status": state,
                 "evidence": evidence,
@@ -1232,7 +1227,7 @@ impl Repository {
                 "rule_id": rule_id,
                 "category": category,
                 "severity": severity.to_ascii_lowercase(),
-                "subject": redact_ip_text(&subject),
+                "subject": subject,
                 "timestamp": timestamp,
                 "tier": tier,
                 "status": state,
@@ -1252,7 +1247,7 @@ impl Repository {
                 "id": r.get::<_, String>(0)?,
                 "ip": r.get::<_, String>(1)?,
                 "rule_id": r.get::<_, String>(2)?,
-                "reason": redact_ip_text(&reason_raw),
+                "reason": reason_raw,
                 "backend": r.get::<_, String>(4)?,
                 "blocked_at": r.get::<_, String>(5)?,
                 "expires_at": r.get::<_, Option<String>>(6)?,
@@ -1359,7 +1354,6 @@ impl Repository {
             "blocks": [],
             "checks": checks,
         });
-        redact_panel_value(&mut result);
         if let Some(obj) = result.as_object_mut() {
             obj.insert("blocks".to_string(), Value::Array(blocks));
         }
@@ -1606,21 +1600,20 @@ impl Repository {
                     .get(&node_id)
                     .cloned()
                     .unwrap_or_else(|| node_id.clone());
-                let mut evidence: Value =
+                let evidence: Value =
                     serde_json::from_str(&ev_json).unwrap_or_else(|_| json!([]));
-                redact_panel_value(&mut evidence);
                 combined.push(V2EventItem {
                     id,
                     target_type: "finding",
                     node_id,
                     node_name,
                     rule_id,
-                    title: redact_ip_text(&title),
+                    title,
                     severity: severity.to_ascii_lowercase(),
                     confidence,
                     category: category.to_ascii_lowercase(),
-                    subject: redact_ip_text(&subject),
-                    summary: redact_ip_text(&subject),
+                    summary: subject.clone(),
+                    subject,
                     timestamp,
                     state,
                     count: 1,
@@ -1680,12 +1673,12 @@ impl Repository {
                     node_id,
                     node_name,
                     rule_id,
-                    title: redact_ip_text(&title),
+                    title,
                     severity: severity.to_ascii_lowercase(),
                     confidence: format!("score:{score}"),
                     category,
-                    subject: redact_ip_text(&summary),
-                    summary: redact_ip_text(&summary),
+                    subject: summary.clone(),
+                    summary,
                     timestamp,
                     state,
                     count,
@@ -1731,21 +1724,20 @@ impl Repository {
                     .get(&node_id)
                     .cloned()
                     .unwrap_or_else(|| node_id.clone());
-                let mut evidence: Value =
+                let evidence: Value =
                     serde_json::from_str(&reasons_json).unwrap_or_else(|_| json!([]));
-                redact_panel_value(&mut evidence);
                 combined.push(V2EventItem {
                     id,
                     target_type: "baseline_drift",
                     node_id,
                     node_name,
                     rule_id,
-                    title: format!("基线变更 [{}]: {}", tier, redact_ip_text(&subject)),
+                    title: format!("基线变更 [{tier}]: {subject}"),
                     severity: severity.to_ascii_lowercase(),
                     confidence: tier,
                     category: category.to_ascii_lowercase(),
-                    subject: redact_ip_text(&subject),
-                    summary: redact_ip_text(&subject),
+                    summary: subject.clone(),
+                    subject,
                     timestamp,
                     state,
                     count: 1,
@@ -2034,7 +2026,6 @@ impl Repository {
             "安全事件属于风险信号与证据聚合，不等于主机已确认被入侵；复核状态变更不会关闭检测规则。"
                 .to_string(),
         );
-        redact_panel_value(&mut detail);
         Ok(detail)
     }
 
@@ -2206,7 +2197,7 @@ impl Repository {
                 "ip": ip,
                 "rule_id": rule_id,
                 "finding_id": finding_id,
-                "reason": redact_ip_text(&reason),
+                "reason": reason,
                 "backend": backend,
                 "origin": origin,
                 "blocked_at": blocked_at,
@@ -2440,19 +2431,18 @@ impl Repository {
                 .get(&("finding".to_string(), id.clone()))
                 .cloned()
                 .unwrap_or_else(|| "needs_review".to_string());
-            let mut evidence: Value = serde_json::from_str(&ev_j).unwrap_or_else(|_| json!([]));
-            redact_panel_value(&mut evidence);
+            let evidence: Value = serde_json::from_str(&ev_j).unwrap_or_else(|_| json!([]));
             items.push(json!({
                 "id": id,
                 "target_type": "finding",
                 "node_id": node_id,
                 "node_name": node_name,
                 "rule_id": rule_id,
-                "title": redact_ip_text(&title),
+                "title": title,
                 "severity": severity.to_ascii_lowercase(),
                 "confidence": confidence,
                 "category": category,
-                "subject": redact_ip_text(&subject),
+                "subject": subject,
                 "timestamp": ts,
                 "status": state,
                 "evidence": evidence,
@@ -2497,20 +2487,19 @@ impl Repository {
                     .get(&("baseline_drift".to_string(), id.clone()))
                     .cloned()
                     .unwrap_or_else(|| "needs_review".to_string());
-                let mut evidence: Value =
+                let evidence: Value =
                     serde_json::from_str(&reasons_j).unwrap_or_else(|_| json!([]));
-                redact_panel_value(&mut evidence);
                 items.push(json!({
                     "id": id,
                     "target_type": "baseline_drift",
                     "node_id": node_id,
                     "node_name": node_name,
                     "rule_id": rule_id,
-                    "title": format!("基线漂移 [{}]: {}", tier, redact_ip_text(&subject)),
+                    "title": format!("基线漂移 [{tier}]: {subject}"),
                     "severity": severity.to_ascii_lowercase(),
                     "confidence": tier,
                     "category": category,
-                    "subject": redact_ip_text(&subject),
+                    "subject": subject,
                     "timestamp": ts,
                     "status": state,
                     "evidence": evidence,
@@ -2663,7 +2652,7 @@ impl Repository {
                     "category": category,
                     "severity": severity.to_ascii_lowercase(),
                     "status": status,
-                    "evidence_summary": redact_ip_text(&evidence_summary),
+                    "evidence_summary": evidence_summary,
                     "rationale": rationale,
                     "remediation": remediation,
                     "business_impact": business_impact,

@@ -2458,7 +2458,61 @@ fn pi_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "forensic_query_web_logs",
+            "description": "Live read-only forensic inspection on a target online node: search nginx/apache/caddy/lnmp web access & error logs around an alert timestamp or keyword (e.g. target IP, port, URI, or '18:42') to pinpoint the exact HTTP request that triggered an outbound connection or WebShell alert.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Target node UUID or node_name (e.g. 'aliyun-shanghai')" },
+                    "timestamp": { "type": "string", "description": "Optional ISO-8601/RFC3339 alert timestamp (e.g. '2026-12-17T18:42:57Z')" },
+                    "window_minutes": { "type": "integer", "description": "Minutes around timestamp to match (default 15, max 120)" },
+                    "keyword": { "type": "string", "description": "Optional substring filter (e.g. '5244', 'favicon', 'api.php', or target IP)" },
+                    "max_lines": { "type": "integer", "description": "Max matching log lines to return (default 40, max 80)" }
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
+            "name": "forensic_inspect_process",
+            "description": "Live read-only forensic inspection on a target online node: inspect live process metadata (PID, user, exe, cmdline, cwd) and list hosted web sites/PHP-FPM pools matching a process name (e.g. 'php-fpm', 'nginx', 'python').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Target node UUID or node_name" },
+                    "pid": { "type": "integer", "description": "Optional specific PID from alert evidence" },
+                    "process_name": { "type": "string", "description": "Optional process name keyword (e.g. 'php-fpm')" }
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
+            "name": "forensic_inspect_file",
+            "description": "Live read-only safe forensic preview of a suspicious file on a target online node (e.g. a PHP/script file flagged by FILE-002 or found in web logs): returns owner/mode/mtime, sibling file mtimes for provenance comparison, dangerous execution calls, decoded base64 previews, and redacted head lines. Automatically refuses secrets (.env, private keys, /etc/shadow, DBs).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Target node UUID or node_name" },
+                    "path": { "type": "string", "description": "Absolute path to the suspicious file on the node" }
+                },
+                "required": ["node_id", "path"]
+            }
+        }),
     ]
+}
+
+pub(super) struct PiToolContext<'a> {
+    pub actor_name: &'a str,
+    pub allowed_nodes: Option<&'a [String]>,
+}
+
+impl Default for PiToolContext<'_> {
+    fn default() -> Self {
+        Self {
+            actor_name: "ai-butler",
+            allowed_nodes: None,
+        }
+    }
 }
 
 pub(super) fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -2470,12 +2524,88 @@ pub(super) fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn execute_readonly_security_tool(
+async fn execute_readonly_security_tool(
     state: &AppState,
+    tool_ctx: &PiToolContext<'_>,
     name: &str,
     args: &Value,
     tool_output_limit: usize,
 ) -> String {
+    match name {
+        "forensic_query_web_logs" => {
+            let node_ref = args["node_id"].as_str().unwrap_or("");
+            let mut fargs = json!({ "mode": "web_logs" });
+            if let Some(ts) = args["timestamp"].as_str().filter(|s| !s.trim().is_empty()) {
+                fargs["timestamp"] = json!(ts.trim());
+            }
+            if let Some(win) = args["window_minutes"].as_u64() {
+                fargs["window_minutes"] = json!(win.clamp(1, 120));
+            }
+            if let Some(kw) = args["keyword"]
+                .as_str()
+                .or_else(|| args["query"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                fargs["query"] = json!(kw.trim());
+            }
+            if let Some(ml) = args["max_lines"].as_u64() {
+                fargs["max_lines"] = json!(ml.clamp(5, 80));
+            }
+            let val = super::policy_v2::dispatch_readonly_forensic_command(
+                state,
+                node_ref,
+                fargs,
+                tool_ctx.actor_name,
+                tool_ctx.allowed_nodes,
+                14,
+            )
+            .await;
+            return truncate_str(&val.to_string(), tool_output_limit);
+        }
+        "forensic_inspect_process" => {
+            let node_ref = args["node_id"].as_str().unwrap_or("");
+            let mut fargs = json!({ "mode": "process_context" });
+            if let Some(pid) = args["pid"].as_u64().filter(|&p| p > 0) {
+                fargs["pid"] = json!(pid);
+            }
+            if let Some(pname) = args["process_name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                fargs["process_name"] = json!(pname.trim());
+            }
+            let val = super::policy_v2::dispatch_readonly_forensic_command(
+                state,
+                node_ref,
+                fargs,
+                tool_ctx.actor_name,
+                tool_ctx.allowed_nodes,
+                14,
+            )
+            .await;
+            return truncate_str(&val.to_string(), tool_output_limit);
+        }
+        "forensic_inspect_file" => {
+            let node_ref = args["node_id"].as_str().unwrap_or("");
+            let path = args["path"].as_str().unwrap_or("").trim();
+            let fargs = json!({
+                "mode": "file_summary",
+                "path": path,
+            });
+            let val = super::policy_v2::dispatch_readonly_forensic_command(
+                state,
+                node_ref,
+                fargs,
+                tool_ctx.actor_name,
+                tool_ctx.allowed_nodes,
+                14,
+            )
+            .await;
+            return truncate_str(&val.to_string(), tool_output_limit);
+        }
+        _ => {}
+    }
+
     let conn = match state.repo.connection.lock() {
         Ok(c) => c,
         Err(err) => return json!({ "error": err.to_string() }).to_string(),
@@ -3022,7 +3152,15 @@ async fn run_pi_completion(
     enable_tools: bool,
 ) -> Result<(String, usize, bool), String> {
     let history = vec![("user".to_string(), user_prompt.to_string())];
-    run_pi_conversation(state, provider, system_prompt, &history, enable_tools).await
+    run_pi_conversation(
+        state,
+        provider,
+        system_prompt,
+        &history,
+        enable_tools,
+        &PiToolContext::default(),
+    )
+    .await
 }
 
 pub(super) async fn run_pi_conversation(
@@ -3031,6 +3169,7 @@ pub(super) async fn run_pi_conversation(
     system_prompt: &str,
     history: &[(String, String)],
     enable_tools: bool,
+    tool_ctx: &PiToolContext<'_>,
 ) -> Result<(String, usize, bool), String> {
     if provider.protocol == "pi-rpc" {
         let joined = history
@@ -3078,6 +3217,7 @@ pub(super) async fn run_pi_conversation(
                 system_prompt,
                 history,
                 &tools,
+                tool_ctx,
             )
             .await
         }
@@ -3090,6 +3230,7 @@ pub(super) async fn run_pi_conversation(
                 system_prompt,
                 history,
                 &tools,
+                tool_ctx,
             )
             .await
         }
@@ -3102,6 +3243,7 @@ pub(super) async fn run_pi_conversation(
                 system_prompt,
                 history,
                 &tools,
+                tool_ctx,
             )
             .await
         }
@@ -3124,6 +3266,7 @@ pub(super) async fn run_pi_conversation(
                         system_prompt,
                         history,
                         &[],
+                        tool_ctx,
                     )
                     .await
                 }
@@ -3136,6 +3279,7 @@ pub(super) async fn run_pi_conversation(
                         system_prompt,
                         history,
                         &[],
+                        tool_ctx,
                     )
                     .await
                 }
@@ -3148,6 +3292,7 @@ pub(super) async fn run_pi_conversation(
                         system_prompt,
                         history,
                         &[],
+                        tool_ctx,
                     )
                     .await
                 }
@@ -3158,6 +3303,7 @@ pub(super) async fn run_pi_conversation(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_openai_completions_loop(
     state: &AppState,
     client: &reqwest::Client,
@@ -3166,6 +3312,7 @@ async fn run_openai_completions_loop(
     system_prompt: &str,
     history: &[(String, String)],
     tools: &[Value],
+    tool_ctx: &PiToolContext<'_>,
 ) -> Result<(String, usize, bool), String> {
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
     for (role, content) in history {
@@ -3256,7 +3403,14 @@ async fn run_openai_completions_loop(
                     let fargs_raw = call["function"]["arguments"].as_str().unwrap_or("{}");
                     let fargs: Value =
                         serde_json::from_str(fargs_raw).unwrap_or_else(|_| json!({}));
-                    let output = execute_readonly_security_tool(state, fname, &fargs, tool_limit);
+                    let output = execute_readonly_security_tool(
+                        state,
+                        tool_ctx,
+                        fname,
+                        &fargs,
+                        tool_limit,
+                    )
+                    .await;
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": call_id,
@@ -3293,6 +3447,7 @@ async fn run_openai_completions_loop(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_openai_responses_loop(
     state: &AppState,
     client: &reqwest::Client,
@@ -3301,6 +3456,7 @@ async fn run_openai_responses_loop(
     system_prompt: &str,
     history: &[(String, String)],
     tools: &[Value],
+    tool_ctx: &PiToolContext<'_>,
 ) -> Result<(String, usize, bool), String> {
     let mut input_items: Vec<Value> = history
         .iter()
@@ -3399,7 +3555,14 @@ async fn run_openai_responses_loop(
                     .as_str()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or_else(|| call["arguments"].clone());
-                let output = execute_readonly_security_tool(state, fname, &fargs, tool_limit);
+                let output = execute_readonly_security_tool(
+                    state,
+                    tool_ctx,
+                    fname,
+                    &fargs,
+                    tool_limit,
+                )
+                .await;
                 input_items.push(json!({
                     "type": "function_call_output",
                     "call_id": call_id,
@@ -3441,6 +3604,7 @@ async fn run_openai_responses_loop(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_anthropic_messages_loop(
     state: &AppState,
     client: &reqwest::Client,
@@ -3449,6 +3613,7 @@ async fn run_anthropic_messages_loop(
     system_prompt: &str,
     history: &[(String, String)],
     tools: &[Value],
+    tool_ctx: &PiToolContext<'_>,
 ) -> Result<(String, usize, bool), String> {
     let mut messages: Vec<Value> = history
         .iter()
@@ -3544,8 +3709,14 @@ async fn run_anthropic_messages_loop(
                 total_tool_calls += 1;
                 let tid = use_block["id"].as_str().unwrap_or("toolu_0");
                 let fname = use_block["name"].as_str().unwrap_or("");
-                let output =
-                    execute_readonly_security_tool(state, fname, &use_block["input"], tool_limit);
+                let output = execute_readonly_security_tool(
+                    state,
+                    tool_ctx,
+                    fname,
+                    &use_block["input"],
+                    tool_limit,
+                )
+                .await;
                 results.push(json!({
                     "type": "tool_result",
                     "tool_use_id": tid,

@@ -123,21 +123,46 @@ pub async fn run_daemon(
         }
 
         let interval = Duration::from_secs(config.agent.effective_scan_interval_seconds());
-        tokio::select! {
-            _ = sleep(interval) => {}
-            signal = tokio::signal::ctrl_c() => {
-                match signal {
-                    Ok(()) => info!("shutdown signal received"),
-                    Err(err) => error!(error = %err, "failed to listen for shutdown signal"),
-                }
+        let deadline = tokio::time::Instant::now() + interval;
+        let fast_poll_step = Duration::from_secs(4);
+        let mut should_exit = false;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 break;
             }
-            _ = recv_reload_signal(&mut reload_signal), if reload_path.is_some() => {
-                if let Some(path) = &reload_path {
-                    reload_config(&mut config, path);
-                    reconcile_runtime_probe(&mut runtime_probe, &config);
+            let wait = (deadline - now).min(fast_poll_step);
+            tokio::select! {
+                _ = sleep(wait) => {
+                    if tokio::time::Instant::now() < deadline {
+                        if let Ok(store) = SqliteStore::open(config.storage.path.clone()) {
+                            let _ = crate::control::poll_control_commands_fast(
+                                &mut config,
+                                reload_path.as_deref(),
+                                &store,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                signal = tokio::signal::ctrl_c() => {
+                    match signal {
+                        Ok(()) => info!("shutdown signal received"),
+                        Err(err) => error!(error = %err, "failed to listen for shutdown signal"),
+                    }
+                    should_exit = true;
+                    break;
+                }
+                _ = recv_reload_signal(&mut reload_signal), if reload_path.is_some() => {
+                    if let Some(path) = &reload_path {
+                        reload_config(&mut config, path);
+                        reconcile_runtime_probe(&mut runtime_probe, &config);
+                    }
                 }
             }
+        }
+        if should_exit {
+            break;
         }
     }
     Ok(())

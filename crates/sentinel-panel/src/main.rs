@@ -3019,7 +3019,7 @@ fn attach_node_statuses(rows: &mut Value) {
 }
 
 fn should_redact_dataset(table: &str, role: PanelRole) -> bool {
-    if role == PanelRole::Private && matches!(table, "active_blocks" | "probe_sources") {
+    if role == PanelRole::Private {
         return false;
     }
     if table == "probe_sources" {

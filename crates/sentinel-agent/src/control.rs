@@ -274,10 +274,12 @@ fn precheck_signed_command(
     }
 
     let cmd_type = cmd.command_type.trim().to_ascii_lowercase();
-    if !auth
-        .allowed_actions
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(&cmd_type))
+    let is_builtin_readonly = cmd_type == "inspect_forensics";
+    if !is_builtin_readonly
+        && !auth
+            .allowed_actions
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&cmd_type))
     {
         return Ok(PrecheckResult::EarlyReceipt(reject_receipt(
             &cmd.command_id,
@@ -608,6 +610,27 @@ pub fn execute_signed_command(
                 },
             }
         }
+        "inspect_forensics" => match crate::live_forensics::execute_live_forensic_inspection(
+            config,
+            &cmd.args,
+        ) {
+            Ok(payload) => CommandExecReceipt {
+                command_id: cmd.command_id.clone(),
+                state: "succeeded".to_string(),
+                detail: payload.to_string(),
+                actual_firewall_state: "forensics_ok".to_string(),
+                executed_at: Utc::now(),
+                replayed: false,
+            },
+            Err(err) => CommandExecReceipt {
+                command_id: cmd.command_id.clone(),
+                state: "failed".to_string(),
+                detail: err.to_string(),
+                actual_firewall_state: "forensics_error".to_string(),
+                executed_at: Utc::now(),
+                replayed: false,
+            },
+        },
         _ => reject("rejected", "unsupported command".to_string()),
     };
 
@@ -904,6 +927,106 @@ pub async fn sync_control_plane(
     }
 
     Ok(summary)
+}
+
+/// Lightweight command-only poll used between full scans so interactive AI forensic queries
+/// and one-click admin approvals execute within seconds instead of waiting for a 60s scan tick.
+pub async fn poll_control_commands_fast(
+    config: &mut SentinelConfig,
+    config_path: Option<&Path>,
+    store: &SqliteStore,
+) -> SentinelResult<usize> {
+    let Some(creds) = load_v2_credentials(config, store)? else {
+        return Ok(0);
+    };
+    let auth = load_control_auth(config, store)?;
+    if !auth.enabled {
+        return Ok(0);
+    }
+    let base_url = if creds.panel_base_url.trim().is_empty() {
+        normalize_panel_base_url(config.panel.url.trim(), false)?
+    } else {
+        creds.panel_base_url.trim_end_matches('/').to_string()
+    };
+    let client = crate::panel::build_panel_http_client(
+        config.panel.request_timeout_seconds.min(15),
+        &base_url,
+    )?;
+    let (poll_status, poll_body) = send_v2_signed_request(
+        &client,
+        &base_url,
+        "POST",
+        "/api/v2/agent/commands/poll",
+        &creds,
+        b"{}".to_vec(),
+    )
+    .await?;
+    if !poll_status.is_success() {
+        return Ok(0);
+    }
+    let mut processed = 0usize;
+    let mut trigger_full_sca_push = false;
+    let mut pending_daemon_upgrade_exit = false;
+    if let Ok(val) = serde_json::from_str::<Value>(&poll_body) {
+        if let Some(items) = val["items"].as_array() {
+            for item in items {
+                if let Ok(cmd) = serde_json::from_value::<IncomingSignedCommand>(item.clone()) {
+                    let (receipt, needs_exit) = execute_signed_command_async(
+                        config,
+                        config_path,
+                        store,
+                        &creds.node_id,
+                        &cmd,
+                    )
+                    .await?;
+                    if needs_exit {
+                        pending_daemon_upgrade_exit = true;
+                    }
+                    if receipt.state == "succeeded"
+                        && (receipt.actual_firewall_state == "sca_updated"
+                            || receipt.actual_firewall_state.starts_with("remediated:"))
+                    {
+                        trigger_full_sca_push = true;
+                    }
+                    processed += 1;
+                    let ack_path = format!("/api/v2/agent/commands/{}/result", cmd.command_id);
+                    let ack_bytes = serde_json::to_vec(&serde_json::json!({
+                        "attempt": 1,
+                        "state": receipt.state,
+                        "detail": receipt.detail,
+                        "actual_firewall_state": receipt.actual_firewall_state,
+                    }))
+                    .unwrap_or_default();
+                    let _ = send_v2_signed_request(
+                        &client, &base_url, "POST", &ack_path, &creds, ack_bytes,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    if pending_daemon_upgrade_exit {
+        info!("agent binary upgraded via remote control; exiting so systemd restarts into the new version");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::process::exit(0);
+    }
+    if trigger_full_sca_push {
+        if let Err(err) = crate::scanner::run_scan(
+            config.clone(),
+            crate::scanner::ScanOptions {
+                persist: true,
+                notify: false,
+                active_response: false,
+                scan_root: std::path::PathBuf::from("/"),
+            },
+        )
+        .await
+        {
+            warn!(error = %err, "fast-poll post-remediation scan failed");
+            let _ = crate::panel::push_snapshot(config, store).await;
+        }
+    }
+    Ok(processed)
 }
 
 #[cfg(test)]

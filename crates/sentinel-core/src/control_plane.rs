@@ -16,6 +16,7 @@ pub const ALLOWED_REMOTE_COMMANDS: &[&str] = &[
     "run_checks",
     "remediate_risk",
     "upgrade_agent",
+    "inspect_forensics",
 ];
 pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
     "fix_ssh_key_permissions",
@@ -44,7 +45,7 @@ pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
 /// vs L1 low-risk reversible hygiene (can be executed with one-click approval in active admin session).
 pub fn is_high_risk_remote_command(command_type: &str, args: &Value) -> bool {
     match command_type.trim().to_ascii_lowercase().as_str() {
-        "run_checks" => false,
+        "run_checks" | "inspect_forensics" => false,
         "remediate_risk" => {
             let action = args
                 .get("action")
@@ -787,7 +788,126 @@ pub fn validate_remote_command(
             Ok(())
         }
         "upgrade_agent" => validate_upgrade_agent_args(args),
+        "inspect_forensics" => validate_inspect_forensics_args(args),
         _ => Err(format!("unsupported command_type: {cmd}")),
+    }
+}
+
+pub fn is_forbidden_forensic_file_path(raw: &str) -> bool {
+    let clean = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    let is_abs = if cfg!(windows) {
+        clean.starts_with('/')
+            || (clean.len() >= 3
+                && clean.as_bytes()[0].is_ascii_alphabetic()
+                && clean.as_bytes()[1] == b':'
+                && clean.as_bytes()[2] == b'/')
+    } else {
+        clean.starts_with('/')
+    };
+    if !is_abs || clean.contains("..") || clean.len() > 512 {
+        return true;
+    }
+    let fname = clean.rsplit('/').next().unwrap_or("");
+    if matches!(
+        clean.as_str(),
+        "/etc/shadow"
+            | "/etc/gshadow"
+            | "/etc/shadow-"
+            | "/etc/gshadow-"
+            | "/etc/sudoers"
+            | "/etc/master.passwd"
+    ) {
+        return true;
+    }
+    if clean.contains("/.ssh/")
+        || clean.contains("/.gnupg/")
+        || clean.contains("/.aws/")
+        || clean.contains("/.kube/")
+        || clean.contains("panel-credentials")
+        || clean.contains("control-auth")
+        || clean.contains("master.key")
+    {
+        return true;
+    }
+    fname == ".env"
+        || fname.ends_with(".env")
+        || fname.starts_with(".env.")
+        || fname.ends_with(".key")
+        || fname.ends_with(".p12")
+        || fname.ends_with(".pfx")
+        || fname.ends_with(".jks")
+        || fname.ends_with(".db")
+        || fname.ends_with(".sqlite")
+        || fname.starts_with("id_rsa")
+        || fname.starts_with("id_ed25519")
+        || fname.starts_with("id_ecdsa")
+        || fname.contains("privkey")
+        || fname.contains("private_key")
+        || fname.contains("secret")
+}
+
+fn validate_inspect_forensics_args(args: &Value) -> Result<(), String> {
+    let Some(obj) = args.as_object() else {
+        return Err("inspect_forensics args must be a JSON object".to_string());
+    };
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    match mode {
+        "web_logs" => {
+            if let Some(ts) = obj.get("timestamp").and_then(Value::as_str) {
+                if ts.len() > 64 {
+                    return Err("inspect_forensics web_logs timestamp too long".to_string());
+                }
+            }
+            if let Some(q) = obj
+                .get("query")
+                .or_else(|| obj.get("keyword"))
+                .and_then(Value::as_str)
+            {
+                if q.len() > 128 {
+                    return Err("inspect_forensics web_logs query too long".to_string());
+                }
+            }
+            if let Some(w) = obj.get("window_minutes").and_then(Value::as_u64) {
+                if w == 0 || w > 120 {
+                    return Err("inspect_forensics window_minutes must be in 1..=120".to_string());
+                }
+            }
+            if let Some(m) = obj.get("max_lines").and_then(Value::as_u64) {
+                if m == 0 || m > 80 {
+                    return Err("inspect_forensics max_lines must be in 1..=80".to_string());
+                }
+            }
+            Ok(())
+        }
+        "process_context" => {
+            if let Some(name) = obj.get("process_name").and_then(Value::as_str) {
+                if name.len() > 96 {
+                    return Err("inspect_forensics process_name too long".to_string());
+                }
+            }
+            Ok(())
+        }
+        "file_summary" => {
+            let path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "inspect_forensics file_summary requires path".to_string())?;
+            if is_forbidden_forensic_file_path(path) {
+                return Err(format!(
+                    "inspect_forensics refused sensitive or invalid path: {path}"
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "inspect_forensics mode '{mode}' must be one of web_logs|process_context|file_summary"
+        )),
     }
 }
 
@@ -1132,5 +1252,68 @@ mod tests {
         assert!(is_internal_or_mesh_ip("192.168.1.50".parse().unwrap()));
         assert!(is_internal_or_mesh_ip("100.90.1.5".parse().unwrap()));
         assert!(!is_internal_or_mesh_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn inspect_forensics_validation_accepts_safe_modes_and_blocks_secrets() {
+        assert!(!is_high_risk_remote_command(
+            "inspect_forensics",
+            &serde_json::json!({ "mode": "web_logs" })
+        ));
+        assert!(validate_remote_command(
+            "inspect_forensics",
+            &serde_json::json!({
+                "mode": "web_logs",
+                "timestamp": "2026-12-17T18:42:57Z",
+                "window_minutes": 15,
+                "keyword": "5244",
+                "max_lines": 40
+            }),
+            &[],
+            3600
+        )
+        .is_ok());
+        assert!(validate_remote_command(
+            "inspect_forensics",
+            &serde_json::json!({ "mode": "process_context", "process_name": "php-fpm" }),
+            &[],
+            3600
+        )
+        .is_ok());
+        assert!(validate_remote_command(
+            "inspect_forensics",
+            &serde_json::json!({ "mode": "file_summary", "path": "/home/wwwroot/site/api.php" }),
+            &[],
+            3600
+        )
+        .is_ok());
+
+        for blocked in [
+            "/etc/shadow",
+            "/root/.ssh/id_ed25519",
+            "/home/wwwroot/app/.env",
+            "/opt/liteguard-panel/data/panel.db",
+            "/etc/ssl/private/site.key",
+            "/var/www/../etc/passwd",
+            "relative/path.php",
+        ] {
+            assert!(
+                validate_remote_command(
+                    "inspect_forensics",
+                    &serde_json::json!({ "mode": "file_summary", "path": blocked }),
+                    &[],
+                    3600
+                )
+                .is_err(),
+                "path must be rejected: {blocked}"
+            );
+        }
+        assert!(validate_remote_command(
+            "inspect_forensics",
+            &serde_json::json!({ "mode": "shell_exec", "cmd": "id" }),
+            &[],
+            3600
+        )
+        .is_err());
     }
 }
