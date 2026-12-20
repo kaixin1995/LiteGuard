@@ -5300,6 +5300,15 @@ async fn v2_ai_bot_rbac_blocks_viewer_writes_and_self_artifact_rejects_tmp_spoof
         "/etc/liteguard-panel/../../tmp/evil"
     ));
 
+    // 1b. Agent release upgrade check must NEVER offer a downgrade
+    assert!(
+        !super::v2_api::is_agent_upgrade_available("0.6.3", "aaa", "0.6.1", "bbb"),
+        "newer node 0.6.3 must never be offered downgrade to 0.6.1"
+    );
+    assert!(super::v2_api::is_agent_upgrade_available("0.5.2", "aaa", "0.6.3", "bbb"));
+    assert!(!super::v2_api::is_agent_upgrade_available("0.6.3", "aaa", "0.6.3", "aaa"));
+    assert!(super::v2_api::is_agent_upgrade_available("0.6.3", "aaa", "0.6.3", "bbb"));
+
     // 2. Viewer RBAC enforcement across AI Bot & Maintenance write endpoints
     let state = test_state(None);
     state.repo.init_schema().await.expect("schema");

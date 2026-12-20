@@ -230,6 +230,40 @@ pub(super) async fn overview_v2(
     Ok(json_with_request_id(&request_id, data))
 }
 
+pub(super) fn compare_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    fn parse(v: &str) -> Option<(u64, u64, u64)> {
+        let core = v.trim().trim_start_matches(['v', 'V']).split(['-', '+']).next()?;
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        Some((major, minor, patch))
+    }
+    Some(parse(a)?.cmp(&parse(b)?))
+}
+
+pub(super) fn is_agent_upgrade_available(
+    agent_ver: &str,
+    binary_sha256: &str,
+    latest_ver: &str,
+    latest_sha: &str,
+) -> bool {
+    match compare_semver(latest_ver, agent_ver) {
+        Some(std::cmp::Ordering::Less) => false, // Never offer a downgrade when node is already newer
+        Some(std::cmp::Ordering::Greater) => true,
+        Some(std::cmp::Ordering::Equal) => {
+            !binary_sha256.is_empty() && !binary_sha256.eq_ignore_ascii_case(latest_sha)
+        }
+        None => {
+            if !binary_sha256.is_empty() {
+                !binary_sha256.eq_ignore_ascii_case(latest_sha)
+            } else {
+                agent_ver != latest_ver
+            }
+        }
+    }
+}
+
 fn enrich_node_upgrade_status(
     node_val: &mut Value,
     latest_by_arch: &std::collections::BTreeMap<String, (String, String, i64)>,
@@ -275,11 +309,8 @@ fn enrich_node_upgrade_status(
     );
 
     if let Some((latest_ver, latest_sha, _size)) = latest_by_arch.get(&arch) {
-        let upgrade_available = if !binary_sha256.is_empty() {
-            !binary_sha256.eq_ignore_ascii_case(latest_sha)
-        } else {
-            agent_ver != *latest_ver
-        };
+        let upgrade_available =
+            is_agent_upgrade_available(&agent_ver, &binary_sha256, latest_ver, latest_sha);
         obj.insert("latest_agent_version".to_string(), json!(latest_ver));
         obj.insert("latest_agent_sha256".to_string(), json!(latest_sha));
         obj.insert("upgrade_available".to_string(), json!(upgrade_available));
