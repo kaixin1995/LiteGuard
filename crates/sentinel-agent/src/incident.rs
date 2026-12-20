@@ -225,6 +225,8 @@ fn is_liteguard_self_artifact(subject: &str) -> bool {
             | "liteguard-panel.service"
             | "/etc/vps-sentinel/config.toml"
             | "/etc/liteguard-agent/config.toml"
+            | "/etc/profile.d/99-liteguard-cmd-guard.sh"
+            | "/etc/ssh/sshd_config.d/99-liteguard-hardening.conf"
     ) || clean.starts_with("/etc/liteguard-panel/")
         || clean.starts_with("/opt/liteguard-panel/web/")
 }

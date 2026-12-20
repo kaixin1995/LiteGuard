@@ -207,6 +207,100 @@ pub fn validate_and_apply_policy(
     Ok((lkg, notes))
 }
 
+fn sync_baseline_for_changed_files(store: &SqliteStore, changed_files: &[String]) {
+    if changed_files.is_empty() {
+        return;
+    }
+    let Ok(Some(mut snapshot)) = store.latest_baseline_snapshot() else {
+        return;
+    };
+    let mut dirty = false;
+    for raw_path in changed_files {
+        let p = Path::new(raw_path);
+        let key = raw_path.replace('\\', "/");
+        let is_shell_profile = key == "/etc/profile"
+            || key == "/etc/bash.bashrc"
+            || key.starts_with("/etc/profile.d/");
+        if !p.exists() {
+            if snapshot.files.remove(&key).is_some() {
+                dirty = true;
+            }
+            if snapshot.persistence.remove(&key).is_some() {
+                dirty = true;
+            }
+            continue;
+        }
+        let Ok(bytes) = fs::read(p) else {
+            continue;
+        };
+        let hash = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&bytes);
+            format!("{:x}", h.finalize())
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let semantic = crate::baseline::semantic::profile_for_path(&key, &text);
+        let (sem_kind, sem_hash, sem_summary, sem_features) = match semantic {
+            Some(sp) => (
+                sp.kind.to_string(),
+                sp.hash,
+                sp.summary,
+                sp.features.join(" | "),
+            ),
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+        if let Some(existing) = snapshot.files.get_mut(&key) {
+            existing.hash = hash.clone();
+            existing.size = bytes.len().to_string();
+            existing.semantic_kind = sem_kind.clone();
+            existing.semantic_hash = sem_hash.clone();
+            existing.semantic_summary = sem_summary.clone();
+            existing.semantic_features = sem_features.clone();
+            dirty = true;
+        } else {
+            snapshot.files.insert(
+                key.clone(),
+                crate::baseline::snapshot::FileBaseline {
+                    hash: hash.clone(),
+                    size: bytes.len().to_string(),
+                    executable: "false".to_string(),
+                    is_web_path: "false".to_string(),
+                    semantic_kind: sem_kind.clone(),
+                    semantic_hash: sem_hash.clone(),
+                    semantic_summary: sem_summary.clone(),
+                    semantic_features: sem_features.clone(),
+                },
+            );
+            dirty = true;
+        }
+        if is_shell_profile || snapshot.persistence.contains_key(&key) {
+            let ptype = snapshot
+                .persistence
+                .get(&key)
+                .map(|p| p.persistence_type.clone())
+                .unwrap_or_else(|| "shell_profile".to_string());
+            snapshot.persistence.insert(
+                key,
+                crate::baseline::snapshot::PersistenceBaseline {
+                    hash,
+                    persistence_type: ptype,
+                    semantic_kind: sem_kind,
+                    semantic_hash: sem_hash,
+                    semantic_summary: sem_summary,
+                    semantic_features: sem_features,
+                },
+            );
+            dirty = true;
+        }
+    }
+    if dirty {
+        snapshot.id = uuid::Uuid::new_v4().to_string();
+        snapshot.created_at = Utc::now();
+        let _ = store.save_baseline_snapshot(&snapshot);
+    }
+}
+
 fn reject_receipt(command_id: &str, state: &str, detail: String) -> CommandExecReceipt {
     CommandExecReceipt {
         command_id: command_id.to_string(),
@@ -586,6 +680,7 @@ pub fn execute_signed_command(
                 &cmd.args,
             ) {
                 Ok(outcome) => {
+                    sync_baseline_for_changed_files(store, &outcome.changed_files);
                     let checks = evaluate_sca(config, Path::new("/"), &[], &[], Some(store));
                     let _ = save_latest_sca_checks(store, &checks);
                     CommandExecReceipt {

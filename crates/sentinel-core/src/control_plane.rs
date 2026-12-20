@@ -793,20 +793,44 @@ pub fn validate_remote_command(
     }
 }
 
-pub fn is_forbidden_forensic_file_path(raw: &str) -> bool {
-    let clean = raw.trim().replace('\\', "/").to_ascii_lowercase();
-    let is_abs = if cfg!(windows) {
-        clean.starts_with('/')
-            || (clean.len() >= 3
-                && clean.as_bytes()[0].is_ascii_alphabetic()
-                && clean.as_bytes()[1] == b':'
-                && clean.as_bytes()[2] == b'/')
-    } else {
-        clean.starts_with('/')
-    };
-    if !is_abs || clean.contains("..") || clean.len() > 512 {
-        return true;
+fn normalize_forensic_lexical_path(raw: &str) -> Option<String> {
+    let normalized_slashes = raw.trim().replace('\\', "/");
+    if normalized_slashes.is_empty() || normalized_slashes.len() > 512 {
+        return None;
     }
+    let lowered = normalized_slashes.to_ascii_lowercase();
+    let (prefix, rest) = if let Some(r) = lowered.strip_prefix('/') {
+        ("/", r)
+    } else if cfg!(windows)
+        && lowered.len() >= 3
+        && lowered.as_bytes()[0].is_ascii_alphabetic()
+        && lowered.as_bytes()[1] == b':'
+        && lowered.as_bytes()[2] == b'/'
+    {
+        (&lowered[..3], &lowered[3..])
+    } else {
+        return None;
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Some(prefix.to_string());
+    }
+    Some(format!("{prefix}{}", parts.join("/")))
+}
+
+pub fn is_forbidden_forensic_file_path(raw: &str) -> bool {
+    let Some(clean) = normalize_forensic_lexical_path(raw) else {
+        return true;
+    };
     let fname = clean.rsplit('/').next().unwrap_or("");
     if matches!(
         clean.as_str(),
@@ -819,7 +843,20 @@ pub fn is_forbidden_forensic_file_path(raw: &str) -> bool {
     ) {
         return true;
     }
+    if clean.starts_with("/etc/sudoers.d/")
+        || clean == "/etc/sudoers.d"
+        || clean.starts_with("/etc/vps-sentinel/")
+        || clean == "/etc/vps-sentinel"
+        || clean.starts_with("/etc/liteguard-agent/")
+        || clean == "/etc/liteguard-agent"
+        || clean.starts_with("/etc/liteguard-panel/")
+        || clean == "/etc/liteguard-panel"
+        || (clean.starts_with("/proc/") && (fname == "environ" || fname == "mem" || fname == "maps"))
+    {
+        return true;
+    }
     if clean.contains("/.ssh/")
+        || clean.ends_with("/.ssh")
         || clean.contains("/.gnupg/")
         || clean.contains("/.aws/")
         || clean.contains("/.kube/")
@@ -921,6 +958,7 @@ fn validate_inspect_forensics_args(args: &Value) -> Result<(), String> {
         "service_auth" => {
             if let Some(svc) = obj.get("service").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                 if svc.len() > 64
+                    || svc.starts_with('-')
                     || !svc
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))

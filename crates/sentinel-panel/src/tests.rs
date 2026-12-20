@@ -5594,6 +5594,7 @@ async fn autonomous_l1_boundary_blocks_l2_and_threat_kb_vetoes_protected_ips() {
         ("remediate_risk", json!({ "action": "harden_ssh_password_auth" })),
         ("remediate_risk", json!({ "action": "firewall_block_public_port", "port": 5029, "protocol": "tcp" })),
         ("remediate_risk", json!({ "action": "isolate_mesh_ports" })),
+        ("remediate_risk", json!({ "action": "fix_path_permission", "path": "/etc/shadow", "mode": "0644" })),
     ] {
         let res = crate::policy_v2::dispatch_autonomous_l1_command(
             &state,
@@ -5609,7 +5610,29 @@ async fn autonomous_l1_boundary_blocks_l2_and_threat_kb_vetoes_protected_ips() {
         assert_eq!(res["must_escalate_to_proposal"], json!(true));
     }
 
-    // 2. Threat KB upsert adds public malicious IPs & KB cards while hard-vetoing Tailscale, RFC1918 & rescue IPs
+    // 1b. Forensic path normalization & flag-injection hardening
+    for bad_path in [
+        "/etc//shadow",
+        "/etc/./shadow",
+        "/etc/sudoers.d/90-admin",
+        "/proc/1/environ",
+        "/etc/vps-sentinel/config.toml",
+        "/etc/liteguard-panel/panel.toml",
+    ] {
+        assert!(
+            sentinel_core::control_plane::is_forbidden_forensic_file_path(bad_path),
+            "sensitive/unnormalized path must be blocked: {bad_path}"
+        );
+    }
+    assert!(sentinel_core::control_plane::validate_remote_command(
+        "inspect_forensics",
+        &json!({ "mode": "service_auth", "service": "--version" }),
+        &[],
+        3600
+    )
+    .is_err());
+
+    // 2. Threat KB upsert adds public malicious IPs & KB cards while hard-vetoing Tailscale, RFC1918, rescue IPs & covering CIDRs
     let kb_res = crate::intel_v2::upsert_ai_threat_kb_internal(
         &state,
         &[
@@ -5617,6 +5640,7 @@ async fn autonomous_l1_boundary_blocks_l2_and_threat_kb_vetoes_protected_ips() {
             json!({ "value": "100.89.110.106", "scenario": "bad", "reason": "tailscale must be vetoed" }),
             json!({ "value": "192.168.3.115", "scenario": "bad", "reason": "lan must be vetoed" }),
             json!({ "value": "8.8.4.4", "scenario": "bad", "reason": "rescue ip must be vetoed" }),
+            json!({ "value": "8.8.4.0/24", "scenario": "bad", "reason": "cidr covering rescue ip must be vetoed" }),
         ],
         &[json!({
             "pattern_key": "test-ssrf-kb",
@@ -5633,7 +5657,7 @@ async fn autonomous_l1_boundary_blocks_l2_and_threat_kb_vetoes_protected_ips() {
     assert_eq!(kb_res["added_indicators"], json!(1));
     assert_eq!(kb_res["upserted_kb_entries"], json!(1));
     let skipped = kb_res["skipped_protected_ips"].as_array().unwrap();
-    assert_eq!(skipped.len(), 3, "tailscale, lan, and rescue IP must all be vetoed");
+    assert_eq!(skipped.len(), 4, "tailscale, lan, rescue IP, and CIDR covering rescue IP must all be vetoed");
 
     // Verify public IP is immediately searchable via lookup_ip_intel
     let conn = state.repo.connection.lock().unwrap();

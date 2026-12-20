@@ -1592,6 +1592,8 @@ pub(crate) async fn dispatch_readonly_forensic_command(
                      WHERE n.node_id = ?1
                         OR LOWER(n.node_name) = LOWER(?1)
                         OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+                     ORDER BY CASE WHEN COALESCE(m.status, 'active') NOT IN ('archived', 'revoked') THEN 0 ELSE 1 END,
+                              n.last_seen_at DESC
                      LIMIT 1",
                     params![trimmed_ref],
                     |r| {
@@ -1646,13 +1648,13 @@ pub(crate) async fn dispatch_readonly_forensic_command(
         }
     }
 
-    if node_status == "revoked" {
+    if matches!(node_status.as_str(), "revoked" | "archived") {
         return json!({
             "ok": false,
-            "error": "node_revoked",
+            "error": "node_inactive",
             "node_id": node_id,
             "node_name": node_name,
-            "detail": "目标节点凭据已吊销，禁止下发取证指令"
+            "detail": "目标节点已归档或凭据已吊销，禁止下发取证指令"
         });
     }
     if !remote_enabled {
@@ -1851,7 +1853,6 @@ pub(crate) async fn dispatch_readonly_forensic_command(
 
 const AUTONOMOUS_L1_REMEDIATE_ACTIONS: &[&str] = &[
     "fix_all_improper_permissions",
-    "fix_path_permission",
     "fix_ssh_key_permissions",
     "harden_sshd_log_level",
     "vacuum_agent_db",
@@ -1927,6 +1928,8 @@ pub(crate) async fn dispatch_autonomous_l1_command(
                      WHERE n.node_id = ?1
                         OR LOWER(n.node_name) = LOWER(?1)
                         OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+                     ORDER BY CASE WHEN COALESCE(m.status, 'active') NOT IN ('archived', 'revoked') THEN 0 ELSE 1 END,
+                              n.last_seen_at DESC
                      LIMIT 1",
                     params![trimmed_ref],
                     |r| {

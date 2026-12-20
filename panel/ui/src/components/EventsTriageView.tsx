@@ -148,7 +148,7 @@ export function EventsGroupedTriageSection({
     if (!canReview) return;
     setBusyKey(item.group_key);
     try {
-      const useGlobal = (item.node_id === "*" || mergeAcrossNodes) && canGlobalSuppress;
+      const useGlobal = item.node_id === "*" && canGlobalSuppress;
       const res = await triageEventGroupV2({
         node_id: useGlobal ? "*" : item.node_id,
         rule_id: item.rule_id,
@@ -179,7 +179,7 @@ export function EventsGroupedTriageSection({
     setBusyKey("__bulk__");
     try {
       const payloadItems = selectedItems.map((item) => {
-        const useGlobal = (item.node_id === "*" || mergeAcrossNodes) && canGlobalSuppress;
+        const useGlobal = item.node_id === "*" && canGlobalSuppress;
         return {
           node_id: useGlobal ? "*" : item.node_id,
           rule_id: item.rule_id,
@@ -275,7 +275,7 @@ export function EventsGroupedTriageSection({
                   disabled={aiTriaging}
                   onClick={() => void handleAiAutoTriage()}
                 >
-                  {aiTriaging ? <Loader2 size={13} className="spin" /> : <Bot size={13} />}
+                  {aiTriaging ? <Loader2 size={13} className="lg-spin" /> : <Bot size={13} />}
                   <span>
                     {aiTriaging
                       ? text(language, "AI 实机查证处置中…", "AI verifying…")

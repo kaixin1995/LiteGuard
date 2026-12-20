@@ -961,6 +961,43 @@ fn fix_single_path_permission(
             return Err(SentinelError::Config("拒绝直接修改软链接权限".to_string()));
         }
         let prev = meta.permissions().mode() & 0o7777;
+        let is_dir = meta.file_type().is_dir();
+        if is_dir && (mode_val & 0o100 == 0) {
+            return Err(SentinelError::Config(format!(
+                "拒绝将目录 '{target_path}' 设为不可进入权限 {target_mode}（可能导致 SSH 或系统访问中断）"
+            )));
+        }
+        if matches!(target_path, "/etc/shadow" | "/etc/gshadow") && (mode_val & 0o007 != 0 || mode_val > 0o640) {
+            return Err(SentinelError::Config(format!(
+                "拒绝放宽敏感凭据文件 '{target_path}' 至不安全权限 {target_mode}"
+            )));
+        }
+        if (target_path == "/etc/sudoers" || target_path.starts_with("/etc/sudoers.d/"))
+            && !matches!(mode_val, 0o440 | 0o400)
+        {
+            return Err(SentinelError::Config(format!(
+                "拒绝将 sudoers 文件 '{target_path}' 设为非 0440/0400 权限 {target_mode}（会导致 sudo 失效）"
+            )));
+        }
+        if (target_path == "/root/.ssh" || target_path.ends_with("/.ssh")) && mode_val != 0o700 {
+            return Err(SentinelError::Config(format!(
+                "拒绝将 SSH 目录 '{target_path}' 设为非 0700 权限 {target_mode}（可能触发 OpenSSH StrictModes 拒登）"
+            )));
+        }
+        if (target_path.contains("/.ssh/") || target_path.starts_with("/etc/ssh/ssh_host_"))
+            && !target_path.ends_with(".pub")
+            && !is_dir
+            && (mode_val & 0o077 != 0)
+        {
+            return Err(SentinelError::Config(format!(
+                "拒绝放宽 SSH 私钥/授权文件 '{target_path}' 权限至 {target_mode}（必须仅属主可读写，如 0600）"
+            )));
+        }
+        if !matches!(target_path, "/tmp" | "/var/tmp") && (mode_val & !prev) != 0 {
+            return Err(SentinelError::Config(format!(
+                "拒绝放宽 '{target_path}' 权限（{prev:04o} -> {mode_val:04o}），仅允许单调收紧权限"
+            )));
+        }
         fs::set_permissions(&full, fs::Permissions::from_mode(mode_val))
             .map_err(|e| SentinelError::io(&full, e))?;
         format!("{prev:04o}")

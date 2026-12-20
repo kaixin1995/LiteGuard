@@ -29,6 +29,7 @@ import {
   deleteIntelFeedV2,
   fetchAiAnalysesV2,
   fetchAiProvidersV2,
+  fetchBotProposalsV2,
   fetchIntelFeedsV2,
   fetchIntelSummaryV2,
   fetchMeshSummaryV2,
@@ -1041,7 +1042,7 @@ export function AiIntelView({
           <div className="lg-card">
             <div className="lg-card-head">
               <h3>{text(language, "AI 自动更新危险知识库 & 上游情报联动", "AI Threat Knowledge Base Auto-Enrichment")}</h3>
-              {canOperate && (
+              {isAdmin && (
                 <button
                   type="button"
                   className="lg-btn sm primary"
@@ -1267,11 +1268,20 @@ export function AiIntelView({
                           {isAdmin && (
                             <td>
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                                {f.provider_kind !== "manual" && (
+                                {f.provider_kind === "ai_butler_kb" ? (
+                                  <button
+                                    type="button"
+                                    className="lg-btn sm"
+                                    disabled={Boolean(busyMsg)}
+                                    onClick={() => void handleIntelAiRefresh()}
+                                  >
+                                    <Sparkles size={12} /> {text(language, "AI 更新", "AI Refresh")}
+                                  </button>
+                                ) : f.provider_kind !== "manual" ? (
                                   <button type="button" className="lg-btn sm" onClick={() => void handleSyncFeed(f.id)}>
                                     <RefreshCw size={12} /> {text(language, "立即同步", "Sync")}
                                   </button>
-                                )}
+                                ) : null}
                                 <button
                                   type="button"
                                   className="lg-btn sm danger"
@@ -1350,7 +1360,22 @@ export function AiIntelView({
                           proposal={p}
                           language={language}
                           canOperate={canOperate}
-                          onUpdated={() => void loadAll()}
+                          onUpdated={() => {
+                            void loadAll();
+                            void fetchBotProposalsV2({ status: "all", limit: 40 })
+                              .then((res) => {
+                                const byId = new Map((res.items || []).map((item) => [item.id, item]));
+                                setMeshAiResult((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        proposals: (prev.proposals || []).map((old) => byId.get(old.id) ?? old),
+                                      }
+                                    : prev,
+                                );
+                              })
+                              .catch(() => {});
+                          }}
                         />
                       ))}
                     </div>

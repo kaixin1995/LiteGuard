@@ -1,5 +1,5 @@
 use super::ai_pi::{
-    build_copilot_live_context, cli_fallback_for_action, compose_system_prompt,
+    build_copilot_live_context_scoped, cli_fallback_for_action, compose_system_prompt,
     guardrail_filter_copilot_actions, prompt_char_budget, risk_metadata_for_action,
     run_pi_conversation_with_trace, truncate_str, try_load_provider_or_offline, PiToolContext,
     PiToolTraceEntry,
@@ -28,8 +28,28 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{info, warn};
 use uuid::Uuid;
+
+static PATROL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct PatrolInFlightGuard;
+
+impl PatrolInFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        PATROL_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for PatrolInFlightGuard {
+    fn drop(&mut self) {
+        PATROL_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 const SETTING_PATROL_ENABLED: &str = "ai_bot_patrol_enabled";
 const SETTING_PATROL_INTERVAL_HOURS: &str = "ai_bot_patrol_interval_hours";
@@ -250,7 +270,11 @@ struct ParsedBotTurn {
 
 fn load_node_name_map(conn: &Connection) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT node_id, node_name FROM nodes") {
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name)
+         FROM nodes n
+         LEFT JOIN node_meta m ON m.node_id = n.node_id",
+    ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }) {
@@ -265,9 +289,13 @@ fn load_node_name_map(conn: &Connection) -> BTreeMap<String, String> {
 fn load_online_node_ids(conn: &Connection) -> BTreeSet<String> {
     let cutoff = (Utc::now() - Duration::minutes(35)).to_rfc3339();
     let mut online = BTreeSet::new();
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT node_id FROM nodes WHERE COALESCE(last_seen_at, '') >= ?1")
-    {
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT n.node_id
+         FROM nodes n
+         LEFT JOIN node_meta m ON m.node_id = n.node_id
+         WHERE COALESCE(n.last_seen_at, '') >= ?1
+           AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')",
+    ) {
         if let Ok(rows) = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0)) {
             online.extend(rows.flatten());
         }
@@ -546,14 +574,48 @@ fn resolve_node_id_from_hint(conn: &Connection, hint: &str) -> String {
     if clean.is_empty() {
         return String::new();
     }
-    let map = load_node_name_map(conn);
-    if map.contains_key(clean) {
-        return clean.to_string();
+    // Pass 1: exact match on node_id, node_name, or display_name, preferring active nodes.
+    if let Ok(Some(nid)) = conn
+        .query_row(
+            "SELECT n.node_id
+             FROM nodes n
+             LEFT JOIN node_meta m ON m.node_id = n.node_id
+             WHERE n.node_id = ?1
+                OR LOWER(n.node_name) = LOWER(?1)
+                OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+             ORDER BY CASE WHEN COALESCE(m.status, 'active') NOT IN ('archived', 'revoked') THEN 0 ELSE 1 END,
+                      n.last_seen_at DESC
+             LIMIT 1",
+            params![clean],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    {
+        return nid;
     }
+    // Pass 2: substring fallback on active nodes only.
     let lower = clean.to_ascii_lowercase();
-    for (nid, name) in &map {
-        if name.eq_ignore_ascii_case(clean) || name.to_ascii_lowercase().contains(&lower) {
-            return nid.clone();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT n.node_id, n.node_name, COALESCE(m.display_name, '')
+         FROM nodes n
+         LEFT JOIN node_meta m ON m.node_id = n.node_id
+         WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+         ORDER BY n.last_seen_at DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (nid, name, disp) in rows.flatten() {
+                if name.to_ascii_lowercase().contains(&lower)
+                    || (!disp.is_empty() && disp.to_ascii_lowercase().contains(&lower))
+                {
+                    return nid;
+                }
+            }
         }
     }
     String::new()
@@ -852,6 +914,12 @@ fn sanitize_and_filter_proposals(
             .collect::<String>();
 
         if kind == "triage_events" {
+            // If caller specified a node_id/name hint that failed to resolve, never silently
+            // fall back to empty node_id (which would escalate to global `*` fleet suppression).
+            if !raw_nid.is_empty() && raw_nid != "*" && resolved_nid.is_empty() {
+                blocked_count += 1;
+                continue;
+            }
             let args = &raw["args"];
             let rule_id = args["rule_id"].as_str().map(str::trim).unwrap_or("");
             if rule_id.is_empty() {
@@ -1027,12 +1095,23 @@ fn build_deterministic_butler_findings(
     let node_names = load_node_name_map(conn);
     let online_nodes = load_online_node_ids(conn);
 
-    // 1. Inspect SCA check failures across nodes
+    // 1. Inspect SCA check failures across active nodes
     let mut sca_rows: Vec<(String, String, String)> = Vec::new();
     let sql = if node_filter.is_empty() {
-        "SELECT node_id, check_id, COALESCE(evidence_summary, '') FROM check_results WHERE status = 'fail' ORDER BY node_id, check_id"
+        "SELECT c.node_id, c.check_id, COALESCE(c.evidence_summary, '')
+         FROM check_results c
+         LEFT JOIN node_meta m ON m.node_id = c.node_id
+         WHERE c.status = 'fail'
+           AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+         ORDER BY c.node_id, c.check_id"
     } else {
-        "SELECT node_id, check_id, COALESCE(evidence_summary, '') FROM check_results WHERE status = 'fail' AND node_id = ?1 ORDER BY check_id"
+        "SELECT c.node_id, c.check_id, COALESCE(c.evidence_summary, '')
+         FROM check_results c
+         LEFT JOIN node_meta m ON m.node_id = c.node_id
+         WHERE c.status = 'fail'
+           AND c.node_id = ?1
+           AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+         ORDER BY c.check_id"
     };
     if let Ok(mut stmt) = conn.prepare(sql) {
         let mapper = |r: &rusqlite::Row<'_>| {
@@ -1051,12 +1130,17 @@ fn build_deterministic_butler_findings(
         }
     }
 
-    // 2. Inspect host_control snapshots (permissions & cmd guard)
+    // 2. Inspect host_control snapshots (permissions & cmd guard) on active nodes
     let mut caps_rows: Vec<(String, String, i64)> = Vec::new();
     let caps_sql = if node_filter.is_empty() {
-        "SELECT node_id, COALESCE(capabilities_json, '{}'), COALESCE(remote_control_enabled, 0) FROM node_meta"
+        "SELECT node_id, COALESCE(capabilities_json, '{}'), COALESCE(remote_control_enabled, 0)
+         FROM node_meta
+         WHERE COALESCE(status, 'active') NOT IN ('archived', 'revoked')"
     } else {
-        "SELECT node_id, COALESCE(capabilities_json, '{}'), COALESCE(remote_control_enabled, 0) FROM node_meta WHERE node_id = ?1"
+        "SELECT node_id, COALESCE(capabilities_json, '{}'), COALESCE(remote_control_enabled, 0)
+         FROM node_meta
+         WHERE node_id = ?1
+           AND COALESCE(status, 'active') NOT IN ('archived', 'revoked')"
     };
     if let Ok(mut stmt) = conn.prepare(caps_sql) {
         let mapper = |r: &rusqlite::Row<'_>| {
@@ -1181,8 +1265,15 @@ fn build_deterministic_butler_findings(
     let pending_events: i64 = if node_filter.is_empty() {
         conn.query_row(
             "SELECT COUNT(*) FROM findings f
+             LEFT JOIN node_meta m ON m.node_id = f.node_id
              LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
-             WHERE COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')",
+               AND NOT EXISTS (
+                 SELECT 1 FROM event_reviews r2
+                 WHERE r2.target_type = 'finding' AND r2.target_id = f.id
+                   AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
+               )
+             WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+               AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')",
             [],
             |r| r.get(0),
         )
@@ -1190,8 +1281,16 @@ fn build_deterministic_butler_findings(
     } else {
         conn.query_row(
             "SELECT COUNT(*) FROM findings f
+             LEFT JOIN node_meta m ON m.node_id = f.node_id
              LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
-             WHERE f.node_id = ?1 AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')",
+               AND NOT EXISTS (
+                 SELECT 1 FROM event_reviews r2
+                 WHERE r2.target_type = 'finding' AND r2.target_id = f.id
+                   AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
+               )
+             WHERE f.node_id = ?1
+               AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+               AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')",
             params![node_filter],
             |r| r.get(0),
         )
@@ -1837,7 +1936,9 @@ pub(super) async fn bot_session_chat(
         };
 
         let memories = load_memories_for_prompt(&conn, &effective_scope);
-        let live_ctx = build_copilot_live_context(&conn, &effective_scope);
+        let allowed_list = actor.allowed_node_list();
+        let live_ctx =
+            build_copilot_live_context_scoped(&conn, &effective_scope, allowed_list.as_deref());
         (
             effective_scope,
             title,
@@ -1910,6 +2011,8 @@ pub(super) async fn bot_session_chat(
             allowed_nodes: actor.allowed_node_list(),
             autonomy_mode: autonomy_mode.clone(),
             session_id: session_id.clone(),
+            is_admin: actor.role.can_manage_users(),
+            can_execute_commands: actor.role.can_manage_users() || actor.can_block,
         };
         let mut bot_provider = provider;
         if bot_provider.max_tool_turns > 0 && bot_provider.max_tool_turns < 8 {
@@ -2696,12 +2799,21 @@ pub(super) async fn bot_patrol_settings_update(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_butler_patrol_internal(
     state: &AppState,
     triggered_by: &str,
     node_filter: &str,
     provider_id: &str,
+    allowed_nodes: Option<Vec<String>>,
+    is_admin: bool,
+    can_execute_commands: bool,
+    update_schedule_clock: bool,
+    session_id_override: Option<&str>,
 ) -> Result<Value, String> {
+    let Some(_guard) = PatrolInFlightGuard::try_acquire() else {
+        return Err("已有巡检任务正在执行中，请稍候片刻后再试".to_string());
+    };
     let (live_ctx, memories, det_reply, det_props, autonomy_mode, intel_auto_refresh) = {
         let conn = state
             .repo
@@ -2709,7 +2821,8 @@ pub(super) async fn run_butler_patrol_internal(
             .lock()
             .map_err(|e| format!("db lock error: {e}"))?;
         sync_executing_proposals(&conn);
-        let live_ctx = build_copilot_live_context(&conn, node_filter);
+        let live_ctx =
+            build_copilot_live_context_scoped(&conn, node_filter, allowed_nodes.as_deref());
         let memories = load_memories_for_prompt(&conn, node_filter);
         let (dr, dp) = build_deterministic_butler_findings(&conn, node_filter);
         let am = read_autonomy_mode(&conn);
@@ -2717,11 +2830,34 @@ pub(super) async fn run_butler_patrol_internal(
         (live_ctx, memories, dr, dp, am, iar)
     };
 
-    if intel_auto_refresh {
+    if intel_auto_refresh && is_admin && update_schedule_clock {
         let _ = super::intel_v2::sync_all_enabled_feeds_internal(state).await;
     }
 
-    let session_id = "butler-patrol-feed".to_string();
+    let session_id = session_id_override
+        .filter(|s| !s.is_empty())
+        .unwrap_or("butler-patrol-feed")
+        .to_string();
+    let session_scope = if allowed_nodes.is_some() {
+        node_filter.to_string()
+    } else {
+        String::new()
+    };
+    {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(|e| format!("db lock error: {e}"))?;
+        let now_pre = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "INSERT INTO ai_bot_sessions (id, owner_user_id, owner_username, title, node_scope, summary_text, created_at, updated_at)
+             VALUES (?1, '', ?2, '管家主动巡检简报', ?3, '', ?4, ?4)
+             ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![session_id, triggered_by, session_scope, now_pre],
+        );
+    }
+
     let maybe_provider = try_load_provider_or_offline(state, provider_id, "patrol")
         .ok()
         .flatten();
@@ -2746,10 +2882,12 @@ pub(super) async fn run_butler_patrol_internal(
                 truncate_str(&live_ctx.to_string(), primary_chars.min(18_000))
             );
             let patrol_tool_ctx = PiToolContext {
-                actor_name: "ai-bot-patrol".to_string(),
-                allowed_nodes: None,
+                actor_name: format!("ai-bot-patrol:{triggered_by}"),
+                allowed_nodes: allowed_nodes.clone(),
                 autonomy_mode: autonomy_mode.clone(),
                 session_id: session_id.clone(),
+                is_admin,
+                can_execute_commands,
             };
             match run_pi_conversation_with_trace(
                 state,
@@ -2812,7 +2950,7 @@ pub(super) async fn run_butler_patrol_internal(
             "INSERT INTO ai_bot_sessions (id, owner_user_id, owner_username, title, node_scope, summary_text, created_at, updated_at)
              VALUES (?1, '', ?2, '管家主动巡检简报', ?3, '', ?4, ?4)
              ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
-            params![session_id, triggered_by, node_filter, now],
+            params![session_id, triggered_by, session_scope, now],
         );
         let _ = conn.execute(
             "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at, tool_trace_json)
@@ -2828,16 +2966,28 @@ pub(super) async fn run_butler_patrol_internal(
                 tool_trace_json
             ],
         );
-        let (safe_props, _) =
+        let (mut safe_props, _) =
             sanitize_and_filter_proposals(&conn, &raw_proposals, node_filter, true);
+        if let Some(ref allowed) = allowed_nodes {
+            safe_props.retain(|p| {
+                let nid = p["node_id"].as_str().unwrap_or("");
+                !nid.is_empty() && allowed.iter().any(|a| a == nid)
+            });
+        }
         let stored = persist_proposals_for_turn(&conn, &session_id, &msg_id, "patrol", &safe_props);
-        write_panel_setting(&conn, SETTING_PATROL_LAST_RUN_AT, &now);
-        write_panel_setting(&conn, SETTING_AUTO_TRIAGE_LAST_AT, &now);
-        write_panel_setting(
-            &conn,
-            SETTING_PATROL_LAST_SUMMARY,
-            &truncate_str(&summary_reply, 600),
-        );
+        // Only update global watermarks for full-fleet patrols so single-node or event-driven
+        // runs never starve scheduled patrols or mask new events on other nodes.
+        if node_filter.is_empty() && allowed_nodes.is_none() {
+            if update_schedule_clock {
+                write_panel_setting(&conn, SETTING_PATROL_LAST_RUN_AT, &now);
+            }
+            write_panel_setting(&conn, SETTING_AUTO_TRIAGE_LAST_AT, &now);
+            write_panel_setting(
+                &conn,
+                SETTING_PATROL_LAST_SUMMARY,
+                &truncate_str(&summary_reply, 600),
+            );
+        }
         stored
     };
 
@@ -2871,16 +3021,28 @@ pub(super) async fn bot_patrol_run(
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
     require_bot_operator(&actor, &request_id)?;
     require_bot_node_scope(&actor, req.node_id.trim(), false, &request_id)?;
+    let scoped_session = if actor.allowed_node_list().is_some() {
+        Some(format!("butler-patrol-{}", actor.id))
+    } else {
+        None
+    };
+    let is_full_admin = actor.role.can_manage_users();
+    let can_exec = is_full_admin || actor.can_block;
     let out = run_butler_patrol_internal(
         &state,
         &actor.username,
         req.node_id.trim(),
         req.provider_id.trim(),
+        actor.allowed_node_list(),
+        is_full_admin,
+        can_exec,
+        req.node_id.trim().is_empty() && actor.allowed_node_list().is_none(),
+        scoped_session.as_deref(),
     )
     .await
     .map_err(|e| {
         V2ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::CONFLICT,
             "patrol_failed",
             e,
             &request_id,
@@ -3023,7 +3185,8 @@ fn has_new_unreviewed_events_for_auto_triage(conn: &Connection) -> bool {
              LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
                AND NOT EXISTS (
                  SELECT 1 FROM event_reviews r2
-                 WHERE r2.target_type = 'finding' AND r2.target_id = f.id AND r2.created_at > r.created_at
+                 WHERE r2.target_type = 'finding' AND r2.target_id = f.id
+                   AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
                )
              WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                AND COALESCE(r.state, 'needs_review') = 'needs_review'",
@@ -3046,7 +3209,8 @@ fn has_new_unreviewed_events_for_auto_triage(conn: &Connection) -> bool {
              LEFT JOIN event_reviews r ON r.target_type = 'baseline_drift' AND r.target_id = b.id
                AND NOT EXISTS (
                  SELECT 1 FROM event_reviews r2
-                 WHERE r2.target_type = 'baseline_drift' AND r2.target_id = b.id AND r2.created_at > r.created_at
+                 WHERE r2.target_type = 'baseline_drift' AND r2.target_id = b.id
+                   AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
                )
              WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                AND COALESCE(r.state, 'needs_review') = 'needs_review'",
@@ -3103,7 +3267,19 @@ pub(super) fn spawn_butler_patrol_scheduler(state: AppState) {
                     "auto-events"
                 };
                 info!(trigger = reason, "AI Security Butler autonomous patrol triggered");
-                if let Err(err) = run_butler_patrol_internal(&state, reason, "", "").await {
+                if let Err(err) = run_butler_patrol_internal(
+                    &state,
+                    reason,
+                    "",
+                    "",
+                    None,
+                    true,
+                    true,
+                    should_run_scheduled,
+                    None,
+                )
+                .await
+                {
                     warn!(trigger = reason, error = %err, "scheduled AI Butler patrol failed");
                 }
                 if should_run_scheduled {
@@ -3115,7 +3291,7 @@ pub(super) fn spawn_butler_patrol_scheduler(state: AppState) {
                         .map(|c| read_intel_auto_refresh(&c))
                         .unwrap_or(true);
                     if auto_intel {
-                        let _ = run_ai_threat_kb_refresh_internal(&state, "scheduler", "").await;
+                        let _ = run_ai_threat_kb_refresh_internal(&state, "scheduler", "", true).await;
                     }
                 }
             }
@@ -3137,8 +3313,13 @@ pub(super) async fn run_ai_threat_kb_refresh_internal(
     state: &AppState,
     actor_name: &str,
     provider_id: &str,
+    sync_feeds: bool,
 ) -> Result<Value, String> {
-    let feed_sync = super::intel_v2::sync_all_enabled_feeds_internal(state).await;
+    let feed_sync = if sync_feeds {
+        super::intel_v2::sync_all_enabled_feeds_internal(state).await
+    } else {
+        json!({ "synced_feeds": 0, "skipped": true })
+    };
 
     let (fleet_attack_snapshot, seed_indicators, seed_entries) = {
         let conn = state
@@ -3227,7 +3408,7 @@ pub(super) async fn run_ai_threat_kb_refresh_internal(
             "SELECT f.rule_id, f.category, f.severity, COUNT(*) AS cnt, MAX(f.title), MAX(f.subject)
              FROM findings f
              LEFT JOIN node_meta m ON m.node_id = f.node_id
-             WHERE COALESCE(m.status, 'active') != 'archived'
+             WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                AND f.severity IN ('critical', 'high')
              GROUP BY f.rule_id
              ORDER BY cnt DESC
@@ -3330,18 +3511,15 @@ pub(super) async fn run_ai_threat_kb_refresh_internal(
             allowed_nodes: None,
             autonomy_mode: "approval_only".to_string(),
             session_id: String::new(),
+            is_admin: true,
+            can_execute_commands: false,
         };
         if let Ok((raw, _, _, _)) =
             run_pi_conversation_with_trace(state, &provider, &sys, &[("user".to_string(), prompt)], false, &ctx)
                 .await
         {
-            let trimmed = raw
-                .trim()
-                .trim_start_matches("```json")
-                .trim_start_matches("```")
-                .trim_end_matches("```")
-                .trim();
-            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            let parsed_opt = extract_json_object(&raw).or_else(|| serde_json::from_str::<Value>(raw.trim()).ok());
+            if let Some(parsed) = parsed_opt {
                 let ai_inds = parsed["indicators"].as_array().cloned().unwrap_or_default();
                 let ai_kbs = parsed["kb_entries"].as_array().cloned().unwrap_or_default();
                 if !ai_inds.is_empty() || !ai_kbs.is_empty() {
@@ -3383,11 +3561,16 @@ pub(super) async fn intel_ai_refresh(
     let request_id = request_id_from_headers(&headers);
     let (actor, _) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
-    require_bot_operator(&actor, &request_id)?;
+    require_bot_admin(&actor, &request_id)?;
     let req = body.map(|b| b.0).unwrap_or_default();
-    let _ = req.sync_feeds;
-    let out = run_ai_threat_kb_refresh_internal(&state, &actor.username, req.provider_id.trim())
-        .await
+    let sync_feeds = req.sync_feeds.unwrap_or(true);
+    let out = run_ai_threat_kb_refresh_internal(
+        &state,
+        &actor.username,
+        req.provider_id.trim(),
+        sync_feeds,
+    )
+    .await
         .map_err(|e| {
             V2ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3482,9 +3665,42 @@ pub(super) async fn mesh_ai_audit(
             }
         }
         let am = read_autonomy_mode(&conn);
-        let ctx = build_copilot_live_context(&conn, req.node_id.trim());
+        let allowed_list = actor.allowed_node_list();
+        let ctx = build_copilot_live_context_scoped(&conn, req.node_id.trim(), allowed_list.as_deref());
         (nodes_vec, am, ctx)
     };
+
+    let audit_session_id = if actor.allowed_node_list().is_some() {
+        format!("butler-mesh-audit-{}", actor.id)
+    } else {
+        "butler-mesh-audit".to_string()
+    };
+    let audit_session_scope = if actor.allowed_node_list().is_some() {
+        req.node_id.trim().to_string()
+    } else {
+        String::new()
+    };
+    {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let now_pre = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "INSERT INTO ai_bot_sessions (id, owner_user_id, owner_username, title, node_scope, summary_text, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'Tailscale 防连锁体检', ?4, '', ?5, ?5)
+             ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![
+                audit_session_id,
+                if actor.allowed_node_list().is_some() { actor.id.as_str() } else { "" },
+                actor.username,
+                audit_session_scope,
+                now_pre
+            ],
+        );
+    }
 
     // Proactively collect live Tailscale + anti-lockout forensic snapshots in parallel across online nodes
     let mut join_set = tokio::task::JoinSet::new();
@@ -3545,7 +3761,9 @@ pub(super) async fn mesh_ai_audit(
             actor_name: actor.username.clone(),
             allowed_nodes: actor.allowed_node_list(),
             autonomy_mode: autonomy_mode.clone(),
-            session_id: "butler-mesh-audit".to_string(),
+            session_id: audit_session_id.clone(),
+            is_admin: actor.role.can_manage_users(),
+            can_execute_commands: actor.role.can_manage_users() || actor.can_block,
         };
         if let Ok((raw, _, _, trace)) = run_pi_conversation_with_trace(
             &state,
@@ -3559,13 +3777,8 @@ pub(super) async fn mesh_ai_audit(
         {
             tool_trace = trace;
             provider_used = format!("{} / {}", provider.name, provider.model);
-            let cleaned = raw
-                .trim()
-                .trim_start_matches("```json")
-                .trim_start_matches("```")
-                .trim_end_matches("```")
-                .trim();
-            if let Ok(parsed) = serde_json::from_str::<Value>(cleaned) {
+            let parsed_opt = extract_json_object(&raw).or_else(|| serde_json::from_str::<Value>(raw.trim()).ok());
+            if let Some(parsed) = parsed_opt {
                 summary_report = parsed["report_markdown"]
                     .as_str()
                     .or_else(|| parsed["reply"].as_str())
@@ -3617,25 +3830,46 @@ pub(super) async fn mesh_ai_audit(
         summary_report = lines.join("\n");
     }
 
-    let stored_props = if raw_proposals.is_empty() {
-        Vec::new()
-    } else {
+    let now_done = Utc::now().to_rfc3339();
+    let audit_msg_id = Uuid::new_v4().to_string();
+    let trace_json = serde_json::to_string(&tool_trace).unwrap_or_else(|_| "[]".to_string());
+    let stored_props = {
         let conn = state
             .repo
             .connection
             .lock()
             .map_err(sqlite_lock_error)
             .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
-        let now = Utc::now().to_rfc3339();
         let _ = conn.execute(
-            "INSERT INTO ai_bot_sessions (id, owner_user_id, owner_username, title, node_scope, summary_text, created_at, updated_at)
-             VALUES ('butler-mesh-audit', '', ?1, 'Tailscale 防连锁体检', '', '', ?2, ?2)
-             ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
-            params![actor.username, now],
+            "INSERT INTO ai_bot_messages (id, session_id, role, content, tool_calls_count, provider_name, model_name, created_at, tool_trace_json)
+             VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, '', ?6, ?7)",
+            params![
+                audit_msg_id,
+                audit_session_id,
+                summary_report,
+                tool_trace.len() as i64,
+                provider_used,
+                now_done,
+                trace_json
+            ],
         );
-        let (safe_props, _) =
-            sanitize_and_filter_proposals(&conn, &raw_proposals, req.node_id.trim(), true);
-        persist_proposals_for_turn(&conn, "butler-mesh-audit", "", "mesh_audit", &safe_props)
+        if raw_proposals.is_empty() {
+            Vec::new()
+        } else {
+            let (mut safe_props, _) =
+                sanitize_and_filter_proposals(&conn, &raw_proposals, req.node_id.trim(), true);
+            safe_props.retain(|p| {
+                let nid = p["node_id"].as_str().unwrap_or("");
+                !nid.is_empty() && actor.allows_node(nid)
+            });
+            persist_proposals_for_turn(
+                &conn,
+                &audit_session_id,
+                &audit_msg_id,
+                "mesh_audit",
+                &safe_props,
+            )
+        }
     };
 
     Ok(json_with_request_id(

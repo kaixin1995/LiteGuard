@@ -377,13 +377,13 @@ fn detect_systemd_service_name() -> Option<&'static str> {
     None
 }
 
-fn ensure_systemd_unit_writable_bin_dir(service_name: &str, target_path: &Path) {
+fn ensure_systemd_unit_writable_bin_dir(service_name: &str, target_path: &Path) -> bool {
     let Some(bin_dir) = target_path.parent().and_then(|p| p.to_str()) else {
-        return;
+        return false;
     };
     let unit_path = PathBuf::from(format!("/etc/systemd/system/{service_name}.service"));
     let Ok(raw) = fs::read_to_string(&unit_path) else {
-        return;
+        return false;
     };
     let mut updated_lines = Vec::new();
     let mut saw_rw_paths = false;
@@ -444,8 +444,10 @@ fn ensure_systemd_unit_writable_bin_dir(service_name: &str, target_path: &Path) 
                 service = service_name,
                 bin_dir, "updated systemd sandbox & ReadWritePaths for remediation and self-upgrade"
             );
+            return true;
         }
     }
+    false
 }
 
 fn pending_upgrade_marker_path(config: &SentinelConfig) -> PathBuf {
@@ -831,6 +833,17 @@ pub async fn perform_panel_upgrade(
         && !previous_sha256.is_empty()
         && previous_sha256.eq_ignore_ascii_case(&manifest.sha256)
     {
+        let mut restarted_service = None;
+        let mut extra_note = String::new();
+        if !opts.from_daemon_control && !opts.check_only {
+            if let Some(svc) = detect_systemd_service_name() {
+                if ensure_systemd_unit_writable_bin_dir(svc, &target_path) {
+                    let _ = Command::new("systemctl").args(["restart", svc]).status();
+                    restarted_service = Some(svc.to_string());
+                    extra_note = "；已同步修复旧版 systemd 只读沙箱并重载服务。".to_string();
+                }
+            }
+        }
         return Ok(UpgradeOutcome {
             status: "up_to_date".to_string(),
             previous_version: previous_version.clone(),
@@ -839,9 +852,10 @@ pub async fn perform_panel_upgrade(
             previous_sha256,
             target_sha256: manifest.sha256,
             binary_path: target_path.display().to_string(),
-            restarted_service: None,
-            detail: "当前采集端已运行服务端最新构建（版本与 SHA-256 完全一致），无需重复升级。"
-                .to_string(),
+            restarted_service,
+            detail: format!(
+                "当前采集端已运行服务端最新构建（版本与 SHA-256 完全一致），无需重复升级{extra_note}"
+            ),
         });
     }
 
@@ -986,7 +1000,7 @@ pub async fn perform_panel_upgrade(
     let detected_svc = detect_systemd_service_name().map(str::to_string);
     if !opts.from_daemon_control {
         if let Some(svc) = detected_svc.as_deref() {
-            ensure_systemd_unit_writable_bin_dir(svc, &target_path);
+            let _ = ensure_systemd_unit_writable_bin_dir(svc, &target_path);
         }
     }
 

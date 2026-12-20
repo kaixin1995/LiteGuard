@@ -99,6 +99,7 @@ struct NodeSummaryRecord {
     agent_version: String,
     last_seen_at: String,
     remote_control_enabled: bool,
+    status: String,
 }
 
 fn node_names_and_meta(conn: &Connection) -> Result<NodeMetaSnapshot, PanelApiError> {
@@ -106,7 +107,8 @@ fn node_names_and_meta(conn: &Connection) -> Result<NodeMetaSnapshot, PanelApiEr
     let mut nodes = HashMap::new();
     let mut stmt = conn.prepare(
         "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, n.node_id),
-                n.agent_version, n.last_seen_at, COALESCE(m.remote_control_enabled, 0)
+                n.agent_version, n.last_seen_at, COALESCE(m.remote_control_enabled, 0),
+                COALESCE(m.status, 'active')
          FROM nodes n
          LEFT JOIN node_meta m ON m.node_id = n.node_id",
     )?;
@@ -117,9 +119,10 @@ fn node_names_and_meta(conn: &Connection) -> Result<NodeMetaSnapshot, PanelApiEr
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, i64>(4)? != 0,
+            r.get::<_, String>(5)?,
         ))
     })? {
-        let (nid, name, ver, seen, rc) = row?;
+        let (nid, name, ver, seen, rc, status) = row?;
         names.insert(nid.clone(), name.clone());
         nodes.insert(
             nid,
@@ -128,6 +131,7 @@ fn node_names_and_meta(conn: &Connection) -> Result<NodeMetaSnapshot, PanelApiEr
                 agent_version: ver,
                 last_seen_at: seen,
                 remote_control_enabled: rc,
+                status,
             },
         );
     }
@@ -505,7 +509,9 @@ pub(crate) fn build_posture_report_snapshot(
             let nname = node_names.get(nid).map(String::as_str).unwrap_or(nid);
             return nid == nf || nname == nf;
         }
-        true
+        !nodes_info
+            .get(nid)
+            .is_some_and(|info| matches!(info.status.as_str(), "archived" | "revoked"))
     };
 
     // 1. Node summary
@@ -546,11 +552,17 @@ pub(crate) fn build_posture_report_snapshot(
 
     if let Ok(mut stmt) = conn.prepare(
         "SELECT f.id, f.node_id, f.rule_id, f.title, f.severity, f.category, f.subject, f.timestamp,
-                COALESCE(pr.verdict, fr.verdict, 'needs_review') AS state
+                COALESCE(er.state, pr.verdict, fr.verdict, 'needs_review') AS state
          FROM findings f
+         LEFT JOIN event_reviews er ON er.target_type = 'finding' AND er.target_id = f.id
+           AND NOT EXISTS (
+             SELECT 1 FROM event_reviews er2
+             WHERE er2.target_type = 'finding' AND er2.target_id = f.id
+               AND (er2.created_at > er.created_at OR (er2.created_at = er.created_at AND er2.id > er.id))
+           )
          LEFT JOIN panel_reviews pr ON pr.target_type = 'finding' AND pr.target_id = f.id
          LEFT JOIN finding_reviews fr ON fr.finding_id = f.id
-         ORDER BY f.timestamp DESC LIMIT 400",
+         ORDER BY f.timestamp DESC LIMIT 600",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((

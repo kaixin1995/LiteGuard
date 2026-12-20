@@ -3041,6 +3041,8 @@ pub(super) fn is_trusted_liteguard_self_subject(subject: &str) -> bool {
             | "liteguard-panel.service"
             | "/etc/vps-sentinel/config.toml"
             | "/etc/liteguard-agent/config.toml"
+            | "/etc/profile.d/99-liteguard-cmd-guard.sh"
+            | "/etc/ssh/sshd_config.d/99-liteguard-hardening.conf"
     ) || clean.starts_with("/etc/liteguard-panel/")
         || clean.starts_with("/opt/liteguard-panel/web/")
 }
@@ -3658,8 +3660,8 @@ impl Repository {
             if !scope_contains(allowed_nodes, &node_id) {
                 return;
             }
-            if let Some(nf) = filter.node_id.as_deref() {
-                if !nf.is_empty() && node_id != nf {
+            if let Some(nf) = filter.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if node_id != nf {
                     return;
                 }
             } else if archived_nodes.contains(&node_id) {
@@ -3838,7 +3840,14 @@ impl Repository {
                     continue;
                 }
             }
-            let single_node_id = if !merge_across_nodes && acc.node_ids.len() == 1 {
+            let explicit_node = filter
+                .node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let single_node_id = if let Some(nf) = explicit_node {
+                nf.to_string()
+            } else if !merge_across_nodes && acc.node_ids.len() == 1 {
                 acc.node_ids.iter().next().cloned().unwrap_or_default()
             } else {
                 "*".to_string()
@@ -3920,7 +3929,8 @@ impl Repository {
         allowed_nodes: Option<&[String]>,
     ) -> Result<Value, PanelApiError> {
         let normalized_state = normalize_v2_event_state(input.state)?;
-        let rule_id = input.rule_id.trim();
+        let rule_id_owned = input.rule_id.trim().to_ascii_uppercase();
+        let rule_id = rule_id_owned.as_str();
         if rule_id.is_empty() || rule_id.len() > 128 {
             return Err(PanelApiError::detail(
                 StatusCode::BAD_REQUEST,
@@ -3960,11 +3970,27 @@ impl Repository {
         let subject_pattern = if input.match_all_subjects {
             "*".to_string()
         } else {
-            input
+            let clean_subj = input
                 .subject
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "*".to_string())
+                .filter(|s| !s.is_empty());
+            match clean_subj {
+                Some(s) => s,
+                None => {
+                    return Err(PanelApiError::detail(
+                        StatusCode::BAD_REQUEST,
+                        "subject_required",
+                        "未开启全部对象匹配时必须指定精确的对象 subject",
+                    ));
+                }
+            }
+        };
+        let subject_matches = |subj: &str| -> bool {
+            if input.match_all_subjects {
+                suppression_subject_matches(&subject_pattern, subj)
+            } else {
+                subj == subject_pattern
+            }
         };
 
         let now = Utc::now().to_rfc3339();
@@ -3978,7 +4004,7 @@ impl Repository {
         let mut to_review: Vec<(&'static str, String, String)> = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT id, node_id, subject FROM findings WHERE rule_id = ?1",
+                "SELECT id, node_id, subject FROM findings WHERE UPPER(rule_id) = ?1",
             )?;
             let rows = stmt.query_map(params![rule_id], |r| {
                 Ok((
@@ -3997,7 +4023,7 @@ impl Repository {
                         continue;
                     }
                 }
-                if !suppression_subject_matches(&subject_pattern, &subj) {
+                if !subject_matches(&subj) {
                     continue;
                 }
                 let st = review_states
@@ -4013,7 +4039,7 @@ impl Repository {
         // Collect & resolve matching unresolved baseline_drifts
         {
             let mut stmt = tx.prepare(
-                "SELECT id, node_id, subject FROM baseline_drifts WHERE rule_id = ?1",
+                "SELECT id, node_id, subject FROM baseline_drifts WHERE UPPER(rule_id) = ?1",
             )?;
             let rows = stmt.query_map(params![rule_id], |r| {
                 Ok((
@@ -4032,7 +4058,7 @@ impl Repository {
                         continue;
                     }
                 }
-                if !suppression_subject_matches(&subject_pattern, &subj) {
+                if !subject_matches(&subj) {
                     continue;
                 }
                 let st = review_states
@@ -4065,7 +4091,7 @@ impl Repository {
                         continue;
                     }
                 }
-                if !suppression_subject_matches(&subject_pattern, &title) {
+                if !subject_matches(&title) {
                     continue;
                 }
                 let st = review_states

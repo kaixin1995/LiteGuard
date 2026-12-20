@@ -127,7 +127,7 @@ fn build_timestamp_tokens(raw_ts: &str, window_minutes: i64) -> Vec<String> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         let utc = dt.with_timezone(&Utc);
         let local = dt.with_timezone(&Local);
-        let span = window_minutes.clamp(1, 15);
+        let span = window_minutes.clamp(1, 60);
         for offset in -span..=span {
             let u = utc + Duration::minutes(offset);
             let l = local + Duration::minutes(offset);
@@ -139,6 +139,7 @@ fn build_timestamp_tokens(raw_ts: &str, window_minutes: i64) -> Vec<String> {
             tokens.insert(l.format("%Y-%m-%d %H:%M").to_string());
             tokens.insert(u.format("%Y-%m-%dT%H:%M").to_string());
             tokens.insert(l.format("%Y-%m-%dT%H:%M").to_string());
+            tokens.insert(u.format("%Y/%m/%d %H:%M").to_string());
             tokens.insert(l.format("%Y/%m/%d %H:%M").to_string());
         }
     } else {
@@ -404,6 +405,18 @@ fn inspect_file_summary(args: &Value) -> SentinelResult<Value> {
             "is_file": false,
         }));
     }
+    // Canonicalize to block parent-directory symlink traversal (e.g. /tmp/link_to_etc/shadow).
+    let canonical = fs::canonicalize(path).map_err(|e| SentinelError::io(path, e))?;
+    let canonical_str = canonical.to_string_lossy();
+    let check_canonical = canonical_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(canonical_str.as_ref());
+    if is_forbidden_forensic_file_path(check_canonical) {
+        return Err(SentinelError::Config(format!(
+            "refused to inspect forbidden or sensitive canonical path: {raw_path}"
+        )));
+    }
+    let path = canonical.as_path();
 
     let size_bytes = meta.len();
     let mtime = meta
@@ -581,14 +594,52 @@ fn try_decode_printable_b64(token: &str) -> Option<String> {
 }
 
 fn run_readonly_cmd(program: &str, args: &[&str], max_bytes: usize) -> Option<String> {
-    let output = std::process::Command::new(program).args(args).output().ok()?;
-    let mut combined = output.stdout;
-    if combined.is_empty() && !output.stderr.is_empty() {
-        combined = output.stderr;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe.take() {
+            let _ = r.by_ref().take(max_bytes as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe.take() {
+            let _ = r.by_ref().take((max_bytes.min(16 * 1024)) as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    let st = status?;
+    if !st.success() && stdout.is_empty() {
+        return None;
     }
-    if combined.len() > max_bytes {
-        combined.truncate(max_bytes);
-    }
+    let combined = if stdout.is_empty() { stderr } else { stdout };
     Some(String::from_utf8_lossy(&combined).into_owned())
 }
 
@@ -742,20 +793,20 @@ fn inspect_service_auth(args: &Value) -> SentinelResult<Value> {
 
     let mut service_status: Vec<String> = Vec::new();
     let mut service_unit_preview: Vec<String> = Vec::new();
-    if !service.is_empty() {
+    if !service.is_empty() && !service.starts_with('-') {
         if let Some(out) = run_readonly_cmd(
             "systemctl",
-            &["status", service, "--no-pager", "-n", "25"],
+            &["status", "--no-pager", "-n", "25", "--", service],
             64 * 1024,
         ) {
             for line in out.lines().take(35) {
                 service_status.push(mask_inline_secrets(line));
             }
         }
-        if let Some(out) = run_readonly_cmd("systemctl", &["cat", service, "--no-pager"], 32 * 1024)
+        if let Some(out) = run_readonly_cmd("systemctl", &["cat", "--no-pager", "--", service], 32 * 1024)
         {
             for line in out.lines().take(45) {
-                let lower = line.to_ascii_lowercase();
+                let lower = line.trim_start().to_ascii_lowercase();
                 if lower.starts_with("environment=") || lower.contains("environmentfile") {
                     service_unit_preview
                         .push("[line masked: systemd Environment config]".to_string());
@@ -772,7 +823,10 @@ fn inspect_service_auth(args: &Value) -> SentinelResult<Value> {
         &["-u", "ssh", "-u", "sshd", "-n", "120", "--no-pager"],
         128 * 1024,
     )
-    .filter(|s| !s.trim().is_empty())
+    .filter(|s| {
+        let t = s.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("-- no entries --")
+    })
     .or_else(|| read_tail_text(Path::new("/var/log/auth.log"), 512 * 1024))
     .or_else(|| read_tail_text(Path::new("/var/log/secure"), 512 * 1024));
     if let Some(raw) = auth_raw {
@@ -879,10 +933,15 @@ fn inspect_tailscale_mesh() -> SentinelResult<Value> {
     if let Some(out) = run_readonly_cmd("ss", &["-tulnp"], 128 * 1024) {
         for line in out.lines().skip(1) {
             let t = line.trim();
-            let on_wildcard_or_mesh = t.contains("0.0.0.0:")
-                || t.contains("[::]:")
-                || t.contains("*:")
-                || t.contains("100.");
+            let local_col = t.split_whitespace().nth(4).unwrap_or("");
+            let local_ip = local_col
+                .rsplit_once(':')
+                .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']').split('%').next().unwrap_or(""))
+                .unwrap_or("");
+            let on_wildcard_or_mesh = matches!(local_ip, "0.0.0.0" | "::" | "*")
+                || local_ip
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(sentinel_core::control_plane::is_tailscale_or_mesh_ip);
             if on_wildcard_or_mesh && sensitive_ports.iter().any(|p| t.contains(p)) {
                 mesh_exposed_listeners.push(truncate_chars(t, MAX_LINE_CHARS));
                 if mesh_exposed_listeners.len() >= 35 {

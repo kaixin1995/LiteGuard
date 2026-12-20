@@ -2662,6 +2662,8 @@ pub(super) struct PiToolContext {
     pub allowed_nodes: Option<Vec<String>>,
     pub autonomy_mode: String,
     pub session_id: String,
+    pub is_admin: bool,
+    pub can_execute_commands: bool,
 }
 
 impl Default for PiToolContext {
@@ -2671,7 +2673,16 @@ impl Default for PiToolContext {
             allowed_nodes: None,
             autonomy_mode: "approval_only".to_string(),
             session_id: String::new(),
+            is_admin: false,
+            can_execute_commands: false,
         }
+    }
+}
+
+fn node_allowed_in_scope(allowed_nodes: Option<&[String]>, node_id: &str) -> bool {
+    match allowed_nodes {
+        None => true,
+        Some(list) => list.iter().any(|n| n == node_id),
     }
 }
 
@@ -2785,17 +2796,24 @@ async fn execute_pi_tool_batch(
     tool_limit: usize,
     trace: &mut Vec<PiToolTraceEntry>,
 ) -> Vec<(String, String)> {
+    const MAX_PARALLEL_TOOLS: usize = 8;
+    let total_calls = calls.len();
+    let exec_count = total_calls.min(MAX_PARALLEL_TOOLS);
+    let mut call_meta: Vec<(String, String)> = Vec::with_capacity(total_calls);
     let mut set = tokio::task::JoinSet::new();
-    let total = calls.len().min(8);
-    for (idx, (call_id, fname, fargs)) in calls.into_iter().take(8).enumerate() {
-        let st = state.clone();
-        let ctx = tool_ctx.clone();
-        set.spawn(async move {
-            let started = std::time::Instant::now();
-            let output = execute_readonly_security_tool(&st, &ctx, &fname, &fargs, tool_limit).await;
-            let duration_ms = started.elapsed().as_millis() as u64;
-            (idx, call_id, fname, fargs, output, duration_ms)
-        });
+    for (idx, (call_id, fname, fargs)) in calls.into_iter().enumerate() {
+        call_meta.push((call_id.clone(), fname.clone()));
+        if idx < exec_count {
+            let st = state.clone();
+            let ctx = tool_ctx.clone();
+            set.spawn(async move {
+                let started = std::time::Instant::now();
+                let output =
+                    execute_readonly_security_tool(&st, &ctx, &fname, &fargs, tool_limit).await;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                (idx, call_id, fname, fargs, output, duration_ms)
+            });
+        }
     }
     struct ToolBatchOutcome {
         call_id: String,
@@ -2804,7 +2822,7 @@ async fn execute_pi_tool_batch(
         fargs: Value,
         duration_ms: u64,
     }
-    let mut collected: Vec<Option<ToolBatchOutcome>> = (0..total).map(|_| None).collect();
+    let mut collected: Vec<Option<ToolBatchOutcome>> = (0..exec_count).map(|_| None).collect();
     while let Some(joined) = set.join_next().await {
         if let Ok((idx, call_id, fname, fargs, output, duration_ms)) = joined {
             if idx < collected.len() {
@@ -2818,26 +2836,55 @@ async fn execute_pi_tool_batch(
             }
         }
     }
-    let mut ordered_outputs = Vec::with_capacity(total);
-    for item in collected.into_iter().flatten() {
-        let ToolBatchOutcome {
-            call_id,
-            output,
-            fname,
-            fargs,
-            duration_ms,
-        } = item;
-        let (target, ok, summary) = summarize_pi_tool_call(&fname, &fargs, &output);
-        trace.push(PiToolTraceEntry {
-            step: trace.len() + 1,
-            tool: fname.clone(),
-            kind: classify_pi_tool_kind(&fname).to_string(),
-            target,
-            ok,
-            summary,
-            duration_ms,
-        });
-        ordered_outputs.push((call_id, output));
+    let mut ordered_outputs = Vec::with_capacity(total_calls);
+    for (idx, (fallback_call_id, fallback_fname)) in call_meta.into_iter().enumerate() {
+        if idx < exec_count {
+            if let Some(ToolBatchOutcome {
+                call_id,
+                output,
+                fname,
+                fargs,
+                duration_ms,
+            }) = collected[idx].take()
+            {
+                let (target, ok, summary) = summarize_pi_tool_call(&fname, &fargs, &output);
+                trace.push(PiToolTraceEntry {
+                    step: trace.len() + 1,
+                    tool: fname.clone(),
+                    kind: classify_pi_tool_kind(&fname).to_string(),
+                    target,
+                    ok,
+                    summary,
+                    duration_ms,
+                });
+                ordered_outputs.push((call_id, output));
+            } else {
+                let err_out = json!({
+                    "ok": false,
+                    "error": "tool_task_aborted",
+                    "detail": "工具执行任务异常中断"
+                })
+                .to_string();
+                trace.push(PiToolTraceEntry {
+                    step: trace.len() + 1,
+                    tool: fallback_fname,
+                    kind: "inspect".to_string(),
+                    target: String::new(),
+                    ok: false,
+                    summary: "工具执行任务异常中断".to_string(),
+                    duration_ms: 0,
+                });
+                ordered_outputs.push((fallback_call_id, err_out));
+            }
+        } else {
+            let skip_out = json!({
+                "ok": false,
+                "error": "batch_limit_exceeded",
+                "detail": format!("单轮工具并发上限为 {MAX_PARALLEL_TOOLS} 项，请在下一轮继续调用")
+            })
+            .to_string();
+            ordered_outputs.push((fallback_call_id, skip_out));
+        }
     }
     ordered_outputs
 }
@@ -2992,6 +3039,14 @@ async fn execute_readonly_security_tool(
                 })
                 .to_string();
             }
+            if !tool_ctx.can_execute_commands {
+                return json!({
+                    "ok": false,
+                    "error": "forbidden_command_permission",
+                    "detail": "当前账号未授予远程安全执行权限（can_block），禁止自主下发修复指令；请写入 proposals 待管理员审批。"
+                })
+                .to_string();
+            }
             let node_ref = args["node_id"].as_str().unwrap_or("");
             let cmd_type = args["command_type"].as_str().unwrap_or("remediate_risk");
             let cmd_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -3059,15 +3114,38 @@ async fn execute_readonly_security_tool(
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let target_state = args["state"].as_str().unwrap_or("false_positive").trim();
+            let raw_target_state = args["state"].as_str().unwrap_or("false_positive").trim();
+            let target_state = match super::v2_repo::normalize_v2_event_state(raw_target_state) {
+                Ok(s) => s,
+                Err(_) => {
+                    return json!({
+                        "ok": false,
+                        "error": "invalid_state",
+                        "detail": format!("不支持的事件处置状态: {raw_target_state}")
+                    })
+                    .to_string();
+                }
+            };
             let proof = args["forensic_proof"].as_str().unwrap_or("").trim();
-            let remember_rule = args["remember_rule"]
+            let is_wildcard_subject = subject
+                .map_or(true, |s| s == "*" || s.ends_with('*'));
+            let requested_remember = args["remember_rule"]
                 .as_bool()
-                .unwrap_or(matches!(target_state, "false_positive" | "accepted"));
+                .unwrap_or(matches!(target_state, "false_positive" | "accepted") && !is_wildcard_subject);
+            let remember_rule = requested_remember && !is_wildcard_subject;
             if rule_id.is_empty() {
                 return json!({ "ok": false, "error": "missing_rule_id", "detail": "必须提供 rule_id" }).to_string();
             }
             if matches!(target_state, "false_positive" | "accepted" | "closed") {
+                if is_wildcard_subject {
+                    return json!({
+                        "ok": false,
+                        "must_escalate_to_proposal": true,
+                        "error": "wildcard_subject_requires_human_review",
+                        "detail": "AI 自主归档必须指定精确的对象 subject，严禁按通配符批量静默整条规则；请逐项核查或放入 proposals 待管理员拍板。"
+                    })
+                    .to_string();
+                }
                 if proof.chars().count() < 10 {
                     return json!({
                         "ok": false,
@@ -3085,6 +3163,8 @@ async fn execute_readonly_security_tool(
                             "/etc/systemd/system/liteguard-panel.service"
                                 | "/etc/systemd/system/liteguard-agent.service"
                                 | "/etc/systemd/system/vps-sentinel.service"
+                                | "/etc/profile.d/99-liteguard-cmd-guard.sh"
+                                | "/etc/ssh/sshd_config.d/99-liteguard-hardening.conf"
                         )
                     });
                 if matches!(rule_upper.as_str(), "CHAIN-001" | "PERSIST-001")
@@ -3107,6 +3187,8 @@ async fn execute_readonly_security_tool(
                         "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name)
                          FROM nodes n LEFT JOIN node_meta m ON m.node_id = n.node_id
                          WHERE n.node_id = ?1 OR LOWER(n.node_name) = LOWER(?1) OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+                         ORDER BY CASE WHEN COALESCE(m.status, 'active') NOT IN ('archived', 'revoked') THEN 0 ELSE 1 END,
+                                  n.last_seen_at DESC
                          LIMIT 1",
                         params![node_ref],
                         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
@@ -3196,6 +3278,14 @@ async fn execute_readonly_security_tool(
             }
         }
         "save_security_memory" => {
+            if tool_ctx.autonomy_mode != "autonomous_l1" {
+                return json!({
+                    "ok": false,
+                    "error": "autonomy_disabled",
+                    "detail": "当前处于人工确认模式，未自动写入长期记忆。"
+                })
+                .to_string();
+            }
             let fact = args["fact_text"].as_str().unwrap_or("").trim();
             if fact.is_empty() {
                 return json!({ "ok": false, "error": "empty_fact" }).to_string();
@@ -3205,16 +3295,50 @@ async fn execute_readonly_security_tool(
             let now = Utc::now().to_rfc3339();
             if let Ok(conn) = state.repo.connection.lock() {
                 let resolved_nid: String = if node_ref.is_empty() {
+                    if allowed_slice.is_some() {
+                        return json!({
+                            "ok": false,
+                            "error": "forbidden_node_scope",
+                            "detail": "受限节点权限账号不能写入全局长期记忆，请指定授权节点 node_id"
+                        })
+                        .to_string();
+                    }
                     String::new()
                 } else {
-                    conn.query_row(
-                        "SELECT n.node_id FROM nodes n LEFT JOIN node_meta m ON m.node_id = n.node_id
-                         WHERE n.node_id = ?1 OR LOWER(n.node_name) = LOWER(?1) OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
-                         LIMIT 1",
-                        params![node_ref],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_else(|_| node_ref.to_string())
+                    match conn
+                        .query_row(
+                            "SELECT n.node_id FROM nodes n LEFT JOIN node_meta m ON m.node_id = n.node_id
+                             WHERE n.node_id = ?1 OR LOWER(n.node_name) = LOWER(?1) OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+                             ORDER BY CASE WHEN COALESCE(m.status, 'active') NOT IN ('archived', 'revoked') THEN 0 ELSE 1 END,
+                                      n.last_seen_at DESC
+                             LIMIT 1",
+                            params![node_ref],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                    {
+                        Some(id) => {
+                            if !node_allowed_in_scope(allowed_slice, &id) {
+                                return json!({
+                                    "ok": false,
+                                    "error": "forbidden_node_scope",
+                                    "detail": "当前账号无权为该节点写入长期记忆"
+                                })
+                                .to_string();
+                            }
+                            id
+                        }
+                        None => {
+                            return json!({
+                                "ok": false,
+                                "error": "node_not_found",
+                                "detail": format!("未找到节点 {node_ref}")
+                            })
+                            .to_string();
+                        }
+                    }
                 };
                 let exists: i64 = conn
                     .query_row(
@@ -3250,6 +3374,14 @@ async fn execute_readonly_security_tool(
                 })
                 .to_string();
             }
+            if !tool_ctx.is_admin {
+                return json!({
+                    "ok": false,
+                    "error": "forbidden_role",
+                    "detail": "仅管理员可更新全局 AI 威胁情报危险知识库。"
+                })
+                .to_string();
+            }
             let indicators = args["indicators"].as_array().cloned().unwrap_or_default();
             let kb_entries = args["kb_entries"].as_array().cloned().unwrap_or_default();
             match super::intel_v2::upsert_ai_threat_kb_internal(state, &indicators, &kb_entries) {
@@ -3274,6 +3406,22 @@ async fn execute_readonly_security_tool(
             }
         }
         "sync_threat_intel_feeds" => {
+            if tool_ctx.autonomy_mode != "autonomous_l1" {
+                return json!({
+                    "ok": false,
+                    "error": "autonomy_disabled",
+                    "detail": "当前处于人工确认模式，未自动触发外部威胁情报源同步。"
+                })
+                .to_string();
+            }
+            if !tool_ctx.is_admin {
+                return json!({
+                    "ok": false,
+                    "error": "forbidden_role",
+                    "detail": "仅管理员可触发外部威胁情报源同步。"
+                })
+                .to_string();
+            }
             let val = super::intel_v2::sync_all_enabled_feeds_internal(state).await;
             return truncate_str(&val.to_string(), tool_output_limit);
         }
@@ -3285,17 +3433,26 @@ async fn execute_readonly_security_tool(
         Err(err) => return json!({ "error": err.to_string() }).to_string(),
     };
     let val = match name {
-        "inspect_fleet_overview" => build_fleet_overview_context(&conn),
+        "inspect_fleet_overview" => build_fleet_overview_context_scoped(&conn, allowed_slice),
         "inspect_node_posture" => {
             let node_id = args["node_id"].as_str().unwrap_or("");
-            build_node_posture_context(&conn, node_id)
+            build_node_posture_context_scoped(&conn, node_id, allowed_slice)
         }
         "inspect_event_context" => {
             let tid = args["target_id"].as_str().unwrap_or("");
             let ttype = args["target_type"].as_str().unwrap_or("finding");
-            build_event_context(&conn, tid, ttype)
+            let ev = build_event_context(&conn, tid, ttype);
+            if let Some(ev_nid) = ev["node_id"].as_str().filter(|s| !s.is_empty()) {
+                if !node_allowed_in_scope(allowed_slice, ev_nid) {
+                    json!({ "error": "forbidden_node_scope", "detail": "当前账号无权查看该节点的事件详情" })
+                } else {
+                    ev
+                }
+            } else {
+                ev
+            }
         }
-        "inspect_mesh_exposure" => build_mesh_and_lockout_summary(&conn),
+        "inspect_mesh_exposure" => build_mesh_and_lockout_summary_scoped(&conn, allowed_slice),
         "inspect_policy_bounds" => build_policy_bounds_context(&conn),
         "inspect_live_network" => {
             let nid = args["node_id"].as_str().filter(|s| !s.trim().is_empty());
@@ -3307,6 +3464,7 @@ async fn execute_readonly_security_tool(
                 super::report_v2::LiveNetworkFilter {
                     node_filter: nid,
                     direction_filter: dir,
+                    allowed_nodes: allowed_slice,
                     limit: 40,
                     ..Default::default()
                 },
@@ -3316,8 +3474,13 @@ async fn execute_readonly_security_tool(
         "inspect_security_checks" => {
             let nid = args["node_id"].as_str().filter(|s| !s.trim().is_empty());
             let geo_guard = state.geoip.read().ok();
-            super::report_v2::build_posture_report_snapshot(&conn, geo_guard.as_deref(), nid, None)
-                .unwrap_or_else(|e| json!({ "error": e.detail }))
+            super::report_v2::build_posture_report_snapshot(
+                &conn,
+                geo_guard.as_deref(),
+                nid,
+                allowed_slice,
+            )
+            .unwrap_or_else(|e| json!({ "error": e.detail }))
         }
         "inspect_pending_events" => {
             let nid = args["node_id"].as_str().map(str::trim).unwrap_or("");
@@ -3331,7 +3494,8 @@ async fn execute_readonly_security_tool(
                  LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
                    AND NOT EXISTS (
                      SELECT 1 FROM event_reviews r2
-                     WHERE r2.target_type = 'finding' AND r2.target_id = f.id AND r2.created_at > r.created_at
+                     WHERE r2.target_type = 'finding' AND r2.target_id = f.id
+                       AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
                    )
                  WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                    AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
@@ -3346,9 +3510,10 @@ async fn execute_readonly_security_tool(
                  LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
                    AND NOT EXISTS (
                      SELECT 1 FROM event_reviews r2
-                     WHERE r2.target_type = 'finding' AND r2.target_id = f.id AND r2.created_at > r.created_at
+                     WHERE r2.target_type = 'finding' AND r2.target_id = f.id
+                       AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
                    )
-                 WHERE (f.node_id = ?1 OR LOWER(COALESCE(n.node_name, '')) = LOWER(?1))
+                 WHERE (f.node_id = ?1 OR LOWER(COALESCE(n.node_name, '')) = LOWER(?1) OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1))
                    AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                    AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
                  GROUP BY f.node_id, f.rule_id, f.subject
@@ -3374,10 +3539,14 @@ async fn execute_readonly_security_tool(
                 };
                 if nid.is_empty() {
                     if let Ok(rows) = stmt.query_map(params![limit], mapper) {
-                        items.extend(rows.flatten());
+                        items.extend(rows.flatten().filter(|v| {
+                            node_allowed_in_scope(allowed_slice, v["node_id"].as_str().unwrap_or(""))
+                        }));
                     }
                 } else if let Ok(rows) = stmt.query_map(params![nid, limit], mapper) {
-                    items.extend(rows.flatten());
+                    items.extend(rows.flatten().filter(|v| {
+                        node_allowed_in_scope(allowed_slice, v["node_id"].as_str().unwrap_or(""))
+                    }));
                 }
             }
             let drift_sql = if nid.is_empty() {
@@ -3388,7 +3557,8 @@ async fn execute_readonly_security_tool(
                  LEFT JOIN event_reviews r ON r.target_type = 'baseline_drift' AND r.target_id = b.id
                    AND NOT EXISTS (
                      SELECT 1 FROM event_reviews r2
-                     WHERE r2.target_type = 'baseline_drift' AND r2.target_id = b.id AND r2.created_at > r.created_at
+                     WHERE r2.target_type = 'baseline_drift' AND r2.target_id = b.id
+                       AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
                    )
                  WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                    AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
@@ -3403,9 +3573,10 @@ async fn execute_readonly_security_tool(
                  LEFT JOIN event_reviews r ON r.target_type = 'baseline_drift' AND r.target_id = b.id
                    AND NOT EXISTS (
                      SELECT 1 FROM event_reviews r2
-                     WHERE r2.target_type = 'baseline_drift' AND r2.target_id = b.id AND r2.created_at > r.created_at
+                     WHERE r2.target_type = 'baseline_drift' AND r2.target_id = b.id
+                       AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
                    )
-                 WHERE (b.node_id = ?1 OR LOWER(COALESCE(n.node_name, '')) = LOWER(?1))
+                 WHERE (b.node_id = ?1 OR LOWER(COALESCE(n.node_name, '')) = LOWER(?1) OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1))
                    AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                    AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
                  GROUP BY b.node_id, b.rule_id, b.subject
@@ -3432,10 +3603,14 @@ async fn execute_readonly_security_tool(
                 };
                 if nid.is_empty() {
                     if let Ok(rows) = stmt.query_map(params![limit], mapper) {
-                        items.extend(rows.flatten());
+                        items.extend(rows.flatten().filter(|v| {
+                            node_allowed_in_scope(allowed_slice, v["node_id"].as_str().unwrap_or(""))
+                        }));
                     }
                 } else if let Ok(rows) = stmt.query_map(params![nid, limit], mapper) {
-                    items.extend(rows.flatten());
+                    items.extend(rows.flatten().filter(|v| {
+                        node_allowed_in_scope(allowed_slice, v["node_id"].as_str().unwrap_or(""))
+                    }));
                 }
             }
             json!({ "pending_groups": items })
@@ -3460,10 +3635,16 @@ async fn execute_readonly_security_tool(
                 };
                 if nid.is_empty() {
                     if let Ok(rows) = stmt.query_map([], mapper) {
-                        items.extend(rows.flatten());
+                        items.extend(rows.flatten().filter(|v| {
+                            let m_nid = v["node_id"].as_str().unwrap_or("");
+                            m_nid.is_empty() || node_allowed_in_scope(allowed_slice, m_nid)
+                        }));
                     }
                 } else if let Ok(rows) = stmt.query_map(params![nid], mapper) {
-                    items.extend(rows.flatten());
+                    items.extend(rows.flatten().filter(|v| {
+                        let m_nid = v["node_id"].as_str().unwrap_or("");
+                        m_nid.is_empty() || node_allowed_in_scope(allowed_slice, m_nid)
+                    }));
                 }
             }
             json!({ "memories": items })
@@ -3474,61 +3655,111 @@ async fn execute_readonly_security_tool(
 }
 
 fn build_fleet_overview_context(conn: &Connection) -> Value {
-    let total_nodes: i64 = conn
-        .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
-        .unwrap_or(0);
-    let total_findings: i64 = conn
-        .query_row("SELECT COUNT(*) FROM findings", [], |r| r.get(0))
-        .unwrap_or(0);
-    let active_blocks: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM active_blocks WHERE expired = 0",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    build_fleet_overview_context_scoped(conn, None)
+}
+
+fn build_fleet_overview_context_scoped(
+    conn: &Connection,
+    allowed_nodes: Option<&[String]>,
+) -> Value {
+    let mut total_nodes: i64 = 0;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT n.node_id FROM nodes n
+         LEFT JOIN node_meta m ON m.node_id = n.node_id
+         WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            total_nodes = rows
+                .flatten()
+                .filter(|nid| node_allowed_in_scope(allowed_nodes, nid))
+                .count() as i64;
+        }
+    }
+    let mut pending_findings: i64 = 0;
+    let mut rule_counts: std::collections::BTreeMap<(String, String), i64> =
+        std::collections::BTreeMap::new();
+    let mut recent_findings = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT f.id, f.node_id, f.rule_id, f.severity, f.title, f.subject, f.timestamp
+         FROM findings f
+         LEFT JOIN node_meta m ON m.node_id = f.node_id
+         LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
+           AND NOT EXISTS (
+             SELECT 1 FROM event_reviews r2
+             WHERE r2.target_type = 'finding' AND r2.target_id = f.id
+               AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
+           )
+         WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+           AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
+         ORDER BY f.timestamp DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        }) {
+            for (id, nid, rule_id, severity, title, subject, ts) in rows.flatten() {
+                if !node_allowed_in_scope(allowed_nodes, &nid) {
+                    continue;
+                }
+                pending_findings += 1;
+                *rule_counts
+                    .entry((rule_id.clone(), severity.clone()))
+                    .or_insert(0) += 1;
+                if recent_findings.len() < 12 {
+                    recent_findings.push(json!({
+                        "id": id,
+                        "node_id": nid,
+                        "rule_id": rule_id,
+                        "severity": severity,
+                        "title": title,
+                        "subject": subject,
+                        "timestamp": ts,
+                    }));
+                }
+            }
+        }
+    }
+    let mut top_rules_vec: Vec<(String, String, i64)> = rule_counts
+        .into_iter()
+        .map(|((r, s), c)| (r, s, c))
+        .collect();
+    top_rules_vec.sort_by_key(|a| std::cmp::Reverse(a.2));
+    let top_rules: Vec<Value> = top_rules_vec
+        .into_iter()
+        .take(12)
+        .map(|(r, s, c)| json!({ "rule_id": r, "severity": s, "count": c }))
+        .collect();
+
+    let mut active_blocks: i64 = 0;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT b.node_id FROM active_blocks b
+         LEFT JOIN node_meta m ON m.node_id = b.node_id
+         WHERE b.expired = 0 AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            active_blocks = rows
+                .flatten()
+                .filter(|nid| node_allowed_in_scope(allowed_nodes, nid))
+                .count() as i64;
+        }
+    }
     let intel_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM threat_intel_indicators", [], |r| {
             r.get(0)
         })
         .unwrap_or(0);
 
-    let mut top_rules = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT rule_id, severity, COUNT(*) AS c FROM findings GROUP BY rule_id, severity ORDER BY c DESC LIMIT 12",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok(json!({
-                "rule_id": r.get::<_, String>(0)?,
-                "severity": r.get::<_, String>(1)?,
-                "count": r.get::<_, i64>(2)?,
-            }))
-        }) {
-            top_rules = rows.flatten().collect();
-        }
-    }
-    let mut recent_findings = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, node_id, rule_id, severity, title, subject, timestamp FROM findings ORDER BY timestamp DESC LIMIT 12",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "node_id": r.get::<_, String>(1)?,
-                "rule_id": r.get::<_, String>(2)?,
-                "severity": r.get::<_, String>(3)?,
-                "title": r.get::<_, String>(4)?,
-                "subject": r.get::<_, String>(5)?,
-                "timestamp": r.get::<_, String>(6)?,
-            }))
-        }) {
-            recent_findings = rows.flatten().collect();
-        }
-    }
-
     json!({
         "total_nodes": total_nodes,
-        "total_findings": total_findings,
+        "pending_findings": pending_findings,
+        "total_findings": pending_findings,
         "active_blocks": active_blocks,
         "intel_indicators_loaded": intel_count,
         "top_rules": top_rules,
@@ -3537,13 +3768,24 @@ fn build_fleet_overview_context(conn: &Connection) -> Value {
 }
 
 fn build_node_posture_context(conn: &Connection, node_id: &str) -> Value {
+    build_node_posture_context_scoped(conn, node_id, None)
+}
+
+fn build_node_posture_context_scoped(
+    conn: &Connection,
+    node_id: &str,
+    allowed_nodes: Option<&[String]>,
+) -> Value {
     let meta: Option<Value> = conn
         .query_row(
             "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name), n.last_seen_at,
                     COALESCE(m.capabilities_json, '{}'), COALESCE(m.rescue_ips_json, '[]')
              FROM nodes n
              LEFT JOIN node_meta m ON m.node_id = n.node_id
-             WHERE n.node_id = ?1 OR n.node_name = ?1 LIMIT 1",
+             WHERE n.node_id = ?1 OR LOWER(n.node_name) = LOWER(?1) OR LOWER(COALESCE(m.display_name, '')) = LOWER(?1)
+             ORDER BY CASE WHEN COALESCE(m.status, 'active') NOT IN ('archived', 'revoked') THEN 0 ELSE 1 END,
+                      n.last_seen_at DESC
+             LIMIT 1",
             params![node_id],
             |r| {
                 let nid: String = r.get(0)?;
@@ -3569,6 +3811,13 @@ fn build_node_posture_context(conn: &Connection, node_id: &str) -> Value {
         .unwrap_or(node_id)
         .to_string();
 
+    if !node_allowed_in_scope(allowed_nodes, &resolved_id) {
+        return json!({
+            "error": "forbidden_node_scope",
+            "detail": "当前账号无权查看该节点的安全态势"
+        });
+    }
+
     let mut failed_checks = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT check_id, title, severity, evidence_summary FROM check_results WHERE node_id = ?1 AND status = 'fail' ORDER BY check_id LIMIT 20",
@@ -3586,7 +3835,17 @@ fn build_node_posture_context(conn: &Connection, node_id: &str) -> Value {
     }
     let mut node_findings = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, rule_id, severity, title, subject, timestamp FROM findings WHERE node_id = ?1 ORDER BY timestamp DESC LIMIT 12",
+        "SELECT f.id, f.rule_id, f.severity, f.title, f.subject, f.timestamp
+         FROM findings f
+         LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
+           AND NOT EXISTS (
+             SELECT 1 FROM event_reviews r2
+             WHERE r2.target_type = 'finding' AND r2.target_id = f.id
+               AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
+           )
+         WHERE f.node_id = ?1
+           AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
+         ORDER BY f.timestamp DESC LIMIT 12",
     ) {
         if let Ok(rows) = stmt.query_map(params![resolved_id], |r| {
             Ok(json!({
@@ -3755,6 +4014,13 @@ fn build_policy_bounds_context(conn: &Connection) -> Value {
 }
 
 pub(super) fn build_mesh_and_lockout_summary(conn: &Connection) -> Value {
+    build_mesh_and_lockout_summary_scoped(conn, None)
+}
+
+fn build_mesh_and_lockout_summary_scoped(
+    conn: &Connection,
+    allowed_nodes: Option<&[String]>,
+) -> Value {
     let mut mesh_findings = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT f.id, f.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, f.node_id),
@@ -3763,7 +4029,12 @@ pub(super) fn build_mesh_and_lockout_summary(conn: &Connection) -> Value {
          LEFT JOIN nodes n ON n.node_id = f.node_id
          LEFT JOIN node_meta m ON m.node_id = f.node_id
          LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
-         WHERE COALESCE(m.status, 'active') != 'archived'
+           AND NOT EXISTS (
+             SELECT 1 FROM event_reviews r2
+             WHERE r2.target_type = 'finding' AND r2.target_id = f.id
+               AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.id > r.id))
+           )
+         WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
            AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
            AND (f.rule_id LIKE 'MESH-%' OR f.subject LIKE '100.%' OR f.subject LIKE 'fd7a:%')
          ORDER BY f.timestamp DESC LIMIT 50",
@@ -3780,7 +4051,10 @@ pub(super) fn build_mesh_and_lockout_summary(conn: &Connection) -> Value {
                 "timestamp": r.get::<_, String>(7)?,
             }))
         }) {
-            mesh_findings = rows.flatten().collect();
+            mesh_findings = rows
+                .flatten()
+                .filter(|v| node_allowed_in_scope(allowed_nodes, v["node_id"].as_str().unwrap_or("")))
+                .collect();
         }
     }
 
@@ -3791,7 +4065,8 @@ pub(super) fn build_mesh_and_lockout_summary(conn: &Connection) -> Value {
          FROM check_results c
          LEFT JOIN nodes n ON n.node_id = c.node_id
          LEFT JOIN node_meta m ON m.node_id = c.node_id
-         WHERE c.check_id IN ('SCA-016', 'SCA-017', 'SCA-018')
+         WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+           AND c.check_id IN ('SCA-016', 'SCA-017', 'SCA-018')
          ORDER BY c.node_id, c.check_id",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
@@ -3807,7 +4082,10 @@ pub(super) fn build_mesh_and_lockout_summary(conn: &Connection) -> Value {
                 "checked_at": r.get::<_, String>(8)?,
             }))
         }) {
-            mesh_sca_checks = rows.flatten().collect();
+            mesh_sca_checks = rows
+                .flatten()
+                .filter(|v| node_allowed_in_scope(allowed_nodes, v["node_id"].as_str().unwrap_or("")))
+                .collect();
         }
     }
 
@@ -3818,6 +4096,7 @@ pub(super) fn build_mesh_and_lockout_summary(conn: &Connection) -> Value {
                 COALESCE(m.remote_control_enabled, 0), n.last_seen_at
          FROM nodes n
          LEFT JOIN node_meta m ON m.node_id = n.node_id
+         WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
          ORDER BY n.last_seen_at DESC LIMIT 100",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
@@ -3836,7 +4115,10 @@ pub(super) fn build_mesh_and_lockout_summary(conn: &Connection) -> Value {
                 "last_seen_at": r.get::<_, String>(5)?,
             }))
         }) {
-            anti_lockout_nodes = rows.flatten().collect();
+            anti_lockout_nodes = rows
+                .flatten()
+                .filter(|v| node_allowed_in_scope(allowed_nodes, v["node_id"].as_str().unwrap_or("")))
+                .collect();
         }
     }
 
@@ -3929,6 +4211,19 @@ pub(super) async fn run_pi_conversation(
     Ok((text, calls, compacted))
 }
 
+enum PiLoopError {
+    ToolsUnsupported(String),
+    Fatal(String),
+}
+
+impl PiLoopError {
+    fn into_message(self) -> String {
+        match self {
+            Self::ToolsUnsupported(m) | Self::Fatal(m) => m,
+        }
+    }
+}
+
 pub(super) async fn run_pi_conversation_with_trace(
     state: &AppState,
     provider: &LoadedAiProvider,
@@ -4013,16 +4308,14 @@ pub(super) async fn run_pi_conversation_with_trace(
             )
             .await
         }
-        other => Err(format!("不支持的协议: {other}")),
+        other => Err(PiLoopError::Fatal(format!("不支持的协议: {other}"))),
     };
 
-    // Fallback cleanly without `tools` if an OpenAI/Anthropic compatible proxy rejects `tools`
-    if let Err(err) = &res {
-        if enable_tools
-            && !tools.is_empty()
-            && (err.contains("HTTP 400") || err.contains("HTTP 422") || err.contains("HTTP 501"))
-        {
-            return match provider.protocol.as_str() {
+    // Fallback cleanly without `tools` ONLY if turn-0 failed before any tool executed.
+    match res {
+        Ok(v) => Ok(v),
+        Err(PiLoopError::ToolsUnsupported(_)) if enable_tools && !tools.is_empty() => {
+            match provider.protocol.as_str() {
                 "openai-completions" => {
                     run_openai_completions_loop(
                         state,
@@ -4035,6 +4328,7 @@ pub(super) async fn run_pi_conversation_with_trace(
                         tool_ctx,
                     )
                     .await
+                    .map_err(PiLoopError::into_message)
                 }
                 "openai-responses" => {
                     run_openai_responses_loop(
@@ -4048,6 +4342,7 @@ pub(super) async fn run_pi_conversation_with_trace(
                         tool_ctx,
                     )
                     .await
+                    .map_err(PiLoopError::into_message)
                 }
                 "anthropic-messages" => {
                     run_anthropic_messages_loop(
@@ -4061,12 +4356,13 @@ pub(super) async fn run_pi_conversation_with_trace(
                         tool_ctx,
                     )
                     .await
+                    .map_err(PiLoopError::into_message)
                 }
-                _ => res,
-            };
+                other => Err(format!("不支持的协议: {other}")),
+            }
         }
+        Err(err) => Err(err.into_message()),
     }
-    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4079,7 +4375,7 @@ async fn run_openai_completions_loop(
     history: &[(String, String)],
     tools: &[Value],
     tool_ctx: &PiToolContext,
-) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), String> {
+) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), PiLoopError> {
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
     for (role, content) in history {
         let r = if role == "assistant" { "assistant" } else { "user" };
@@ -4136,9 +4432,14 @@ async fn run_openai_completions_loop(
         if !provider.api_key.is_empty() {
             req = req.bearer_auth(&provider.api_key);
         }
-        let resp = req.send().await.map_err(|e| format!("请求失败: {e:?}"))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| PiLoopError::Fatal(format!("请求失败: {e:?}")))?;
         let status = resp.status();
-        let raw_body = read_bounded_response_text(resp, MAX_AI_RESPONSE_BYTES).await?;
+        let raw_body = read_bounded_response_text(resp, MAX_AI_RESPONSE_BYTES)
+            .await
+            .map_err(PiLoopError::Fatal)?;
         if !status.is_success() {
             if overflow_retries < 2 && is_context_overflow_error(status, &raw_body) {
                 overflow_retries += 1;
@@ -4151,21 +4452,28 @@ async fn run_openai_completions_loop(
                 compacted = true;
                 continue;
             }
-            return Err(format!(
+            let msg = format!(
                 "上游返回 HTTP {}: {}",
                 status.as_u16(),
                 truncate_str(&raw_body, 200)
-            ));
+            );
+            if turn == 0
+                && total_tool_calls == 0
+                && !active_tools.is_empty()
+                && matches!(status.as_u16(), 400 | 422 | 501)
+            {
+                return Err(PiLoopError::ToolsUnsupported(msg));
+            }
+            return Err(PiLoopError::Fatal(msg));
         }
-        let parsed: Value =
-            serde_json::from_str(&raw_body).map_err(|e| format!("响应 JSON 解析失败: {e}"))?;
+        let parsed: Value = serde_json::from_str(&raw_body)
+            .map_err(|e| PiLoopError::Fatal(format!("响应 JSON 解析失败: {e}")))?;
         let msg = &parsed["choices"][0]["message"];
         if !force_no_tools && turn < max_turns {
             if let Some(calls) = msg["tool_calls"].as_array().filter(|a| !a.is_empty()) {
                 messages.push(msg.clone());
                 let batch: Vec<(String, String, Value)> = calls
                     .iter()
-                    .take(8)
                     .map(|call| {
                         let call_id = call["id"].as_str().unwrap_or("call_0").to_string();
                         let fname = call["function"]["name"].as_str().unwrap_or("").to_string();
@@ -4175,7 +4483,7 @@ async fn run_openai_completions_loop(
                         (call_id, fname, fargs)
                     })
                     .collect();
-                total_tool_calls += batch.len();
+                total_tool_calls += batch.len().min(8);
                 let outputs =
                     execute_pi_tool_batch(state, tool_ctx, batch, tool_limit, &mut trace).await;
                 for (call_id, output) in outputs {
@@ -4202,9 +4510,9 @@ async fn run_openai_completions_loop(
             })
             .unwrap_or_default();
         if text.trim().is_empty() {
-            return Err(
+            return Err(PiLoopError::Fatal(
                 "上游模型未返回有效文本内容，请检查模型名称、协议或增大 Max Tokens".to_string(),
-            );
+            ));
         }
         return Ok((text, total_tool_calls, compacted, trace));
     }
@@ -4226,7 +4534,7 @@ async fn run_openai_responses_loop(
     history: &[(String, String)],
     tools: &[Value],
     tool_ctx: &PiToolContext,
-) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), String> {
+) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), PiLoopError> {
     let mut input_items: Vec<Value> = history
         .iter()
         .map(|(role, content)| {
@@ -4284,9 +4592,14 @@ async fn run_openai_responses_loop(
         if !provider.api_key.is_empty() {
             req = req.bearer_auth(&provider.api_key);
         }
-        let resp = req.send().await.map_err(|e| format!("请求失败: {e:?}"))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| PiLoopError::Fatal(format!("请求失败: {e:?}")))?;
         let status = resp.status();
-        let raw_body = read_bounded_response_text(resp, MAX_AI_RESPONSE_BYTES).await?;
+        let raw_body = read_bounded_response_text(resp, MAX_AI_RESPONSE_BYTES)
+            .await
+            .map_err(PiLoopError::Fatal)?;
         if !status.is_success() {
             if overflow_retries < 2 && is_context_overflow_error(status, &raw_body) {
                 overflow_retries += 1;
@@ -4299,14 +4612,22 @@ async fn run_openai_responses_loop(
                 compacted = true;
                 continue;
             }
-            return Err(format!(
+            let msg = format!(
                 "上游返回 HTTP {}: {}",
                 status.as_u16(),
                 truncate_str(&raw_body, 200)
-            ));
+            );
+            if turn == 0
+                && total_tool_calls == 0
+                && !active_tools.is_empty()
+                && matches!(status.as_u16(), 400 | 422 | 501)
+            {
+                return Err(PiLoopError::ToolsUnsupported(msg));
+            }
+            return Err(PiLoopError::Fatal(msg));
         }
-        let parsed: Value =
-            serde_json::from_str(&raw_body).map_err(|e| format!("响应 JSON 解析失败: {e}"))?;
+        let parsed: Value = serde_json::from_str(&raw_body)
+            .map_err(|e| PiLoopError::Fatal(format!("响应 JSON 解析失败: {e}")))?;
 
         let output_arr = parsed["output"].as_array().cloned().unwrap_or_default();
         let fn_calls: Vec<&Value> = output_arr
@@ -4319,7 +4640,6 @@ async fn run_openai_responses_loop(
             }
             let batch: Vec<(String, String, Value)> = fn_calls
                 .into_iter()
-                .take(8)
                 .map(|call| {
                     let call_id = call["call_id"].as_str().unwrap_or("call_0").to_string();
                     let fname = call["name"].as_str().unwrap_or("").to_string();
@@ -4330,7 +4650,7 @@ async fn run_openai_responses_loop(
                     (call_id, fname, fargs)
                 })
                 .collect();
-            total_tool_calls += batch.len();
+            total_tool_calls += batch.len().min(8);
             let outputs =
                 execute_pi_tool_batch(state, tool_ctx, batch, tool_limit, &mut trace).await;
             for (call_id, output) in outputs {
@@ -4364,7 +4684,9 @@ async fn run_openai_responses_loop(
         }
         let joined = collected.join("\n");
         if joined.trim().is_empty() {
-            return Err("上游 Responses 接口未返回有效文本内容，请检查模型名称与配额".to_string());
+            return Err(PiLoopError::Fatal(
+                "上游 Responses 接口未返回有效文本内容，请检查模型名称与配额".to_string(),
+            ));
         }
         return Ok((joined, total_tool_calls, compacted, trace));
     }
@@ -4386,7 +4708,7 @@ async fn run_anthropic_messages_loop(
     history: &[(String, String)],
     tools: &[Value],
     tool_ctx: &PiToolContext,
-) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), String> {
+) -> Result<(String, usize, bool, Vec<PiToolTraceEntry>), PiLoopError> {
     let mut messages: Vec<Value> = history
         .iter()
         .map(|(role, content)| {
@@ -4444,9 +4766,14 @@ async fn run_anthropic_messages_loop(
         if !provider.api_key.is_empty() {
             req = req.header("x-api-key", &provider.api_key);
         }
-        let resp = req.send().await.map_err(|e| format!("请求失败: {e:?}"))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| PiLoopError::Fatal(format!("请求失败: {e:?}")))?;
         let status = resp.status();
-        let raw_body = read_bounded_response_text(resp, MAX_AI_RESPONSE_BYTES).await?;
+        let raw_body = read_bounded_response_text(resp, MAX_AI_RESPONSE_BYTES)
+            .await
+            .map_err(PiLoopError::Fatal)?;
         if !status.is_success() {
             if overflow_retries < 2 && is_context_overflow_error(status, &raw_body) {
                 overflow_retries += 1;
@@ -4459,14 +4786,22 @@ async fn run_anthropic_messages_loop(
                 compacted = true;
                 continue;
             }
-            return Err(format!(
+            let msg = format!(
                 "上游返回 HTTP {}: {}",
                 status.as_u16(),
                 truncate_str(&raw_body, 200)
-            ));
+            );
+            if turn == 0
+                && total_tool_calls == 0
+                && !active_tools.is_empty()
+                && matches!(status.as_u16(), 400 | 422 | 501)
+            {
+                return Err(PiLoopError::ToolsUnsupported(msg));
+            }
+            return Err(PiLoopError::Fatal(msg));
         }
-        let parsed: Value =
-            serde_json::from_str(&raw_body).map_err(|e| format!("响应 JSON 解析失败: {e}"))?;
+        let parsed: Value = serde_json::from_str(&raw_body)
+            .map_err(|e| PiLoopError::Fatal(format!("响应 JSON 解析失败: {e}")))?;
         let content_blocks = parsed["content"].as_array().cloned().unwrap_or_default();
         let tool_uses: Vec<&Value> = content_blocks
             .iter()
@@ -4479,14 +4814,13 @@ async fn run_anthropic_messages_loop(
             }));
             let batch: Vec<(String, String, Value)> = tool_uses
                 .into_iter()
-                .take(8)
                 .map(|use_block| {
                     let tid = use_block["id"].as_str().unwrap_or("toolu_0").to_string();
                     let fname = use_block["name"].as_str().unwrap_or("").to_string();
                     (tid, fname, use_block["input"].clone())
                 })
                 .collect();
-            total_tool_calls += batch.len();
+            total_tool_calls += batch.len().min(8);
             let outputs =
                 execute_pi_tool_batch(state, tool_ctx, batch, tool_limit, &mut trace).await;
             let results: Vec<Value> = outputs
@@ -4518,7 +4852,9 @@ async fn run_anthropic_messages_loop(
             .collect::<Vec<_>>()
             .join("\n");
         if text.trim().is_empty() {
-            return Err("上游 Claude Messages 接口未返回有效文本内容".to_string());
+            return Err(PiLoopError::Fatal(
+                "上游 Claude Messages 接口未返回有效文本内容".to_string(),
+            ));
         }
         return Ok((text, total_tool_calls, compacted, trace));
     }
@@ -5903,7 +6239,7 @@ pub(super) fn guardrail_filter_copilot_actions(
             }
 
             if act == "harden_ssh_root_login"
-                || (act == "set_ssh_root_login" && args["mode"].as_str() == Some("no"))
+                || (act == "ssh_set_root_login" && args["mode"].as_str() == Some("no"))
             {
                 let can_disable_root = hc
                     .and_then(|h| h["ssh"]["can_disable_root"].as_bool())
@@ -6112,14 +6448,22 @@ fn build_routine_triage_plan(conn: &Connection, node_filter: &str) -> Option<Val
 }
 
 pub(super) fn build_copilot_live_context(conn: &Connection, node_filter: &str) -> Value {
-    let overview = build_fleet_overview_context(conn);
+    build_copilot_live_context_scoped(conn, node_filter, None)
+}
+
+pub(super) fn build_copilot_live_context_scoped(
+    conn: &Connection,
+    node_filter: &str,
+    allowed_nodes: Option<&[String]>,
+) -> Value {
+    let overview = build_fleet_overview_context_scoped(conn, allowed_nodes);
     let mut nodes_detail: Vec<Value> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT n.node_id, n.node_name, n.agent_version, n.last_seen_at,
+        "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name), n.agent_version, n.last_seen_at,
                 COALESCE(n.metrics_json, '{}'), COALESCE(m.capabilities_json, '{}')
          FROM nodes n
          LEFT JOIN node_meta m ON m.node_id = n.node_id
-         WHERE COALESCE(m.status, 'active') != 'archived'
+         WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
          ORDER BY n.node_name ASC",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
@@ -6133,6 +6477,9 @@ pub(super) fn build_copilot_live_context(conn: &Connection, node_filter: &str) -
             ))
         }) {
             for (nid, name, ver, last_seen, m_raw, c_raw) in rows.flatten() {
+                if !node_allowed_in_scope(allowed_nodes, &nid) {
+                    continue;
+                }
                 if !node_filter.is_empty() && nid != node_filter && name != node_filter {
                     continue;
                 }

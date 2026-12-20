@@ -1405,6 +1405,44 @@ fn collect_protected_ips_for_kb(conn: &Connection) -> BTreeSet<String> {
     protected
 }
 
+fn parse_any_cidr_parts(raw: &str) -> Option<(IpAddr, u8)> {
+    let (ip_str, pref_str) = raw.trim().split_once('/')?;
+    let ip: IpAddr = ip_str.trim().parse().ok()?;
+    let norm = unwrap_mapped_ip(ip);
+    let prefix: u8 = pref_str.trim().parse().ok()?;
+    let max_bits = match norm {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if prefix > max_bits {
+        return None;
+    }
+    let net = match norm {
+        IpAddr::V4(v4) => {
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                u32::MAX.checked_shl((32 - prefix) as u32).unwrap_or(0)
+            };
+            IpAddr::V4(std::net::Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        IpAddr::V6(v6) => {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                u128::MAX.checked_shl((128 - prefix) as u32).unwrap_or(0)
+            };
+            IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    };
+    Some((net, prefix))
+}
+
+fn cidrs_overlap(net_a: IpAddr, pref_a: u8, net_b: IpAddr, pref_b: u8) -> bool {
+    let min_pref = pref_a.min(pref_b);
+    ip_matches_cidr_parts(net_a, net_b, min_pref)
+}
+
 fn is_protected_against_kb(ip: IpAddr, protected_entries: &BTreeSet<String>) -> bool {
     let norm = unwrap_mapped_ip(ip);
     if is_non_public_ip(norm)
@@ -1420,8 +1458,29 @@ fn is_protected_against_kb(ip: IpAddr, protected_entries: &BTreeSet<String>) -> 
         return true;
     }
     protected_entries.iter().any(|entry| {
-        safe_cidr_network_and_prefix(entry)
-            .is_some_and(|(_, net, pref)| ip_matches_cidr_parts(norm, net, pref))
+        parse_any_cidr_parts(entry)
+            .is_some_and(|(net, pref)| ip_matches_cidr_parts(norm, net, pref))
+    })
+}
+
+fn is_cidr_protected_against_kb(
+    net_ip: IpAddr,
+    prefix: u8,
+    protected_entries: &BTreeSet<String>,
+) -> bool {
+    if is_protected_against_kb(net_ip, protected_entries) {
+        return true;
+    }
+    // Check if any protected single IP falls inside the candidate CIDR, or any protected CIDR overlaps it.
+    protected_entries.iter().any(|entry| {
+        let trimmed = entry.trim();
+        if let Some((p_net, p_pref)) = parse_any_cidr_parts(trimmed) {
+            cidrs_overlap(net_ip, prefix, p_net, p_pref)
+        } else if let Ok(p_ip) = trimmed.parse::<IpAddr>() {
+            ip_matches_cidr_parts(unwrap_mapped_ip(p_ip), net_ip, prefix)
+        } else {
+            false
+        }
     })
 }
 
@@ -1487,8 +1546,8 @@ pub(super) fn upsert_ai_threat_kb_internal(
         };
 
         if raw_val.contains('/') {
-            if let Some((norm_cidr, net_ip, _)) = safe_cidr_network_and_prefix(raw_val) {
-                if is_protected_against_kb(net_ip, &protected) {
+            if let Some((norm_cidr, net_ip, prefix)) = safe_cidr_network_and_prefix(raw_val) {
+                if is_cidr_protected_against_kb(net_ip, prefix, &protected) {
                     skipped_protected.push(raw_val.to_string());
                     continue;
                 }
@@ -1766,11 +1825,37 @@ pub(super) async fn sync_all_enabled_feeds_internal(state: &AppState) -> Value {
                 continue;
             }
         };
-        let Ok(bytes) = resp.bytes().await else {
+        if resp
+            .content_length()
+            .is_some_and(|len| len as usize > MAX_FEED_BODY_BYTES)
+        {
+            let msg = "响应超过 4 MiB 上限";
+            let _ = record_feed_sync_error(state, &feed_id, msg);
+            results.push(json!({ "feed_id": feed_id, "name": name, "ok": false, "error": msg }));
             continue;
-        };
-        if bytes.len() > MAX_FEED_BODY_BYTES {
-            let _ = record_feed_sync_error(state, &feed_id, "响应超过 4 MiB 上限");
+        }
+        let mut resp = resp;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut body_err: Option<String> = None;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_FEED_BODY_BYTES {
+                        body_err = Some("响应超过 4 MiB 上限".to_string());
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    body_err = Some(format!("读取响应失败: {err}"));
+                    break;
+                }
+            }
+        }
+        if let Some(msg) = body_err {
+            let _ = record_feed_sync_error(state, &feed_id, &msg);
+            results.push(json!({ "feed_id": feed_id, "name": name, "ok": false, "error": msg }));
             continue;
         }
         let raw = String::from_utf8_lossy(&bytes).to_string();

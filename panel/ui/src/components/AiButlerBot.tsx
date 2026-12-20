@@ -586,15 +586,21 @@ export function AiButlerWorkspace({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, proposals.length]);
 
-  const proposalsByMessage = useMemo(() => {
+  const { proposalsByMessage, unattachedProposals } = useMemo(() => {
+    const msgIds = new Set(messages.map((m) => m.id));
     const map = new Map<string, V2BotProposal[]>();
+    const loose: V2BotProposal[] = [];
     for (const p of proposals) {
-      const list = map.get(p.message_id) ?? [];
-      list.push(p);
-      map.set(p.message_id, list);
+      if (p.message_id && msgIds.has(p.message_id)) {
+        const list = map.get(p.message_id) ?? [];
+        list.push(p);
+        map.set(p.message_id, list);
+      } else {
+        loose.push(p);
+      }
     }
-    return map;
-  }, [proposals]);
+    return { proposalsByMessage: map, unattachedProposals: loose };
+  }, [proposals, messages]);
 
   async function handleNewSession() {
     setError("");
@@ -1136,7 +1142,7 @@ export function AiButlerWorkspace({
             {/* Chat Message Timeline (Inner Scroll Only) */}
             <div className="lg-bot-stream">
               <div className="lg-bot-stream-inner">
-                {messages.length === 0 ? (
+                {messages.length === 0 && unattachedProposals.length === 0 ? (
                   <div style={{ display: "grid", gap: 18, padding: compact ? "10px 4px" : "28px 6px", maxWidth: 680, margin: "0 auto", width: "100%" }}>
                     <div style={{ textAlign: "center", display: "grid", justifyItems: "center", gap: 8 }}>
                       <div
@@ -1322,6 +1328,31 @@ export function AiButlerWorkspace({
                       </div>
                     );
                   })
+                )}
+                {unattachedProposals.length > 0 && (
+                  <div style={{ display: "grid", gap: 8, paddingLeft: compact ? 0 : 40 }}>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--lg-muted)" }}>
+                      {text(
+                        language,
+                        `本会话自主执行记录与独立提案（${unattachedProposals.length}）`,
+                        `Autonomous actions & session proposals (${unattachedProposals.length})`,
+                      )}
+                    </div>
+                    {unattachedProposals.map((p) => (
+                      <AiButlerProposalCard
+                        key={p.id}
+                        proposal={p}
+                        language={language}
+                        canOperate={canOperate}
+                        compact={compact}
+                        onUpdated={() => {
+                          void loadActiveSession(activeSessionId);
+                          void loadSessions();
+                          onDataChanged?.();
+                        }}
+                      />
+                    ))}
+                  </div>
                 )}
                 {sending && (
                   <div className="lg-bot-msg-row-ai">
