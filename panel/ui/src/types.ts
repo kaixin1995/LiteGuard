@@ -1151,6 +1151,9 @@ export interface V2BotProposal {
   action_kind: "node_command" | "triage_events" | string;
   command_type: string;
   args: Record<string, unknown>;
+  execution_plan?: string[];
+  cli_preview?: string;
+  node_online?: boolean;
   status: "pending" | "executing" | "succeeded" | "failed" | "rejected" | string;
   command_id: string;
   result_detail: string;

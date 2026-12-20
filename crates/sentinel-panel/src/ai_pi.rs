@@ -4037,9 +4037,24 @@ fn sanitize_recommended_action(raw: &Value, default_node_id: &str) -> Option<Val
         .chars()
         .take(80)
         .collect::<String>();
-    let reason = raw["reason"]
+    let reason = raw["plain_reason"]
         .as_str()
+        .or_else(|| raw["reason"].as_str())
         .or_else(|| raw["detail"].as_str())
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect::<String>();
+    let node_name = raw["node_name"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let impact_summary = raw["impact_summary"]
+        .as_str()
+        .map(str::trim)
         .unwrap_or("")
         .chars()
         .take(240)
@@ -4068,7 +4083,11 @@ fn sanitize_recommended_action(raw: &Value, default_node_id: &str) -> Option<Val
         "priority": priority,
         "title": title,
         "reason": reason,
+        "plain_reason": reason,
+        "impact_summary": impact_summary,
         "node_id": node_id,
+        "node_name": node_name,
+        "action_kind": "node_command",
         "command_type": cmd,
         "args": args,
         "cli_fallback": cli_fallback,

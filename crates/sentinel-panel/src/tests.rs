@@ -5242,6 +5242,15 @@ async fn at_v060_ai_security_bot_sessions_memory_and_l1_l2_approvals() {
         .find(|p| p["args"]["action"] == "allowlist_add_port")
         .unwrap();
     assert_eq!(allow_prop["risk_tier"], "L1");
+    assert_eq!(allow_prop["node_name"], "dmit-bot");
+    assert!(!allow_prop["plain_reason"].as_str().unwrap_or("").is_empty());
+    assert!(!allow_prop["impact_summary"].as_str().unwrap_or("").is_empty());
+    assert!(
+        allow_prop["execution_plan"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "proposal must include concrete execution_plan items"
+    );
     let prop_id = allow_prop["id"].as_str().unwrap().to_string();
 
     // L1 proposal approves in 1 click WITHOUT needing TOTP/reauth!

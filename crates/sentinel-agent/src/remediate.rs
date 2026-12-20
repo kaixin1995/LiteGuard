@@ -814,13 +814,30 @@ fn audit_improper_permissions(
                     }
                     scanned_web += 1;
                     let lower = name.to_ascii_lowercase();
+                    let is_public_cert_pem = lower.ends_with(".pem")
+                        && (lower.contains("fullchain")
+                            || lower.contains("chain")
+                            || lower.contains("cert")
+                            || lower.ends_with(".pub.pem")
+                            || lower.contains("pubkey")
+                            || lower.contains("public")
+                            || lower.contains("ca-bundle"));
+                    let is_private_pem = lower.ends_with(".pem")
+                        && !is_public_cert_pem
+                        && fs::read(&p)
+                            .ok()
+                            .map(|bytes| {
+                                let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+                                head.contains("PRIVATE KEY")
+                            })
+                            .unwrap_or(false);
                     let is_sensitive_cfg = lower == ".env"
                         || lower.ends_with(".env")
                         || lower == "config.php"
                         || lower == "wp-config.php"
                         || lower == "settings.py"
                         || lower.ends_with(".key")
-                        || lower.ends_with(".pem");
+                        || is_private_pem;
                     if !is_sensitive_cfg {
                         continue;
                     }
@@ -838,7 +855,7 @@ fn audit_improper_permissions(
                             severity: "high".to_string(),
                             reason: "敏感配置文件允许全局写入 (o+w)，存在篡改风险".to_string(),
                         });
-                    } else if (lower.ends_with(".key") || lower.ends_with(".pem") || lower == ".env")
+                    } else if (lower.ends_with(".key") || is_private_pem || lower == ".env")
                         && (mode & 0o004) != 0
                     {
                         issues.push(PermissionIssue {

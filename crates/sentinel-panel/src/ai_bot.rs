@@ -235,6 +235,285 @@ fn load_node_name_map(conn: &Connection) -> BTreeMap<String, String> {
     map
 }
 
+fn load_online_node_ids(conn: &Connection) -> BTreeSet<String> {
+    let cutoff = (Utc::now() - Duration::minutes(35)).to_rfc3339();
+    let mut online = BTreeSet::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT node_id FROM nodes WHERE COALESCE(last_seen_at, '') >= ?1")
+    {
+        if let Ok(rows) = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0)) {
+            online.extend(rows.flatten());
+        }
+    }
+    online
+}
+
+fn load_node_caps_map(conn: &Connection) -> BTreeMap<String, Value> {
+    let mut map = BTreeMap::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT node_id, COALESCE(capabilities_json, '{}') FROM node_meta")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (nid, raw) in rows.flatten() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    map.insert(nid, parsed);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn build_proposal_execution_details(
+    node_name: &str,
+    action_kind: &str,
+    command_type: &str,
+    args: &Value,
+    node_caps: Option<&Value>,
+) -> (String, String, Vec<String>, String) {
+    let target_label = if node_name.trim().is_empty() {
+        "目标服务器"
+    } else {
+        node_name.trim()
+    };
+
+    if action_kind == "triage_events" {
+        let rule_id = args["rule_id"].as_str().unwrap_or("").trim();
+        let subject = args["subject"].as_str().unwrap_or("*").trim();
+        let state_zh = match args["state"].as_str().unwrap_or("accepted") {
+            "false_positive" => "误报静默",
+            "closed" => "关闭本次",
+            _ => "信任并归档",
+        };
+        let remember = args["remember_rule"].as_bool().unwrap_or(true);
+        let mut plan = vec![format!(
+            "将 {target_label} 上规则 {rule_id}（对象：{}）的待处理告警批量标记为「{state_zh}」",
+            if subject.is_empty() { "全部同类对象" } else { subject }
+        )];
+        if remember {
+            plan.push("写入持久静默规则，后续同类事件自动归档（可随时在「安全事件 -> 已静默规则」撤销）".to_string());
+        }
+        return (
+            format!("经核实，规则 {rule_id} 属于已知正常业务或噪音，批量归档可减少无效告警干扰。"),
+            "仅变更面板侧告警归档状态，不修改目标服务器系统配置或进程。".to_string(),
+            plan,
+            format!("panel triage --rule {rule_id} --state {}", args["state"].as_str().unwrap_or("accepted")),
+        );
+    }
+
+    let cli_preview = cli_fallback_for_action(command_type, args);
+    match command_type {
+        "remediate_risk" => {
+            let act = args["action"].as_str().unwrap_or("").trim();
+            match act {
+                "fix_all_improper_permissions" => {
+                    let mut plan = Vec::new();
+                    if let Some(issues) = node_caps
+                        .and_then(|c| c["host_control"]["permissions"]["issues"].as_array())
+                    {
+                        for item in issues.iter().take(12) {
+                            let path = item["path"].as_str().unwrap_or("");
+                            let cur = item["current_mode"].as_str().unwrap_or("?");
+                            let rec = item["recommended_mode"].as_str().unwrap_or("0600");
+                            let rsn = item["reason"].as_str().unwrap_or("");
+                            if !path.is_empty() {
+                                if rsn.is_empty() {
+                                    plan.push(format!("chmod {rec} {path}（当前 {cur} → {rec}）"));
+                                } else {
+                                    plan.push(format!("chmod {rec} {path}（{cur} → {rec}，{rsn}）"));
+                                }
+                            }
+                        }
+                        if issues.len() > 12 {
+                            plan.push(format!("……以及其余 {} 项过宽文件权限", issues.len() - 12));
+                        }
+                    }
+                    let count = plan.len();
+                    if plan.is_empty() {
+                        plan.push("自动扫描并收紧 .ssh 目录(0700)、SSH 私钥/authorized_keys(0600) 与 sshd_config(0600)".to_string());
+                    }
+                    let reason = if count > 0 {
+                        format!("{target_label} 当前检测到 {count} 处系统/SSH 配置或私钥权限过宽，收敛为最小权限可降低凭据泄露与篡改风险。")
+                    } else {
+                        format!("{target_label} 存在系统或 SSH 配置文件权限过宽，建议收敛为最小权限。")
+                    };
+                    (
+                        reason,
+                        "仅通过 chmod 收紧过宽文件权限，不删除文件、不重启业务进程，也不断开当前 SSH。".to_string(),
+                        plan,
+                        cli_preview,
+                    )
+                }
+                "fix_path_permission" => {
+                    let path = args["path"].as_str().unwrap_or("");
+                    let mode = args["mode"].as_str().unwrap_or("0600");
+                    (
+                        format!("{target_label} 上文件 {path} 当前权限过宽，建议收紧为 {mode}。"),
+                        "仅修改该单个文件的 Unix 权限位，不修改文件内容。".to_string(),
+                        vec![format!("chmod {mode} {path}")],
+                        cli_preview,
+                    )
+                }
+                "fix_ssh_key_permissions" => (
+                    format!("{target_label} 的 SSH 目录或密钥文件权限过宽，建议收紧为 OpenSSH 推荐的最小权限。"),
+                    "仅收紧 .ssh 目录及密钥文件权限，不影响现有 SSH 会话。".to_string(),
+                    vec![
+                        "chmod 0700 /root/.ssh 与 /home/*/.ssh".to_string(),
+                        "chmod 0600 私钥及 authorized_keys 文件".to_string(),
+                    ],
+                    cli_preview,
+                ),
+                "harden_sshd_log_level" => (
+                    format!("{target_label} 当前 SSH 日志级别为默认 INFO，改为 VERBOSE 可完整记录公钥指纹与爆破来源（消除 SCA-023）。"),
+                    "修改前自动备份配置并通过 sshd -t 语法校验，热重载 sshd 不断开现有连接。".to_string(),
+                    vec![
+                        "备份 /etc/ssh/sshd_config 至 /etc/ssh/sshd_config.bak.liteguard".to_string(),
+                        "设置 LogLevel VERBOSE（详细记录登录公钥指纹与来源）".to_string(),
+                        "执行 sshd -t 校验配置合法性并平滑重载 sshd 服务".to_string(),
+                    ],
+                    cli_preview,
+                ),
+                "enable_dangerous_cmd_guard" => (
+                    format!("{target_label} 尚未开启交互式高危指令防误删保护，开启后可阻止手误执行 rm -rf /、mkfs 等毁灭性命令。"),
+                    "仅对交互式终端高危破坏指令生效，不影响自动化脚本与业务进程，可随时在「安全防护」一键关闭。".to_string(),
+                    vec![
+                        "写入交互式终端保护脚本 /etc/profile.d/liteguard-cmd-guard.sh".to_string(),
+                        "拦截 rm -rf /、mkfs 格式化、dd 覆写磁盘、chmod -R 777 / 等极高危命令".to_string(),
+                    ],
+                    cli_preview,
+                ),
+                "disable_dangerous_cmd_guard" => (
+                    format!("关闭 {target_label} 的交互式高危指令防误删拦截脚本。"),
+                    "移除后终端不再拦截 rm -rf / 等危险操作，请谨慎使用。".to_string(),
+                    vec!["移除 /etc/profile.d/liteguard-cmd-guard.sh".to_string()],
+                    cli_preview,
+                ),
+                "allowlist_add_port" => {
+                    let port = args["port"].as_u64().unwrap_or(0);
+                    (
+                        format!("将已确认的正常业务端口 {port} 加入 {target_label} 预期监听清单，消除 SCA-008 误报。"),
+                        "仅更新 Agent 本地预期端口白名单，不改动防火墙规则或业务进程。".to_string(),
+                        vec![
+                            "备份并更新 /etc/vps-sentinel/config.toml（权限保持 0600）".to_string(),
+                            format!("将端口 {port} 加入 allowlist.listening_ports 并触发基线复检"),
+                        ],
+                        cli_preview,
+                    )
+                }
+                "allowlist_remove_port" => {
+                    let port = args["port"].as_u64().unwrap_or(0);
+                    (
+                        format!("将不再使用的端口 {port} 从 {target_label} 预期监听白名单移除。"),
+                        "仅更新 Agent 本地预期端口清单，不改动防火墙或业务服务。".to_string(),
+                        vec![
+                            "备份并更新 /etc/vps-sentinel/config.toml（权限保持 0600）".to_string(),
+                            format!("从 allowlist.listening_ports 移除端口 {port}"),
+                        ],
+                        cli_preview,
+                    )
+                }
+                "vacuum_agent_db" => (
+                    format!("{target_label} 本地 Agent SQLite 数据库体积偏高，整理压缩可释放空间并消除 SCA-014 告警。"),
+                    "仅清理过期遥测并执行 VACUUM 压缩，不丢失核心安全规则与账号凭据。".to_string(),
+                    vec![
+                        "清理超过保留期的本地历史遥测记录".to_string(),
+                        "对 /var/lib/vps-sentinel/sentinel.db 执行 SQLite VACUUM 压缩".to_string(),
+                    ],
+                    cli_preview,
+                ),
+                "firewall_block_public_port" => {
+                    let port = args["port"].as_u64().unwrap_or(0);
+                    let proto = args["protocol"].as_str().unwrap_or("tcp");
+                    (
+                        format!("限制公网访问 {target_label} 的 {port}/{proto} 端口，收敛公网暴露面。"),
+                        "将阻断公网入站访问该端口（自动保留局域网/Tailscale/SSH 管理通道），如为对外业务请勿同意。".to_string(),
+                        vec![format!("在节点防火墙添加公网入站拦截规则：DROP {port}/{proto}（保留局域网/内网通道）")],
+                        cli_preview,
+                    )
+                }
+                "firewall_allow_public_port" => {
+                    let port = args["port"].as_u64().unwrap_or(0);
+                    let proto = args["protocol"].as_str().unwrap_or("tcp");
+                    (
+                        format!("恢复 {target_label} 上 {port}/{proto} 端口的公网访问。"),
+                        "移除对应端口的公网拦截规则，恢复正常对外访问。".to_string(),
+                        vec![format!("从节点防火墙移除 {port}/{proto} 的公网拦截规则")],
+                        cli_preview,
+                    )
+                }
+                "firewall_reset_port_guards" => (
+                    format!("重置 {target_label} 上由 LiteGuard 添加的全部端口拦截规则。"),
+                    "清空面板托管端口封锁规则，恢复端口默认放行状态。".to_string(),
+                    vec!["移除 LiteGuard 托管的全部自定义端口防火墙拦截规则".to_string()],
+                    cli_preview,
+                ),
+                "harden_ssh_password_auth" => (
+                    format!("在 {target_label} 禁用 SSH 密码登录，仅允许已配置的 SSH 公钥登录，彻底杜绝暴力破解。"),
+                    "执行前自动校验存在有效 authorized_keys 公钥（防失联保护）并通过 sshd -t 校验。".to_string(),
+                    vec![
+                        "校验本机存在可用 SSH 公钥（防失联护栏）".to_string(),
+                        "设置 PasswordAuthentication no 并执行 sshd -t 校验后重载 sshd".to_string(),
+                    ],
+                    cli_preview,
+                ),
+                "harden_ssh_root_login" => (
+                    format!("收紧 {target_label} 的 root SSH 登录策略，降低高权限账号暴露风险。"),
+                    "若仅有 root 公钥则安全收紧为 prohibit-password，绝不锁死现有管理通道。".to_string(),
+                    vec![
+                        "检测本机 root/普通用户公钥情况（防失联护栏）".to_string(),
+                        "设置 PermitRootLogin 为最小安全值，sshd -t 校验后重载".to_string(),
+                    ],
+                    cli_preview,
+                ),
+                _ => (
+                    format!("在 {target_label} 上执行受控安全修复动作：{act}。"),
+                    "仅执行 LiteGuard 白名单内置修复动作，自动触发安全基线复检。".to_string(),
+                    vec![format!("执行内置安全修复：{act}（参数：{}）", args)],
+                    cli_preview,
+                ),
+            }
+        }
+        "run_checks" => (
+            format!("立即触发 {target_label} 执行一次完整安全基线复检，刷新最新风险与健康评分。"),
+            "纯只读巡检，不修改任何系统配置或业务进程。".to_string(),
+            vec![format!("在 {target_label} 执行全量安全基线与配置复测（只读）")],
+            cli_preview,
+        ),
+        "temp_ban_ip" | "contain_ip" => {
+            let ip = args["ip"].as_str().unwrap_or("?");
+            let ttl = args["ttl_seconds"].as_u64().unwrap_or(1800);
+            let mode = if command_type == "contain_ip" {
+                "双向隔离（阻断入站+出站）"
+            } else {
+                "入站临时封禁"
+            };
+            (
+                format!("对可疑外部地址 {ip} 在 {target_label} 执行{mode}，持续 {ttl} 秒。"),
+                "自动避开回环、局域网及救援 IP，到期自动解封，也可随时手动解封。".to_string(),
+                vec![format!("在 {target_label} 防火墙对 {ip} 执行{mode}（时长 {ttl} 秒）")],
+                cli_preview,
+            )
+        }
+        "unban_ip" => {
+            let ip = args["ip"].as_str().unwrap_or("?");
+            (
+                format!("将 {ip} 从 {target_label} 防火墙封禁列表中解除封禁。"),
+                "立即恢复该 IP 的正常网络通信。".to_string(),
+                vec![format!("从 {target_label} 防火墙移除 {ip} 的封禁规则")],
+                cli_preview,
+            )
+        }
+        _ => (
+            format!("在 {target_label} 上执行受控指令 {command_type}。"),
+            "仅执行签名校验通过的受控操作。".to_string(),
+            vec![format!("{command_type} {}", args)],
+            cli_preview,
+        ),
+    }
+}
+
 fn resolve_node_id_from_hint(conn: &Connection, hint: &str) -> String {
     let clean = hint.trim();
     if clean.is_empty() {
@@ -484,8 +763,11 @@ fn sanitize_and_filter_proposals(
     conn: &Connection,
     raw_proposals: &[Value],
     default_node_id: &str,
+    skip_offline_nodes: bool,
 ) -> (Vec<Value>, usize) {
     let node_names = load_node_name_map(conn);
+    let online_nodes = load_online_node_ids(conn);
+    let node_caps = load_node_caps_map(conn);
     let mut clean_node_cmds = Vec::new();
     let mut other_proposals = Vec::new();
     let mut blocked_count = 0usize;
@@ -585,6 +867,9 @@ fn sanitize_and_filter_proposals(
                 blocked_count += 1;
                 continue;
             }
+            if skip_offline_nodes && !online_nodes.contains(&resolved_nid) {
+                continue;
+            }
             let cmd_type = raw["command_type"]
                 .as_str()
                 .map(|s| s.trim().to_ascii_lowercase())
@@ -604,19 +889,38 @@ fn sanitize_and_filter_proposals(
             } else {
                 "L1"
             };
+            let (def_reason, def_impact, exec_plan, cli_preview) =
+                build_proposal_execution_details(
+                    &node_name,
+                    "node_command",
+                    &cmd_type,
+                    &args,
+                    node_caps.get(&resolved_nid),
+                );
+            let final_reason = if plain_reason.is_empty() {
+                def_reason
+            } else {
+                plain_reason
+            };
+            let final_impact = if impact_summary.is_empty() {
+                def_impact
+            } else {
+                impact_summary
+            };
             clean_node_cmds.push(json!({
                 "node_id": resolved_nid,
                 "node_name": node_name,
                 "title": title,
-                "plain_reason": plain_reason,
-                "impact_summary": if impact_summary.is_empty() { rollback.to_string() } else { impact_summary },
+                "plain_reason": final_reason,
+                "impact_summary": final_impact,
                 "rollback_hint": rollback,
                 "risk_tier": risk_tier,
                 "action_kind": "node_command",
                 "command_type": cmd_type,
                 "args": args,
-                "cli_fallback": cli_fallback_for_action(&cmd_type, &args),
-                "reason": plain_reason,
+                "execution_plan": exec_plan,
+                "cli_fallback": cli_preview,
+                "reason": final_reason,
             }));
         }
     }
@@ -627,14 +931,54 @@ fn sanitize_and_filter_proposals(
 
     let mut combined = Vec::new();
     let mut seen_keys = BTreeSet::new();
-    for item in safe_cmds.into_iter().chain(other_proposals) {
-        let dedup = format!(
-            "{}|{}|{}|{}",
-            item["node_id"].as_str().unwrap_or(""),
-            item["action_kind"].as_str().unwrap_or(""),
-            item["command_type"].as_str().unwrap_or(""),
-            item["args"]
+    for mut item in safe_cmds.into_iter().chain(other_proposals) {
+        let nid = item["node_id"].as_str().unwrap_or("").to_string();
+        let nname = item["node_name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| node_names.get(&nid).cloned())
+            .unwrap_or_default();
+        let action_kind = item["action_kind"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("node_command")
+            .to_string();
+        let cmd_type = item["command_type"].as_str().unwrap_or("").to_string();
+        let args = item["args"].clone();
+        let (def_reason, def_impact, exec_plan, cli_preview) = build_proposal_execution_details(
+            &nname,
+            &action_kind,
+            &cmd_type,
+            &args,
+            node_caps.get(&nid),
         );
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("node_name".to_string(), json!(nname));
+            if obj
+                .get("plain_reason")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                obj.insert("plain_reason".to_string(), json!(def_reason));
+            }
+            if obj
+                .get("impact_summary")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                obj.insert("impact_summary".to_string(), json!(def_impact));
+            }
+            obj.insert("execution_plan".to_string(), json!(exec_plan));
+            obj.insert("cli_preview".to_string(), json!(cli_preview));
+            obj.insert(
+                "node_online".to_string(),
+                json!(nid.is_empty() || online_nodes.contains(&nid)),
+            );
+        }
+        let dedup = format!("{}|{}|{}|{}", nid, action_kind, cmd_type, args);
         if seen_keys.insert(dedup) {
             combined.push(item);
         }
@@ -651,6 +995,7 @@ fn build_deterministic_butler_findings(
     let mut lines = Vec::new();
     let mut proposals = Vec::new();
     let node_names = load_node_name_map(conn);
+    let online_nodes = load_online_node_ids(conn);
 
     // 1. Inspect SCA check failures across nodes
     let mut sca_rows: Vec<(String, String, String)> = Vec::new();
@@ -707,6 +1052,9 @@ fn build_deterministic_butler_findings(
         if *remote_en != 0 {
             remote_on_nodes += 1;
         }
+        if !online_nodes.contains(nid) {
+            continue;
+        }
         let nname = node_names.get(nid).cloned().unwrap_or_else(|| nid.clone());
         let caps: Value = serde_json::from_str(caps_raw).unwrap_or_else(|_| json!({}));
         let hc = &caps["host_control"];
@@ -740,6 +1088,9 @@ fn build_deterministic_butler_findings(
     let mut db_high_nodes = 0usize;
     let mut ssh_log_nodes = 0usize;
     for (nid, check_id, summary) in &sca_rows {
+        if !online_nodes.contains(nid) {
+            continue;
+        }
         let nname = node_names.get(nid).cloned().unwrap_or_else(|| nid.clone());
         match check_id.as_str() {
             "SCA-014" => {
@@ -928,6 +1279,9 @@ fn persist_proposals_for_turn(
                 "action_kind": action_kind,
                 "command_type": command_type,
                 "args": p["args"],
+                "execution_plan": p["execution_plan"],
+                "cli_preview": p["cli_preview"],
+                "node_online": p["node_online"],
                 "status": "pending",
                 "command_id": "",
                 "result_detail": "",
@@ -975,6 +1329,9 @@ fn query_proposals_rows(
          LIMIT {}",
         limit.clamp(1, 200)
     );
+    let node_names = load_node_name_map(conn);
+    let online_nodes = load_online_node_ids(conn);
+    let node_caps = load_node_caps_map(conn);
     let mut items = Vec::new();
     if let Ok(mut stmt) = conn.prepare(&sql) {
         let params_refs: Vec<&dyn rusqlite::ToSql> =
@@ -982,21 +1339,54 @@ fn query_proposals_rows(
         if let Ok(rows) = stmt.query_map(params_refs.as_slice(), |r| {
             let args_raw: String = r.get(13)?;
             let args: Value = serde_json::from_str(&args_raw).unwrap_or_else(|_| json!({}));
+            let nid: String = r.get(4)?;
+            let stored_node_name: String = r.get(5)?;
+            let node_name = if stored_node_name.trim().is_empty() {
+                node_names.get(&nid).cloned().unwrap_or_default()
+            } else {
+                stored_node_name
+            };
+            let action_kind: String = r.get(11)?;
+            let command_type: String = r.get(12)?;
+            let (def_reason, def_impact, exec_plan, cli_preview) =
+                build_proposal_execution_details(
+                    &node_name,
+                    &action_kind,
+                    &command_type,
+                    &args,
+                    node_caps.get(&nid),
+                );
+            let stored_reason: String = r.get(7)?;
+            let stored_impact: String = r.get(8)?;
+            let plain_reason = if stored_reason.trim().is_empty() {
+                def_reason
+            } else {
+                stored_reason
+            };
+            let impact_summary = if stored_impact.trim().is_empty() {
+                def_impact
+            } else {
+                stored_impact
+            };
+            let node_online = nid.is_empty() || online_nodes.contains(&nid);
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "session_id": r.get::<_, String>(1)?,
                 "message_id": r.get::<_, String>(2)?,
                 "source": r.get::<_, String>(3)?,
-                "node_id": r.get::<_, String>(4)?,
-                "node_name": r.get::<_, String>(5)?,
+                "node_id": nid,
+                "node_name": node_name,
+                "node_online": node_online,
                 "title": r.get::<_, String>(6)?,
-                "plain_reason": r.get::<_, String>(7)?,
-                "impact_summary": r.get::<_, String>(8)?,
+                "plain_reason": plain_reason,
+                "impact_summary": impact_summary,
                 "rollback_hint": r.get::<_, String>(9)?,
                 "risk_tier": r.get::<_, String>(10)?,
-                "action_kind": r.get::<_, String>(11)?,
-                "command_type": r.get::<_, String>(12)?,
+                "action_kind": action_kind,
+                "command_type": command_type,
                 "args": args,
+                "execution_plan": exec_plan,
+                "cli_preview": cli_preview,
                 "status": r.get::<_, String>(14)?,
                 "command_id": r.get::<_, String>(15)?,
                 "result_detail": r.get::<_, String>(16)?,
@@ -1530,7 +1920,7 @@ pub(super) async fn bot_session_chat(
             .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
 
         let (mut safe_props, blocked_cnt) =
-            sanitize_and_filter_proposals(&conn, &parsed_turn.proposals, &effective_scope);
+            sanitize_and_filter_proposals(&conn, &parsed_turn.proposals, &effective_scope, false);
         if actor.allowed_node_list().is_some() {
             safe_props.retain(|p| {
                 let nid = p["node_id"].as_str().unwrap_or("");
@@ -2312,7 +2702,8 @@ pub(super) async fn run_butler_patrol_internal(
                 now
             ],
         );
-        let (safe_props, _) = sanitize_and_filter_proposals(&conn, &raw_proposals, node_filter);
+        let (safe_props, _) =
+            sanitize_and_filter_proposals(&conn, &raw_proposals, node_filter, true);
         let stored = persist_proposals_for_turn(&conn, &session_id, &msg_id, "patrol", &safe_props);
         write_panel_setting(&conn, SETTING_PATROL_LAST_RUN_AT, &now);
         write_panel_setting(

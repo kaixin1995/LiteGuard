@@ -5,15 +5,19 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Loader2,
   Lock,
   MessageSquarePlus,
   RefreshCw,
   Send,
+  Server,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   X,
   XCircle,
@@ -126,9 +130,16 @@ export function AiButlerProposalCard({
   const [needReauth, setNeedReauth] = useState(false);
   const [reauthPwd, setReauthPwd] = useState("");
   const [reauthTotp, setReauthTotp] = useState("");
+  const [showAllSteps, setShowAllSteps] = useState(false);
+  const [showRawCmd, setShowRawCmd] = useState(false);
 
   const isL2 = proposal.risk_tier === "L2";
   const isPending = proposal.status === "pending" || proposal.status === "failed";
+  const isNodeOffline = proposal.action_kind === "node_command" && proposal.node_online === false;
+  const planSteps = Array.isArray(proposal.execution_plan) && proposal.execution_plan.length > 0
+    ? proposal.execution_plan
+    : [];
+  const visibleSteps = showAllSteps ? planSteps : planSteps.slice(0, 4);
 
   async function doApprove() {
     setBusy(true);
@@ -236,7 +247,16 @@ export function AiButlerProposalCard({
           <span className={`lg-badge ${isL2 ? "warn" : "pass"}`}>
             {isL2 ? text(language, "L2 高危·二次确认", "L2 High Risk") : text(language, "L1 低风险·一键直执", "L1 One-Click")}
           </span>
-          {proposal.node_name && <span className="lg-badge unknown mono">{proposal.node_name}</span>}
+          {proposal.node_name && (
+            <span className="lg-badge info mono" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <Server size={11} /> {proposal.node_name}
+            </span>
+          )}
+          {isNodeOffline && (
+            <span className="lg-badge high">
+              {text(language, "节点离线", "Offline")}
+            </span>
+          )}
           {statusBadge}
         </div>
         {isPending && canOperate && (
@@ -244,7 +264,12 @@ export function AiButlerProposalCard({
             <button
               type="button"
               className="lg-btn sm primary"
-              disabled={busy}
+              disabled={busy || isNodeOffline}
+              title={
+                isNodeOffline
+                  ? text(language, "目标节点当前离线，上线后才能下发执行", "Target node is offline")
+                  : undefined
+              }
               onClick={() => void doApprove()}
             >
               {busy ? <Loader2 size={13} className="lg-spin" /> : <Check size={13} />}
@@ -264,14 +289,84 @@ export function AiButlerProposalCard({
         )}
       </div>
 
-      <div style={{ fontWeight: 600, fontSize: compact ? 13 : 13.5 }}>{proposal.title}</div>
+      <div style={{ fontWeight: 600, fontSize: compact ? 13.5 : 14 }}>{proposal.title}</div>
       {proposal.plain_reason && (
         <div style={{ fontSize: 12.5, color: "var(--lg-muted)", lineHeight: 1.5 }}>{proposal.plain_reason}</div>
       )}
-      {!compact && (proposal.impact_summary || proposal.rollback_hint) && (
-        <div style={{ fontSize: 11.5, color: "var(--lg-muted)", display: "flex", gap: 12, flexWrap: "wrap" }}>
-          {proposal.impact_summary && <span>影响：{proposal.impact_summary}</span>}
-          {proposal.rollback_hint && <span>回滚：{proposal.rollback_hint}</span>}
+
+      {planSteps.length > 0 && (
+        <div
+          style={{
+            padding: "8px 10px",
+            borderRadius: 8,
+            background: "var(--lg-surface-muted, rgba(148,163,184,0.08))",
+            border: "1px solid var(--lg-border)",
+            display: "grid",
+            gap: 5,
+          }}
+        >
+          <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--lg-text)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span>
+              {text(language, "点「同意执行」后将执行以下具体操作：", "Exact actions to execute on approval:")}
+            </span>
+            {planSteps.length > 4 && (
+              <button
+                type="button"
+                className="lg-btn sm"
+                style={{ height: 22, padding: "0 6px", fontSize: 11 }}
+                onClick={() => setShowAllSteps((v) => !v)}
+              >
+                {showAllSteps
+                  ? text(language, "收起", "Collapse")
+                  : text(language, `展开全部 ${planSteps.length} 项`, `Show all ${planSteps.length}`)}
+              </button>
+            )}
+          </div>
+          <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 3, fontSize: 12, lineHeight: 1.45, color: "var(--lg-text)" }}>
+            {visibleSteps.map((step, idx) => (
+              <li key={idx} style={{ wordBreak: "break-word" }}>
+                {step}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div style={{ fontSize: 11.5, color: "var(--lg-muted)", display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          {proposal.impact_summary && <span>{text(language, "影响：", "Impact: ")}{proposal.impact_summary}</span>}
+          {proposal.rollback_hint && <span>{text(language, "回滚：", "Rollback: ")}{proposal.rollback_hint}</span>}
+        </div>
+        <button
+          type="button"
+          className="lg-btn sm"
+          style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+          onClick={() => setShowRawCmd((v) => !v)}
+        >
+          <Terminal size={11} />
+          {text(language, "底层指令", "Command")}
+          {showRawCmd ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+        </button>
+      </div>
+
+      {showRawCmd && (
+        <div
+          className="mono"
+          style={{
+            fontSize: 11.5,
+            padding: "8px 10px",
+            borderRadius: 7,
+            background: "var(--lg-surface-muted, rgba(15,23,42,0.06))",
+            border: "1px dashed var(--lg-border)",
+            display: "grid",
+            gap: 4,
+            wordBreak: "break-all",
+          }}
+        >
+          <div><strong>{text(language, "受控动作：", "Action: ")}</strong>{proposal.command_type} · {JSON.stringify(proposal.args)}</div>
+          {proposal.cli_preview && (
+            <div><strong>{text(language, "等价本机命令：", "CLI: ")}</strong>{proposal.cli_preview}</div>
+          )}
         </div>
       )}
 
@@ -1085,7 +1180,10 @@ export function AiButlerInboxCard({
     void load();
   }, [load, refreshTick]);
 
-  const l1Pending = proposals.filter((p) => p.risk_tier === "L1");
+  const l1Pending = proposals.filter((p) => p.risk_tier === "L1" && p.node_online !== false);
+  const [showAllProposals, setShowAllProposals] = useState(false);
+  const visibleProposals = showAllProposals ? proposals : proposals.slice(0, 6);
+  const cleanSummary = (patrol?.last_summary ?? "").replace(/\*\*/g, "").replace(/`/g, "").replace(/\s+/g, " ").trim();
 
   return (
     <div className="lg-card" style={{ borderLeft: "3px solid var(--lg-accent)" }}>
@@ -1166,19 +1264,21 @@ export function AiButlerInboxCard({
         </div>
       </div>
       <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
-        {patrol?.last_summary && (
+        {cleanSummary && (
           <div
             style={{
               fontSize: 12.5,
               color: "var(--lg-muted)",
               padding: "8px 10px",
               borderRadius: 8,
-              background: "var(--lg-surface-2, rgba(148,163,184,0.08))",
+              background: "var(--lg-surface-muted, rgba(148,163,184,0.08))",
+              lineHeight: 1.55,
             }}
           >
-            <strong>{text(language, "最近巡检简报", "Latest Patrol")}:</strong>{" "}
-            {patrol.last_summary.slice(0, 220)}
-            {patrol.last_run_at && (
+            <strong style={{ color: "var(--lg-text)" }}>{text(language, "最近巡检简报", "Latest Patrol")}：</strong>
+            {cleanSummary.slice(0, 260)}
+            {cleanSummary.length > 260 ? "…" : ""}
+            {patrol?.last_run_at && (
               <span style={{ marginLeft: 8, fontSize: 11 }}>({formatTime(patrol.last_run_at, language)})</span>
             )}
           </div>
@@ -1193,7 +1293,7 @@ export function AiButlerInboxCard({
           </div>
         ) : (
           <div style={{ display: "grid", gap: 8 }}>
-            {proposals.slice(0, 4).map((p) => (
+            {visibleProposals.map((p) => (
               <AiButlerProposalCard
                 key={p.id}
                 proposal={p}
@@ -1206,6 +1306,18 @@ export function AiButlerInboxCard({
                 }}
               />
             ))}
+            {proposals.length > 6 && (
+              <button
+                type="button"
+                className="lg-btn sm"
+                style={{ justifySelf: "start" }}
+                onClick={() => setShowAllProposals((v) => !v)}
+              >
+                {showAllProposals
+                  ? text(language, "收起部分提案", "Show fewer")
+                  : text(language, `展开全部 ${proposals.length} 项待批提案`, `Show all ${proposals.length} proposals`)}
+              </button>
+            )}
           </div>
         )}
       </div>
