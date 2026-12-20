@@ -39,6 +39,7 @@ const SETTING_MAINTENANCE_QUIET_UNTIL: &str = "maintenance_quiet_until";
 const SETTING_AUTONOMY_MODE: &str = "ai_bot_autonomy_mode";
 const SETTING_INTEL_AUTO_REFRESH: &str = "ai_bot_intel_auto_refresh";
 const SETTING_INTEL_LAST_AI_REFRESH: &str = "ai_bot_intel_last_ai_refresh";
+const SETTING_AUTO_TRIAGE_LAST_AT: &str = "ai_bot_last_auto_triage_at";
 
 fn read_autonomy_mode(conn: &Connection) -> String {
     match read_panel_setting(conn, SETTING_AUTONOMY_MODE).as_deref() {
@@ -2831,6 +2832,7 @@ pub(super) async fn run_butler_patrol_internal(
             sanitize_and_filter_proposals(&conn, &raw_proposals, node_filter, true);
         let stored = persist_proposals_for_turn(&conn, &session_id, &msg_id, "patrol", &safe_props);
         write_panel_setting(&conn, SETTING_PATROL_LAST_RUN_AT, &now);
+        write_panel_setting(&conn, SETTING_AUTO_TRIAGE_LAST_AT, &now);
         write_panel_setting(
             &conn,
             SETTING_PATROL_LAST_SUMMARY,
@@ -2998,15 +3000,75 @@ pub(super) async fn maintenance_mode_update(
     ))
 }
 
+/// Check whether active (non-archived) nodes have newly arrived unreviewed events
+/// received after the last autonomous AI triage watermark.
+fn has_new_unreviewed_events_for_auto_triage(conn: &Connection) -> bool {
+    let last_auto_str = read_panel_setting(conn, SETTING_AUTO_TRIAGE_LAST_AT);
+    if let Some(ts) = last_auto_str
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+    {
+        // Enforce 10-minute cooldown so genuine unresolved risks don't trigger tight loops.
+        if Utc::now() - ts < Duration::minutes(10) {
+            return false;
+        }
+    }
+    let cutoff = last_auto_str.unwrap_or_default();
+    let newest_finding: Option<String> = conn
+        .query_row(
+            "SELECT MAX(f.received_at)
+             FROM findings f
+             LEFT JOIN node_meta m ON m.node_id = f.node_id
+             LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
+               AND NOT EXISTS (
+                 SELECT 1 FROM event_reviews r2
+                 WHERE r2.target_type = 'finding' AND r2.target_id = f.id AND r2.created_at > r.created_at
+               )
+             WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+               AND COALESCE(r.state, 'needs_review') = 'needs_review'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    if newest_finding
+        .as_deref()
+        .is_some_and(|ts| !ts.is_empty() && ts > cutoff.as_str())
+    {
+        return true;
+    }
+    let newest_drift: Option<String> = conn
+        .query_row(
+            "SELECT MAX(b.received_at)
+             FROM baseline_drifts b
+             LEFT JOIN node_meta m ON m.node_id = b.node_id
+             LEFT JOIN event_reviews r ON r.target_type = 'baseline_drift' AND r.target_id = b.id
+               AND NOT EXISTS (
+                 SELECT 1 FROM event_reviews r2
+                 WHERE r2.target_type = 'baseline_drift' AND r2.target_id = b.id AND r2.created_at > r.created_at
+               )
+             WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+               AND COALESCE(r.state, 'needs_review') = 'needs_review'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    newest_drift
+        .as_deref()
+        .is_some_and(|ts| !ts.is_empty() && ts > cutoff.as_str())
+}
+
 /// Spawn lightweight background patrol scheduler so AI Butler periodically scans the fleet
-/// and populates actionable pending proposals without requiring manual clicks.
+/// AND automatically triages newly arrived pending events in autonomous L1 mode.
 pub(super) fn spawn_butler_patrol_scheduler(state: AppState) {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(600));
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(90));
         ticker.tick().await; // skip immediate tick at boot
         loop {
             ticker.tick().await;
-            let should_run = {
+            let (should_run_scheduled, should_run_event_triage) = {
                 let Ok(conn) = state.repo.connection.lock() else {
                     continue;
                 };
@@ -3015,7 +3077,7 @@ pub(super) fn spawn_butler_patrol_scheduler(state: AppState) {
                     .map(|v| v != "false" && v != "0")
                     .unwrap_or(true);
                 if !enabled {
-                    false
+                    (false, false)
                 } else {
                     let hours = read_panel_setting(&conn, SETTING_PATROL_INTERVAL_HOURS)
                         .and_then(|v| v.parse::<i64>().ok())
@@ -3024,26 +3086,37 @@ pub(super) fn spawn_butler_patrol_scheduler(state: AppState) {
                     let last = read_panel_setting(&conn, SETTING_PATROL_LAST_RUN_AT)
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
                         .map(|d| d.with_timezone(&Utc));
-                    match last {
+                    let due_scheduled = match last {
                         None => true,
                         Some(ts) => Utc::now() - ts >= Duration::hours(hours),
-                    }
+                    };
+                    let due_events = !due_scheduled
+                        && read_autonomy_mode(&conn) == "autonomous_l1"
+                        && has_new_unreviewed_events_for_auto_triage(&conn);
+                    (due_scheduled, due_events)
                 }
             };
-            if should_run {
-                info!("AI Security Butler scheduled patrol triggered");
-                if let Err(err) = run_butler_patrol_internal(&state, "scheduler", "", "").await {
-                    warn!(error = %err, "scheduled AI Butler patrol failed");
+            if should_run_scheduled || should_run_event_triage {
+                let reason = if should_run_scheduled {
+                    "scheduler"
+                } else {
+                    "auto-events"
+                };
+                info!(trigger = reason, "AI Security Butler autonomous patrol triggered");
+                if let Err(err) = run_butler_patrol_internal(&state, reason, "", "").await {
+                    warn!(trigger = reason, error = %err, "scheduled AI Butler patrol failed");
                 }
-                let auto_intel = state
-                    .repo
-                    .connection
-                    .lock()
-                    .ok()
-                    .map(|c| read_intel_auto_refresh(&c))
-                    .unwrap_or(true);
-                if auto_intel {
-                    let _ = run_ai_threat_kb_refresh_internal(&state, "scheduler", "").await;
+                if should_run_scheduled {
+                    let auto_intel = state
+                        .repo
+                        .connection
+                        .lock()
+                        .ok()
+                        .map(|c| read_intel_auto_refresh(&c))
+                        .unwrap_or(true);
+                    if auto_intel {
+                        let _ = run_ai_threat_kb_refresh_internal(&state, "scheduler", "").await;
+                    }
                 }
             }
         }

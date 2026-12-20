@@ -3,6 +3,7 @@
 import {
   Ban,
   BellOff,
+  Bot,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -10,6 +11,7 @@ import {
   Filter,
   Layers,
   List,
+  Loader2,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -21,6 +23,7 @@ import {
   deleteEventSuppressionV2,
   fetchEventGroupsV2,
   fetchEventSuppressionsV2,
+  runBotPatrolV2,
   triageEventGroupV2,
   triageEventGroupsBulkV2,
 } from "@/lib/api";
@@ -58,6 +61,7 @@ export function EventsGroupedTriageSection({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [aiTriaging, setAiTriaging] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
 
   const canReview = Boolean(!currentUser || currentUser.role === "admin" || currentUser.role === "operator");
@@ -209,6 +213,35 @@ export function EventsGroupedTriageSection({
     }
   }
 
+  async function handleAiAutoTriage() {
+    if (!canReview || aiTriaging) return;
+    setAiTriaging(true);
+    try {
+      const res = await runBotPatrolV2({
+        node_id: selectedNodeId || undefined,
+      });
+      const autoCount = (res.tool_trace || []).filter(
+        (t) => t.ok && (t.tool === "auto_triage_verified_events" || t.tool === "auto_execute_l1_remediation"),
+      ).length;
+      emitToast(
+        text(
+          language,
+          autoCount > 0
+            ? `AI 管家已完成实机查证：自动闭环 ${autoCount} 项，新提案 ${res.new_proposals_count ?? 0} 项`
+            : `AI 管家已完成实机查证，新提案 ${res.new_proposals_count ?? 0} 项（可在「AI 安全管家」查看完整过程）`,
+          `AI Butler finished verification: ${autoCount} auto-resolved, ${res.new_proposals_count ?? 0} proposal(s)`,
+        ),
+        "ok",
+      );
+      await load();
+      onMutated?.();
+    } catch (err) {
+      emitToast(err instanceof Error ? err.message : String(err), "danger");
+    } finally {
+      setAiTriaging(false);
+    }
+  }
+
   return (
     <div style={{ display: "grid", gap: 12 }}>
       {/* Concise Triage Overview & Quick Filter Pills */}
@@ -229,23 +262,40 @@ export function EventsGroupedTriageSection({
               <small style={{ color: "var(--lg-muted)" }}>
                 {text(
                   language,
-                  "点「信任并静默」或「误报静默」即可一次清空全部同类告警，且后续不再反复刷屏（可随时在「已静默规则」撤销）。",
-                  "Silence repetitive groups in one click; undo anytime under Silence Rules.",
+                  "L1 自主模式下，新增事件会由 AI 管家自动实机查证、归档误报并修复安全隐患；也可随时手动一键触发或批量处理。",
+                  "In L1 autonomous mode, AI Butler auto-verifies & resolves new events; trigger manually or bulk-triage anytime.",
                 )}
               </small>
             </div>
-            <label className="node-scope-check" style={{ margin: 0 }}>
-              <input
-                type="checkbox"
-                checked={mergeAcrossNodes}
-                onChange={(e) => {
-                  setSelectedKeys(new Set());
-                  setMergeAcrossNodes(e.target.checked);
-                }}
-              />
-              <Layers size={13} />
-              <span>{text(language, "按规则跨服合并同类", "Merge same rule across servers")}</span>
-            </label>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              {canReview && (
+                <button
+                  type="button"
+                  className="lg-btn primary sm"
+                  disabled={aiTriaging}
+                  onClick={() => void handleAiAutoTriage()}
+                >
+                  {aiTriaging ? <Loader2 size={13} className="spin" /> : <Bot size={13} />}
+                  <span>
+                    {aiTriaging
+                      ? text(language, "AI 实机查证处置中…", "AI verifying…")
+                      : text(language, "AI 立即查证并自动处理", "AI Auto-Verify & Resolve")}
+                  </span>
+                </button>
+              )}
+              <label className="node-scope-check" style={{ margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={mergeAcrossNodes}
+                  onChange={(e) => {
+                    setSelectedKeys(new Set());
+                    setMergeAcrossNodes(e.target.checked);
+                  }}
+                />
+                <Layers size={13} />
+                <span>{text(language, "按规则跨服合并同类", "Merge same rule across servers")}</span>
+              </label>
+            </div>
           </div>
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

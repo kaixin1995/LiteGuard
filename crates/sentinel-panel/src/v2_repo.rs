@@ -1536,6 +1536,18 @@ impl Repository {
         }))
     }
 
+    fn archived_node_ids(connection: &rusqlite::Connection) -> Result<BTreeSet<String>, PanelApiError> {
+        let mut set = BTreeSet::new();
+        let mut stmt = connection.prepare(
+            "SELECT node_id FROM node_meta WHERE status IN ('archived', 'revoked')",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for id in rows.flatten() {
+            set.insert(id);
+        }
+        Ok(set)
+    }
+
     pub(super) async fn events_v2_list(
         &self,
         filter: &EventsV2Filter,
@@ -1543,6 +1555,7 @@ impl Repository {
     ) -> Result<(Vec<V2EventItem>, i64), PanelApiError> {
         let connection = self.connection.lock().map_err(sqlite_lock_error)?;
         let node_names = Self::node_names_map(&connection)?;
+        let archived_nodes = Self::archived_node_ids(&connection)?;
         let review_states = Self::latest_review_state_map(&connection)?;
         let target_filter = filter.target_type.trim().to_ascii_lowercase();
         let sev_filter = filter
@@ -1754,6 +1767,8 @@ impl Repository {
                 if item.node_id != *nf && item.node_name != *nf {
                     return false;
                 }
+            } else if archived_nodes.contains(&item.node_id) {
+                return false;
             }
             if let Some(sf) = sev_filter.as_ref().filter(|s| !s.is_empty() && *s != "all") {
                 if item.severity != *sf {
@@ -3586,6 +3601,7 @@ impl Repository {
     ) -> Result<Value, PanelApiError> {
         let connection = self.connection.lock().map_err(sqlite_lock_error)?;
         let node_names = Self::node_names_map(&connection)?;
+        let archived_nodes = Self::archived_node_ids(&connection)?;
         let review_states = Self::latest_review_state_map(&connection)?;
 
         let sev_filter = filter
@@ -3646,6 +3662,8 @@ impl Repository {
                 if !nf.is_empty() && node_id != nf {
                     return;
                 }
+            } else if archived_nodes.contains(&node_id) {
+                return;
             }
             let state = review_states
                 .get(&(target_type.to_string(), id.clone()))

@@ -3076,7 +3076,20 @@ async fn execute_readonly_security_tool(
                     })
                     .to_string();
                 }
-                if matches!(rule_id.to_ascii_uppercase().as_str(), "CHAIN-001" | "PERSIST-001") {
+                let rule_upper = rule_id.to_ascii_uppercase();
+                let is_liteguard_self_persist = rule_upper == "PERSIST-001"
+                    && subject.is_some_and(|s| {
+                        let clean = s.trim().to_ascii_lowercase();
+                        matches!(
+                            clean.as_str(),
+                            "/etc/systemd/system/liteguard-panel.service"
+                                | "/etc/systemd/system/liteguard-agent.service"
+                                | "/etc/systemd/system/vps-sentinel.service"
+                        )
+                    });
+                if matches!(rule_upper.as_str(), "CHAIN-001" | "PERSIST-001")
+                    && !is_liteguard_self_persist
+                {
                     return json!({
                         "ok": false,
                         "must_escalate_to_proposal": true,
@@ -3310,13 +3323,17 @@ async fn execute_readonly_security_tool(
             let nid = args["node_id"].as_str().map(str::trim).unwrap_or("");
             let limit = args["limit"].as_u64().unwrap_or(25).clamp(1, 60) as i64;
             let mut items = Vec::new();
-            let sql = if nid.is_empty() {
+            let finding_sql = if nid.is_empty() {
                 "SELECT f.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title), MAX(f.id), MAX(f.evidence_json)
                  FROM findings f
                  LEFT JOIN nodes n ON n.node_id = f.node_id
                  LEFT JOIN node_meta m ON m.node_id = f.node_id
                  LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
-                 WHERE COALESCE(m.status, 'active') != 'archived'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM event_reviews r2
+                     WHERE r2.target_type = 'finding' AND r2.target_id = f.id AND r2.created_at > r.created_at
+                   )
+                 WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                    AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
                  GROUP BY f.node_id, f.rule_id, f.subject
                  ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
@@ -3327,17 +3344,22 @@ async fn execute_readonly_security_tool(
                  LEFT JOIN nodes n ON n.node_id = f.node_id
                  LEFT JOIN node_meta m ON m.node_id = f.node_id
                  LEFT JOIN event_reviews r ON r.target_type = 'finding' AND r.target_id = f.id
+                   AND NOT EXISTS (
+                     SELECT 1 FROM event_reviews r2
+                     WHERE r2.target_type = 'finding' AND r2.target_id = f.id AND r2.created_at > r.created_at
+                   )
                  WHERE (f.node_id = ?1 OR LOWER(COALESCE(n.node_name, '')) = LOWER(?1))
-                   AND COALESCE(m.status, 'active') != 'archived'
+                   AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                    AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
                  GROUP BY f.node_id, f.rule_id, f.subject
                  ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
                  LIMIT ?2"
             };
-            if let Ok(mut stmt) = conn.prepare(sql) {
+            if let Ok(mut stmt) = conn.prepare(finding_sql) {
                 let mapper = |r: &rusqlite::Row<'_>| {
                     let ev_raw: String = r.get::<_, String>(9).unwrap_or_default();
                     Ok(json!({
+                        "event_type": "finding",
                         "node_id": r.get::<_, String>(0)?,
                         "node_name": r.get::<_, String>(1)?,
                         "rule_id": r.get::<_, String>(2)?,
@@ -3347,6 +3369,64 @@ async fn execute_readonly_security_tool(
                         "last_seen": r.get::<_, String>(6)?,
                         "title": r.get::<_, String>(7)?,
                         "sample_event_id": r.get::<_, String>(8)?,
+                        "sample_evidence": truncate_str(&ev_raw, 360),
+                    }))
+                };
+                if nid.is_empty() {
+                    if let Ok(rows) = stmt.query_map(params![limit], mapper) {
+                        items.extend(rows.flatten());
+                    }
+                } else if let Ok(rows) = stmt.query_map(params![nid, limit], mapper) {
+                    items.extend(rows.flatten());
+                }
+            }
+            let drift_sql = if nid.is_empty() {
+                "SELECT b.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, b.node_id), b.rule_id, b.severity, b.subject, COUNT(*) as cnt, MAX(b.timestamp) as last_ts, MAX(b.id), MAX(b.reasons_json)
+                 FROM baseline_drifts b
+                 LEFT JOIN nodes n ON n.node_id = b.node_id
+                 LEFT JOIN node_meta m ON m.node_id = b.node_id
+                 LEFT JOIN event_reviews r ON r.target_type = 'baseline_drift' AND r.target_id = b.id
+                   AND NOT EXISTS (
+                     SELECT 1 FROM event_reviews r2
+                     WHERE r2.target_type = 'baseline_drift' AND r2.target_id = b.id AND r2.created_at > r.created_at
+                   )
+                 WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+                   AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
+                 GROUP BY b.node_id, b.rule_id, b.subject
+                 ORDER BY CASE b.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
+                 LIMIT ?1"
+            } else {
+                "SELECT b.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, b.node_id), b.rule_id, b.severity, b.subject, COUNT(*) as cnt, MAX(b.timestamp) as last_ts, MAX(b.id), MAX(b.reasons_json)
+                 FROM baseline_drifts b
+                 LEFT JOIN nodes n ON n.node_id = b.node_id
+                 LEFT JOIN node_meta m ON m.node_id = b.node_id
+                 LEFT JOIN event_reviews r ON r.target_type = 'baseline_drift' AND r.target_id = b.id
+                   AND NOT EXISTS (
+                     SELECT 1 FROM event_reviews r2
+                     WHERE r2.target_type = 'baseline_drift' AND r2.target_id = b.id AND r2.created_at > r.created_at
+                   )
+                 WHERE (b.node_id = ?1 OR LOWER(COALESCE(n.node_name, '')) = LOWER(?1))
+                   AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+                   AND COALESCE(r.state, 'needs_review') IN ('needs_review', 'investigating', 'confirmed')
+                 GROUP BY b.node_id, b.rule_id, b.subject
+                 ORDER BY CASE b.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
+                 LIMIT ?2"
+            };
+            if let Ok(mut stmt) = conn.prepare(drift_sql) {
+                let mapper = |r: &rusqlite::Row<'_>| {
+                    let rule: String = r.get::<_, String>(2)?;
+                    let ev_raw: String = r.get::<_, String>(8).unwrap_or_default();
+                    Ok(json!({
+                        "event_type": "baseline_drift",
+                        "node_id": r.get::<_, String>(0)?,
+                        "node_name": r.get::<_, String>(1)?,
+                        "rule_id": rule,
+                        "severity": r.get::<_, String>(3)?,
+                        "subject": r.get::<_, String>(4)?,
+                        "count": r.get::<_, i64>(5)?,
+                        "last_seen": r.get::<_, String>(6)?,
+                        "title": format!("基线变更 ({})", rule),
+                        "sample_event_id": r.get::<_, String>(7)?,
                         "sample_evidence": truncate_str(&ev_raw, 360),
                     }))
                 };

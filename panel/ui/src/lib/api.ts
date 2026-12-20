@@ -55,6 +55,7 @@ import type {
   V2BotPatrolSettings,
   V2BotProposal,
   V2BotSession,
+  V2BotToolTraceStep,
 } from "@/types";
 
 export class PanelApiError extends Error {
@@ -1409,6 +1410,8 @@ export async function runBotPatrolV2(body?: {
   summary: string;
   provider_name: string;
   model_name: string;
+  autonomy_mode?: string;
+  tool_trace?: V2BotToolTraceStep[];
   new_proposals_count: number;
   proposals: V2BotProposal[];
   ran_at: string;

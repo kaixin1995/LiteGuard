@@ -385,13 +385,25 @@ fn ensure_systemd_unit_writable_bin_dir(service_name: &str, target_path: &Path) 
     let Ok(raw) = fs::read_to_string(&unit_path) else {
         return;
     };
-    if !raw.contains("ProtectSystem=full") && !raw.contains("ProtectSystem=strict") {
-        return;
-    }
     let mut updated_lines = Vec::new();
     let mut saw_rw_paths = false;
     let mut changed = false;
     for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "ProtectSystem=full" || trimmed == "ProtectSystem=strict" {
+            // ProtectSystem=full mounts /etc read-only, which breaks L1/L2 remediations
+            // writing to /etc/profile.d, /etc/ssh/sshd_config.d, /etc/nginx, /etc/nftables.conf.
+            // ProtectSystem=yes still keeps /usr, /boot, /efi read-only while allowing /etc.
+            updated_lines.push("ProtectSystem=yes".to_string());
+            changed = true;
+            continue;
+        }
+        if trimmed == "ProtectHome=read-only" || trimmed == "ProtectHome=true" {
+            // Allow SSH key/directory permission fixes under /root/.ssh and /home/*/.ssh.
+            updated_lines.push("ProtectHome=no".to_string());
+            changed = true;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("ReadWritePaths=") {
             saw_rw_paths = true;
             let has_dir = rest.split_whitespace().any(|entry| entry == bin_dir);
@@ -403,13 +415,19 @@ fn ensure_systemd_unit_writable_bin_dir(service_name: &str, target_path: &Path) 
         }
         updated_lines.push(line.to_string());
     }
-    if !saw_rw_paths {
+    if !saw_rw_paths
+        && updated_lines
+            .iter()
+            .any(|l| l.trim().starts_with("ProtectSystem="))
+    {
         let mut inserted = Vec::with_capacity(updated_lines.len() + 1);
+        let mut added = false;
         for line in updated_lines {
-            let is_protect = line.starts_with("ProtectSystem=");
+            let is_protect = line.trim().starts_with("ProtectSystem=");
             inserted.push(line);
-            if is_protect && !changed {
+            if is_protect && !added {
                 inserted.push(format!("ReadWritePaths={bin_dir}"));
+                added = true;
                 changed = true;
             }
         }
@@ -422,7 +440,10 @@ fn ensure_systemd_unit_writable_bin_dir(service_name: &str, target_path: &Path) 
         }
         if fs::write(&unit_path, next).is_ok() {
             let _ = Command::new("systemctl").arg("daemon-reload").status();
-            info!(service = service_name, bin_dir, "updated systemd ReadWritePaths for self-upgrade");
+            info!(
+                service = service_name,
+                bin_dir, "updated systemd sandbox & ReadWritePaths for remediation and self-upgrade"
+            );
         }
     }
 }
