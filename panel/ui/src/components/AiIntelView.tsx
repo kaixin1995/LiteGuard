@@ -664,6 +664,7 @@ export function AiIntelView({
           defaultNodeId={selectedNode}
           providerId={selectedProviderId}
           hideScopeSelect
+          onNodeScopeChange={setSelectedNode}
           onPendingCountChange={setLivePendingCount}
           onDataChanged={() => {
             void loadAll();
@@ -846,7 +847,9 @@ export function AiIntelView({
                   )}
                 </div>
 
-                {/* Current Selected Diagnosis Report */}
+                {/* Current Selected Diagnosis Report + Historical Analyses Side-by-Side on Wide Screens */}
+                {(latestAnalysis || analyses.length > 0) && (
+                  <div className={`lg-ai-wide-split-report${!latestAnalysis || analyses.length === 0 ? " single" : ""}`}>
                 {latestAnalysis && (
                   <div className="lg-card">
                     <div className="lg-card-head">
@@ -1104,6 +1107,8 @@ export function AiIntelView({
                     </div>
                   </div>
                 )}
+                  </div>
+                )}
               </>
             )}
 
@@ -1205,6 +1210,8 @@ export function AiIntelView({
                   </div>
                 </div>
 
+                {/* IP Lookup + Threat Intel Feeds Side-by-Side on Wide Screens */}
+                <div className="lg-ai-wide-split-intel">
                 {/* IP Lookup Card */}
                 <div className="lg-card">
                   <div className="lg-card-head">
@@ -1429,6 +1436,7 @@ export function AiIntelView({
                     )}
                   </div>
                 </div>
+                </div>
               </>
             )}
 
@@ -1544,6 +1552,8 @@ export function AiIntelView({
                   )}
                 </div>
 
+                {/* Anti-Lockout Shield Table + Tailscale ACL Policy Side-by-Side on Wide Screens */}
+                <div className="lg-ai-wide-split-equal">
                 {/* Anti-Lockout Shield Table */}
                 <div className="lg-card">
                   <div className="lg-card-head">
@@ -1603,6 +1613,38 @@ export function AiIntelView({
                       </div>
                     )}
                   </div>
+                </div>
+
+                {/* Tailscale ACL Policy Card */}
+                <div className="lg-card">
+                  <div className="lg-card-head">
+                    <div>
+                      <h3>{text(language, "Tailscale 防连锁隔离 ACL 策略", "Tailscale Anti-Lateral ACL Policy")}</h3>
+                      <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
+                        {text(language, "防止公网 VPS 失陷后横向扫描家里 NAS / SMB / Docker 端口", "Prevents compromised edge VPS nodes from probing home NAS/SMB/Docker")}
+                      </small>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <button
+                        type="button"
+                        className="lg-btn sm"
+                        onClick={() => setShowAclJson((v) => !v)}
+                      >
+                        {showAclJson ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        {showAclJson ? text(language, "收起 JSON", "Collapse") : text(language, "展开完整 ACL", "Expand ACL")}
+                      </button>
+                      <button type="button" className="lg-btn sm primary" onClick={() => void copyTailscaleAcl()}>
+                        {copiedAcl ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedAcl ? text(language, "已复制", "Copied") : text(language, "复制 ACL", "Copy ACL")}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="lg-card-body" style={{ padding: 12 }}>
+                    <pre className={`lg-ai-acl-pre mono${showAclJson ? " expanded" : ""}`}>
+                      {aclText}
+                    </pre>
+                  </div>
+                </div>
                 </div>
 
                 {/* Mesh Lateral Defense Checks */}
@@ -1666,37 +1708,6 @@ export function AiIntelView({
                     ) : (
                       <div className="lg-notice">{text(language, "节点执行下一轮安全检查后，此处会显示 SCA-016..018 组网防连锁评估结果。", "SCA-016..018 checks will appear after the next scan.")}</div>
                     )}
-                  </div>
-                </div>
-
-                {/* Tailscale ACL Policy Card */}
-                <div className="lg-card">
-                  <div className="lg-card-head">
-                    <div>
-                      <h3>{text(language, "Tailscale 防连锁隔离 ACL 策略", "Tailscale Anti-Lateral ACL Policy")}</h3>
-                      <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
-                        {text(language, "防止公网 VPS 失陷后横向扫描家里 NAS / SMB / Docker 端口", "Prevents compromised edge VPS nodes from probing home NAS/SMB/Docker")}
-                      </small>
-                    </div>
-                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                      <button
-                        type="button"
-                        className="lg-btn sm"
-                        onClick={() => setShowAclJson((v) => !v)}
-                      >
-                        {showAclJson ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                        {showAclJson ? text(language, "收起 JSON", "Collapse") : text(language, "展开完整 ACL", "Expand ACL")}
-                      </button>
-                      <button type="button" className="lg-btn sm primary" onClick={() => void copyTailscaleAcl()}>
-                        {copiedAcl ? <Check size={13} /> : <Copy size={13} />}
-                        {copiedAcl ? text(language, "已复制", "Copied") : text(language, "复制 ACL", "Copy ACL")}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="lg-card-body" style={{ padding: 12 }}>
-                    <pre className={`lg-ai-acl-pre mono${showAclJson ? " expanded" : ""}`}>
-                      {aclText}
-                    </pre>
                   </div>
                 </div>
               </>

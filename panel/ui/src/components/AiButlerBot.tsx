@@ -24,6 +24,8 @@ import {
   Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -38,6 +40,7 @@ import {
   Wrench,
   X,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyTextToClipboard, text } from "@/components/ConsoleCommon";
@@ -669,6 +672,7 @@ const STARTER_CARDS: StarterCard[] = [
 ];
 
 type WorkspaceMode = "chat" | "approvals" | "memory";
+type OpsInspectorTab = "ops" | "memory" | "fleet";
 
 export function AiButlerWorkspace({
   language,
@@ -678,6 +682,7 @@ export function AiButlerWorkspace({
   providerId,
   compact = false,
   hideScopeSelect = false,
+  onNodeScopeChange,
   onDataChanged,
   onPendingCountChange,
 }: {
@@ -688,6 +693,7 @@ export function AiButlerWorkspace({
   providerId?: string;
   compact?: boolean;
   hideScopeSelect?: boolean;
+  onNodeScopeChange?: (nodeId: string) => void;
   onDataChanged?: () => void;
   onPendingCountChange?: (count: number) => void;
 }) {
@@ -697,6 +703,7 @@ export function AiButlerWorkspace({
   const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [messages, setMessages] = useState<V2BotMessage[]>([]);
   const [proposals, setProposals] = useState<V2BotProposal[]>([]);
+  const [fleetProposals, setFleetProposals] = useState<V2BotProposal[]>([]);
   const [pendingQueue, setPendingQueue] = useState<V2BotProposal[]>([]);
   const [memories, setMemories] = useState<V2BotMemory[]>([]);
   const [patrolSettings, setPatrolSettings] = useState<V2BotPatrolSettings | null>(null);
@@ -704,6 +711,9 @@ export function AiButlerWorkspace({
   const [nodeScope, setNodeScope] = useState<string>(defaultNodeId);
   const [viewMode, setViewMode] = useState<WorkspaceMode>("chat");
   const [approvalFilter, setApprovalFilter] = useState<"all" | "L1" | "L2">("all");
+  const [rightPanelOpen, setRightPanelOpen] = useState(!compact);
+  const [rightTab, setRightTab] = useState<OpsInspectorTab>("ops");
+  const [opsFilter, setOpsFilter] = useState<"all" | "pending" | "succeeded" | "rejected">("all");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [patrolling, setPatrolling] = useState(false);
@@ -720,6 +730,14 @@ export function AiButlerWorkspace({
   useEffect(() => {
     setNodeScope(defaultNodeId);
   }, [defaultNodeId]);
+
+  const updateNodeScope = useCallback(
+    (nextId: string) => {
+      setNodeScope(nextId);
+      onNodeScopeChange?.(nextId);
+    },
+    [onNodeScopeChange],
+  );
 
   useEffect(() => {
     if (!showSettings) return undefined;
@@ -762,13 +780,21 @@ export function AiButlerWorkspace({
 
   const loadPendingQueue = useCallback(async () => {
     try {
-      const res = await fetchBotProposalsV2({
-        status: "pending",
-        node_id: nodeScope || undefined,
-        limit: 50,
-      });
-      setPendingQueue(res.items || []);
-      onPendingCountChange?.(res.pending_count ?? (res.items || []).length);
+      const [pendingRes, allRes] = await Promise.all([
+        fetchBotProposalsV2({
+          status: "pending",
+          node_id: nodeScope || undefined,
+          limit: 50,
+        }),
+        fetchBotProposalsV2({
+          status: "all",
+          node_id: nodeScope || undefined,
+          limit: 60,
+        }),
+      ]);
+      setPendingQueue(pendingRes.items || []);
+      setFleetProposals(allRes.items || []);
+      onPendingCountChange?.(pendingRes.pending_count ?? (pendingRes.items || []).length);
     } catch {
       /* ignore */
     }
@@ -838,6 +864,47 @@ export function AiButlerWorkspace({
     const others = sessions.filter((s) => s.id !== "butler-patrol-feed");
     return { patrolSession: patrol, chatSessions: others };
   }, [sessions]);
+
+  const mergedOpsItems = useMemo(() => {
+    const byId = new Map<string, V2BotProposal>();
+    for (const p of pendingQueue) byId.set(p.id, p);
+    for (const p of proposals) byId.set(p.id, p);
+    for (const p of fleetProposals) {
+      if (!byId.has(p.id)) byId.set(p.id, p);
+    }
+    const rank = (s: string) =>
+      s === "pending" ? 0 : s === "failed" ? 1 : s === "executing" ? 2 : s === "succeeded" ? 3 : 4;
+    return Array.from(byId.values()).sort((a, b) => {
+      const dr = rank(a.status) - rank(b.status);
+      if (dr !== 0) return dr;
+      return (b.updated_at || b.created_at || "").localeCompare(a.updated_at || a.created_at || "");
+    });
+  }, [pendingQueue, proposals, fleetProposals]);
+
+  const opsCounts = useMemo(() => {
+    let pending = 0;
+    let succeeded = 0;
+    let rejected = 0;
+    for (const p of mergedOpsItems) {
+      if (p.status === "pending" || p.status === "failed" || p.status === "executing") pending += 1;
+      else if (p.status === "succeeded") succeeded += 1;
+      else if (p.status === "rejected") rejected += 1;
+    }
+    return { pending, succeeded, rejected, total: mergedOpsItems.length };
+  }, [mergedOpsItems]);
+
+  const filteredOpsItems = useMemo(() => {
+    if (opsFilter === "all") return mergedOpsItems;
+    if (opsFilter === "pending") {
+      return mergedOpsItems.filter((p) => p.status === "pending" || p.status === "failed" || p.status === "executing");
+    }
+    return mergedOpsItems.filter((p) => p.status === opsFilter);
+  }, [mergedOpsItems, opsFilter]);
+
+  const activeFleetNodes = useMemo(
+    () => nodes.filter((n) => n.meta_status !== "archived" && n.meta_status !== "revoked"),
+    [nodes],
+  );
 
   async function refreshAllAfterAction() {
     await Promise.all([
@@ -1019,7 +1086,9 @@ export function AiButlerWorkspace({
   const isAutonomousL1 = (patrolSettings?.autonomy_mode ?? "autonomous_l1") === "autonomous_l1";
 
   return (
-    <div className={`lg-bot-workspace${compact ? " compact" : ""}${!compact && !sidebarOpen ? " sidebar-collapsed" : ""}`}>
+    <div
+      className={`lg-bot-workspace${compact ? " compact" : ""}${!compact && !sidebarOpen ? " sidebar-collapsed" : ""}${!compact && rightPanelOpen ? " has-right" : ""}`}
+    >
       {/* Clean Session Rail (full workspace mode) */}
       {!compact && sidebarOpen && (
         <aside className="lg-bot-sidebar">
@@ -1352,7 +1421,7 @@ export function AiButlerWorkspace({
               </button>
             )}
 
-            <div className="lg-bot-mode-tabs" role="tablist">
+            <div className={`lg-bot-mode-tabs${!compact && rightPanelOpen ? " lg-bot-mode-tabs-narrow" : ""}`} role="tablist">
               <button
                 type="button"
                 role="tab"
@@ -1404,6 +1473,27 @@ export function AiButlerWorkspace({
               >
                 {patrolling ? <Loader2 size={13} className="lg-spin" /> : <Sparkles size={13} />}
                 <span>{text(language, "立即巡检", "Patrol")}</span>
+              </button>
+            )}
+
+            {!compact && (
+              <button
+                type="button"
+                className={`lg-bot-icon-btn lg-bot-right-toggle${rightPanelOpen ? " active" : ""}`}
+                onClick={() => {
+                  setRightPanelOpen((v) => {
+                    const next = !v;
+                    if (next) setViewMode("chat");
+                    return next;
+                  });
+                }}
+                title={
+                  rightPanelOpen
+                    ? text(language, "收起右侧运维工作台", "Hide Ops Workbench")
+                    : text(language, "展开右侧运维工作台（待批/执行/记忆/主机）", "Show Ops Workbench")
+                }
+              >
+                {rightPanelOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
               </button>
             )}
           </div>
@@ -1773,25 +1863,64 @@ export function AiButlerWorkspace({
                 )}
 
                 {unattachedProposals.length > 0 && (
-                  <div className="lg-bot-proposals-stack" style={{ paddingLeft: compact ? 0 : 40 }}>
-                    <div className="lg-bot-section-caption">
-                      {text(
-                        language,
-                        `自主执行记录与独立提案（${unattachedProposals.length}）`,
-                        `Autonomous records & proposals (${unattachedProposals.length})`,
+                  !compact && rightPanelOpen ? (
+                    <div className="lg-bot-ops-link-row" style={{ paddingLeft: 40 }}>
+                      <button
+                        type="button"
+                        className="lg-bot-ops-link-pill"
+                        onClick={() => setRightTab("ops")}
+                      >
+                        <CheckCircle2 size={13} style={{ color: "var(--lg-ok)" }} />
+                        <span>
+                          {text(
+                            language,
+                            `本会话关联 ${unattachedProposals.length} 条自主执行与提案记录 · 已在右侧「运维工作台」分组展示`,
+                            `${unattachedProposals.length} autonomous execution & proposal records synced in Ops Workbench →`,
+                          )}
+                        </span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="lg-bot-proposals-stack" style={{ paddingLeft: compact ? 0 : 40 }}>
+                      {unattachedProposals
+                        .filter((p) => p.status === "pending" || p.status === "failed" || p.status === "executing")
+                        .map((p) => (
+                          <AiButlerProposalCard
+                            key={p.id}
+                            proposal={p}
+                            language={language}
+                            canOperate={canOperate}
+                            compact={compact}
+                            onUpdated={() => void refreshAllAfterAction()}
+                          />
+                        ))}
+                      {unattachedProposals.some((p) => p.status === "succeeded" || p.status === "rejected") && (
+                        <details className="lg-bot-trace-box">
+                          <summary>
+                            {text(
+                              language,
+                              `已完成的自主执行记录（${unattachedProposals.filter((p) => p.status === "succeeded" || p.status === "rejected").length} 条）`,
+                              `Completed autonomous actions (${unattachedProposals.filter((p) => p.status === "succeeded" || p.status === "rejected").length})`,
+                            )}
+                          </summary>
+                          <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+                            {unattachedProposals
+                              .filter((p) => p.status === "succeeded" || p.status === "rejected")
+                              .map((p) => (
+                                <AiButlerProposalCard
+                                  key={p.id}
+                                  proposal={p}
+                                  language={language}
+                                  canOperate={canOperate}
+                                  compact
+                                  onUpdated={() => void refreshAllAfterAction()}
+                                />
+                              ))}
+                          </div>
+                        </details>
                       )}
                     </div>
-                    {unattachedProposals.map((p) => (
-                      <AiButlerProposalCard
-                        key={p.id}
-                        proposal={p}
-                        language={language}
-                        canOperate={canOperate}
-                        compact={compact}
-                        onUpdated={() => void refreshAllAfterAction()}
-                      />
-                    ))}
-                  </div>
+                  )
                 )}
 
                 {sending && (
@@ -1820,6 +1949,24 @@ export function AiButlerWorkspace({
             {/* Clean Elevated Bottom Composer */}
             <div className="lg-bot-composer">
               <div className="lg-bot-composer-inner">
+                {!compact && messages.length > 0 && canOperate && (
+                  <div className="lg-bot-quick-bar">
+                    <span className="lg-bot-quick-bar-label">
+                      <Zap size={11} /> {text(language, "快捷指令：", "Quick:")}
+                    </span>
+                    {STARTER_CARDS.map((card) => (
+                      <button
+                        key={card.titleZh}
+                        type="button"
+                        className="lg-bot-quick-pill"
+                        disabled={sending}
+                        onClick={() => void handleSend(language === "zh" ? card.promptZh : card.promptEn)}
+                      >
+                        {language === "zh" ? card.titleZh : card.titleEn}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div className="lg-bot-composer-box">
                   <textarea
                     className="lg-bot-textarea"
@@ -1874,6 +2021,304 @@ export function AiButlerWorkspace({
           </>
         )}
       </section>
+
+      {/* Right Live Ops Workbench (fills wide screens purposefully) */}
+      {!compact && rightPanelOpen && (
+        <aside className="lg-bot-ops-panel">
+          <div className="lg-bot-ops-head">
+            <div className="lg-bot-ops-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === "ops"}
+                className={`lg-bot-ops-tab${rightTab === "ops" ? " active" : ""}`}
+                onClick={() => setRightTab("ops")}
+              >
+                <ClipboardCheck size={13} />
+                <span>{text(language, "待批 & 执行", "Ops Log")}</span>
+                {opsCounts.pending > 0 ? (
+                  <span className="lg-bot-mode-badge warn">{opsCounts.pending}</span>
+                ) : opsCounts.total > 0 ? (
+                  <span className="lg-bot-mode-badge">{opsCounts.total}</span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === "memory"}
+                className={`lg-bot-ops-tab${rightTab === "memory" ? " active" : ""}`}
+                onClick={() => setRightTab("memory")}
+              >
+                <Brain size={13} />
+                <span>{text(language, "记忆库", "Memory")}</span>
+                {memories.length > 0 && <span className="lg-bot-mode-badge">{memories.length}</span>}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === "fleet"}
+                className={`lg-bot-ops-tab${rightTab === "fleet" ? " active" : ""}`}
+                onClick={() => setRightTab("fleet")}
+              >
+                <Server size={13} />
+                <span>{text(language, "主机", "Nodes")}</span>
+                <span className="lg-bot-mode-badge">{activeFleetNodes.length}</span>
+              </button>
+            </div>
+          </div>
+
+          {rightTab === "ops" ? (
+            <div className="lg-bot-ops-body">
+              <div className="lg-ops-kpis">
+                <button
+                  type="button"
+                  className={`lg-ops-kpi${opsFilter === "pending" ? " active" : ""}`}
+                  onClick={() => setOpsFilter((f) => (f === "pending" ? "all" : "pending"))}
+                >
+                  <span>{text(language, "待拍板", "Pending")}</span>
+                  <strong style={{ color: opsCounts.pending > 0 ? "var(--lg-warn)" : "var(--lg-ok)" }}>
+                    {opsCounts.pending}
+                  </strong>
+                </button>
+                <button
+                  type="button"
+                  className={`lg-ops-kpi${opsFilter === "succeeded" ? " active" : ""}`}
+                  onClick={() => setOpsFilter((f) => (f === "succeeded" ? "all" : "succeeded"))}
+                >
+                  <span>{text(language, "已自主执行", "Executed")}</span>
+                  <strong style={{ color: "var(--lg-ok)" }}>{opsCounts.succeeded}</strong>
+                </button>
+                <button
+                  type="button"
+                  className={`lg-ops-kpi${opsFilter === "all" ? " active" : ""}`}
+                  onClick={() => setOpsFilter("all")}
+                >
+                  <span>{text(language, "全部记录", "All")}</span>
+                  <strong>{opsCounts.total}</strong>
+                </button>
+              </div>
+
+              {pendingL1InQueue.length >= 2 && canOperate && (
+                <button
+                  type="button"
+                  className="lg-btn sm primary"
+                  style={{ width: "100%", justifyContent: "center" }}
+                  onClick={async () => {
+                    try {
+                      await batchApproveBotProposalsV2(pendingL1InQueue.map((p) => p.id));
+                      emitToast(
+                        text(language, `已批量执行 ${pendingL1InQueue.length} 项 L1 低风险提案`, "Batch approved L1"),
+                        "ok",
+                      );
+                      await refreshAllAfterAction();
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : String(e));
+                    }
+                  }}
+                >
+                  <ShieldCheck size={13} />
+                  {text(language, `一键同意全部 L1 (${pendingL1InQueue.length})`, `Approve All L1 (${pendingL1InQueue.length})`)}
+                </button>
+              )}
+
+              <div className="lg-ops-filter-row">
+                {(
+                  [
+                    ["all", text(language, "全部", "All"), opsCounts.total],
+                    ["pending", text(language, "待拍板", "Pending"), opsCounts.pending],
+                    ["succeeded", text(language, "已完成", "Done"), opsCounts.succeeded],
+                    ["rejected", text(language, "已拒绝", "Rejected"), opsCounts.rejected],
+                  ] as const
+                ).map(([key, label, cnt]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`lg-ops-chip${opsFilter === key ? " active" : ""}`}
+                    onClick={() => setOpsFilter(key)}
+                  >
+                    <span>{label}</span>
+                    <span className="mono">{cnt}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="lg-ops-scroll">
+                {filteredOpsItems.length === 0 ? (
+                  <div className="lg-ops-empty">
+                    <ShieldCheck size={20} style={{ color: "var(--lg-ok)" }} />
+                    <strong>{text(language, "当前筛选下暂无记录", "No records in this filter")}</strong>
+                    <span>
+                      {text(
+                        language,
+                        "管家自主执行的修复、误报归档与待拍板高危提案都会实时汇总在这里。",
+                        "Autonomous fixes, verified triages, and pending proposals appear here.",
+                      )}
+                    </span>
+                  </div>
+                ) : (
+                  filteredOpsItems.map((p) => (
+                    <AiButlerProposalCard
+                      key={p.id}
+                      proposal={p}
+                      language={language}
+                      canOperate={canOperate}
+                      compact
+                      onUpdated={() => void refreshAllAfterAction()}
+                    />
+                  ))
+                )}
+              </div>
+            </div>
+          ) : rightTab === "memory" ? (
+            <div className="lg-bot-ops-body">
+              {canOperate && (
+                <form onSubmit={(e) => void handleAddMemory(e)} className="lg-ops-mem-form">
+                  <select
+                    className="lg-select"
+                    style={{ minHeight: 30, fontSize: 12, padding: "2px 8px" }}
+                    value={newMemNode}
+                    onChange={(e) => setNewMemNode(e.target.value)}
+                  >
+                    <option value="">{text(language, "全局通用", "Global")}</option>
+                    {activeFleetNodes.map((n) => (
+                      <option key={n.node_id} value={n.node_id}>
+                        {n.node_name}
+                      </option>
+                    ))}
+                  </select>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="lg-input"
+                      style={{ flex: 1, minHeight: 30, fontSize: 12 }}
+                      placeholder={text(language, "例：dmit.io:5029 为自用端口", "e.g. trusted port/service")}
+                      value={newMemFact}
+                      onChange={(e) => setNewMemFact(e.target.value)}
+                    />
+                    <button type="submit" className="lg-btn sm primary" disabled={!newMemFact.trim()}>
+                      {text(language, "记住", "Save")}
+                    </button>
+                  </div>
+                </form>
+              )}
+              <div className="lg-ops-scroll">
+                {memories.length === 0 ? (
+                  <div className="lg-ops-empty">
+                    <Brain size={20} style={{ color: "var(--lg-accent)" }} />
+                    <strong>{text(language, "暂无长期业务记忆", "No saved memories")}</strong>
+                    <span>
+                      {text(language, "在左侧对话告知业务事实或在此添加，跨会话永久生效。", "Add trusted facts here or mention them in chat.")}
+                    </span>
+                  </div>
+                ) : (
+                  memories.map((m) => (
+                    <div key={m.id} className="lg-ops-mem-item">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
+                          <span className="lg-prop-node mono">{m.node_name || text(language, "全局", "Global")}</span>
+                          <span style={{ fontSize: 10.5, color: "var(--lg-muted)" }}>{formatTime(m.updated_at, language)}</span>
+                        </div>
+                        <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>{m.fact_text}</div>
+                      </div>
+                      {canOperate && (
+                        <button
+                          type="button"
+                          className="lg-bot-icon-btn danger"
+                          style={{ width: 26, height: 26 }}
+                          onClick={async () => {
+                            try {
+                              await deleteBotMemoryV2(m.id);
+                              await loadMemoriesAndPatrol();
+                            } catch (err) {
+                              emitToast(err instanceof Error ? err.message : String(err), "danger");
+                            }
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="lg-bot-ops-body">
+              <div className="lg-ops-section-head">
+                <span>{text(language, "点击主机切换对话分析范围", "Click a server to scope chat")}</span>
+                {nodeScope && (
+                  <button type="button" className="lg-prop-text-btn" onClick={() => updateNodeScope("")}>
+                    {text(language, "全部主机", "All")}
+                  </button>
+                )}
+              </div>
+              <div className="lg-ops-scroll">
+                <div style={{ display: "grid", gap: 7 }}>
+                  {activeFleetNodes.map((n) => {
+                    const isOnline = n.status === "fresh" || n.status === "online";
+                    const isScoped = nodeScope === n.node_id;
+                    const cpu = typeof n.metrics?.cpu_percent === "number" ? `${Math.round(n.metrics.cpu_percent)}%` : "-";
+                    const mem = typeof n.metrics?.memory_used_percent === "number" ? `${Math.round(n.metrics.memory_used_percent)}%` : "-";
+                    const disk = typeof n.metrics?.disk_used_percent === "number" ? `${Math.round(n.metrics.disk_used_percent)}%` : "-";
+                    return (
+                      <button
+                        key={n.node_id}
+                        type="button"
+                        className={`lg-ops-node-card${isScoped ? " active" : ""}`}
+                        onClick={() => updateNodeScope(isScoped ? "" : n.node_id)}
+                      >
+                        <div className="lg-ops-node-top">
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span className={`lg-bot-live-dot${isOnline ? " on" : ""}`} />
+                            <strong className="lg-ops-node-name">{n.node_name}</strong>
+                          </span>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            {n.pending_risks > 0 && (
+                              <span className="lg-badge warn" style={{ fontSize: 10, padding: "0 5px" }}>
+                                {n.pending_risks} 风险
+                              </span>
+                            )}
+                            <span className="lg-bot-model-chip mono">v{n.agent_version}</span>
+                          </span>
+                        </div>
+                        <div className="lg-ops-node-metrics mono">
+                          <span>CPU {cpu}</span>
+                          <span>MEM {mem}</span>
+                          <span>DISK {disk}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {canOperate && (
+                  <div style={{ display: "grid", gap: 6, marginTop: 10 }}>
+                    <div className="lg-ops-section-head">
+                      <span>{text(language, "一键下发安全指令", "Instant Security Playbooks")}</span>
+                    </div>
+                    {STARTER_CARDS.map((card) => (
+                      <button
+                        key={card.titleZh}
+                        type="button"
+                        className="lg-ops-playbook-btn"
+                        disabled={sending}
+                        onClick={() => void handleSend(language === "zh" ? card.promptZh : card.promptEn)}
+                      >
+                        <span className="lg-bot-quick-ico" style={{ width: 28, height: 28 }}>
+                          {card.icon}
+                        </span>
+                        <span className="lg-bot-quick-copy">
+                          <strong>{language === "zh" ? card.titleZh : card.titleEn}</strong>
+                          <small>{language === "zh" ? card.descZh : card.descEn}</small>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </aside>
+      )}
     </div>
   );
 }
