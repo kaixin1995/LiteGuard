@@ -5667,3 +5667,154 @@ async fn autonomous_l1_boundary_blocks_l2_and_threat_kb_vetoes_protected_ips() {
     assert!(crate::intel_v2::lookup_ip_intel(&conn, "100.89.110.106").is_empty());
     assert!(crate::intel_v2::lookup_ip_intel(&conn, "8.8.4.4").is_empty());
 }
+
+#[tokio::test]
+async fn ai_security_expert_autonomously_triages_batch_persist_and_chain_safely() {
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let now = Utc::now().to_rfc3339();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO nodes (node_id, node_name, host_id, hostname, agent_version, privacy_mode, enabled_features_json, storage_json, metrics_json, last_seen_at, updated_at)
+             VALUES ('node-exp-1', 'MyService', 'h-exp', 'h-exp', '0.8.3', 'normal', '[]', '{}', '{}', ?, ?)",
+            &[DbValue::Text(now.clone()), DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO node_meta (node_id, display_name, status, remote_control_enabled, updated_at)
+             VALUES ('node-exp-1', 'MyService', 'active', 1, ?)",
+            &[DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+
+    // Insert pending findings: 2x SERVICE-001, 1x PERSIST-001 (/etc/bash.bashrc), 1x CHAIN-001
+    for (fid, rule, sev, subj) in [
+        ("f-svc-1", "SERVICE-001", "medium", "0.0.0.0:8080/tcp"),
+        ("f-svc-2", "SERVICE-001", "medium", ":::8080/tcp6"),
+        ("f-pers-1", "PERSIST-001", "high", "/etc/bash.bashrc"),
+        ("f-chain-1", "CHAIN-001", "critical", "host:MyService"),
+    ] {
+        state
+            .repo
+            .execute_write(
+                "INSERT INTO findings (id, node_id, rule_id, title, severity, confidence, category, subject, review_signature, timestamp, dedup_key, evidence_json, impact_json, recommendations_json, received_at)
+                 VALUES (?, 'node-exp-1', ?, 'test', ?, 'high', 'system', ?, ?, ?, ?, '[]', '[]', '[]', ?)",
+                &[
+                    DbValue::Text(fid.to_string()),
+                    DbValue::Text(rule.to_string()),
+                    DbValue::Text(sev.to_string()),
+                    DbValue::Text(subj.to_string()),
+                    DbValue::Text(format!("{rule}:{subj}")),
+                    DbValue::Text(now.clone()),
+                    DbValue::Text(format!("dk-{fid}")),
+                    DbValue::Text(now.clone()),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+    // Insert a stale pending triage proposal for /etc/bash.bashrc to ensure auto-cleanup
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO ai_bot_proposals
+             (id, session_id, message_id, source, node_id, node_name, title, plain_reason, impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json, status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+             VALUES ('p-stale-1', 'butler-patrol-feed', '', 'patrol', 'node-exp-1', 'MyService', '复核 bashrc', 'old', '', '', 'L1', 'triage_events', 'triage_events', '{\"rule_id\":\"PERSIST-001\",\"subject\":\"/etc/bash.bashrc\"}', 'pending', '', '', '', '', ?, ?)",
+            &[DbValue::Text(now.clone()), DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+
+    let ctx = crate::ai_pi::PiToolContext {
+        actor_name: "ai-bot-patrol:admin".to_string(),
+        allowed_nodes: None,
+        autonomy_mode: "autonomous_l1".to_string(),
+        session_id: "butler-patrol-feed".to_string(),
+        is_admin: true,
+        can_execute_commands: true,
+    };
+
+    // 1. Batch triage multiple SERVICE-001 Docker subjects in ONE tool call
+    let out1 = crate::ai_pi::execute_readonly_security_tool(
+        &state,
+        &ctx,
+        "auto_triage_verified_events",
+        &json!({
+            "node_id": "MyService",
+            "rule_id": "SERVICE-001",
+            "subjects": ["0.0.0.0:8080/tcp", ":::8080/tcp6"],
+            "state": "accepted",
+            "remember_rule": true,
+            "forensic_proof": "现场确认 8080 由 FreshRSS Docker 容器正常监听"
+        }),
+        8000,
+    )
+    .await;
+    let v1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(v1["ok"], json!(true));
+    assert_eq!(v1["updated_count"], json!(2));
+    assert_eq!(v1["subjects_processed"], json!(2));
+
+    // 2. Autonomously resolve LiteGuard-managed /etc/bash.bashrc PERSIST-001 + auto-clear stale proposal
+    let out2 = crate::ai_pi::execute_readonly_security_tool(
+        &state,
+        &ctx,
+        "auto_triage_verified_events",
+        &json!({
+            "node_id": "MyService",
+            "rule_id": "PERSIST-001",
+            "subject": "/etc/bash.bashrc",
+            "state": "false_positive",
+            "remember_rule": true,
+            "forensic_proof": "尾部检查确认仅包含 LiteGuard Dangerous Command Guard 防误删钩子，无恶意代码"
+        }),
+        8000,
+    )
+    .await;
+    let v2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(v2["ok"], json!(true));
+    assert_eq!(v2["remember_rule"], json!(true));
+
+    // 3. Autonomously close historical CHAIN-001 while forcing remember_rule=false
+    let out3 = crate::ai_pi::execute_readonly_security_tool(
+        &state,
+        &ctx,
+        "auto_triage_verified_events",
+        &json!({
+            "node_id": "MyService",
+            "rule_id": "CHAIN-001",
+            "subject": "host:MyService",
+            "state": "closed",
+            "remember_rule": true,
+            "forensic_proof": "历史装机阶段内网登录关联，现场核实当前无恶意进程与陌生密钥"
+        }),
+        8000,
+    )
+    .await;
+    let v3: Value = serde_json::from_str(&out3).unwrap();
+    assert_eq!(v3["ok"], json!(true));
+    assert_eq!(v3["remember_rule"], json!(false), "CHAIN-001 must NEVER be permanently suppressed");
+
+    // Verify stale pending proposal was automatically resolved and 0 pending groups remain
+    let pending_out = crate::ai_pi::execute_readonly_security_tool(
+        &state,
+        &ctx,
+        "inspect_pending_events",
+        &json!({}),
+        8000,
+    )
+    .await;
+    let pv: Value = serde_json::from_str(&pending_out).unwrap();
+    assert_eq!(pv["total_pending_groups"], json!(0));
+
+    let conn = state.repo.connection.lock().unwrap();
+    let stale_status: String = conn
+        .query_row("SELECT status FROM ai_bot_proposals WHERE id = 'p-stale-1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stale_status, "succeeded");
+}

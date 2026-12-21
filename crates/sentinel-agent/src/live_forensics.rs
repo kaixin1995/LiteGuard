@@ -502,12 +502,37 @@ fn inspect_file_summary(args: &Value) -> SentinelResult<Value> {
         "move_uploaded_file(",
     ];
 
+    let shell_needles = [
+        "curl ",
+        "wget ",
+        "/dev/tcp/",
+        "bash -i",
+        "sh -i",
+        "nc -e",
+        "ncat ",
+        "python -c",
+        "python3 -c",
+        "chmod +x /tmp",
+        "nohup /tmp",
+    ];
+    let liteguard_needles = [
+        "# liteguard dangerous command guard",
+        "99-liteguard-cmd-guard.sh",
+        "managed by liteguard",
+        "liteguard-agent",
+        "liteguard-panel",
+    ];
+
     let mut dangerous_exec_matches = Vec::new();
     let mut file_write_matches = Vec::new();
+    let mut shell_suspicious_matches = Vec::new();
+    let mut liteguard_managed_markers = Vec::new();
     let mut decoded_base64_previews = Vec::new();
     let mut head_lines = Vec::new();
+    let all_lines: Vec<&str> = text.lines().collect();
+    let total_lines = all_lines.len();
 
-    for (idx, line) in text.lines().enumerate() {
+    for (idx, line) in all_lines.iter().enumerate() {
         let line_no = idx + 1;
         if line_no <= 20 {
             head_lines.push(format!("{line_no}: {}", mask_inline_secrets(line)));
@@ -523,6 +548,17 @@ fn inspect_file_summary(args: &Value) -> SentinelResult<Value> {
         {
             file_write_matches.push(format!("{line_no}: {}", mask_inline_secrets(line.trim())));
         }
+        if shell_suspicious_matches.len() < 12
+            && !lower.trim_start().starts_with('#')
+            && shell_needles.iter().any(|needle| lower.contains(needle))
+        {
+            shell_suspicious_matches.push(format!("{line_no}: {}", mask_inline_secrets(line.trim())));
+        }
+        if liteguard_managed_markers.len() < 6
+            && liteguard_needles.iter().any(|needle| lower.contains(needle))
+        {
+            liteguard_managed_markers.push(format!("{line_no}: {}", truncate_chars(line.trim(), 160)));
+        }
         if decoded_base64_previews.len() < 5 {
             if let Some(preview) = extract_decoded_base64_preview(line) {
                 decoded_base64_previews.push(json!({
@@ -533,23 +569,36 @@ fn inspect_file_summary(args: &Value) -> SentinelResult<Value> {
         }
     }
 
+    let mut tail_lines = Vec::new();
+    if total_lines > 20 {
+        let tail_start = total_lines.saturating_sub(25).max(20);
+        for (offset, line) in all_lines[tail_start..].iter().enumerate() {
+            let line_no = tail_start + offset + 1;
+            tail_lines.push(format!("{line_no}: {}", mask_inline_secrets(line)));
+        }
+    }
+
     Ok(json!({
         "mode": "file_summary",
         "path": raw_path,
         "exists": true,
         "is_file": true,
         "size_bytes": size_bytes,
+        "total_lines": total_lines,
         "mode_octal": mode_octal,
         "uid": uid,
         "gid": gid,
         "mtime": mtime,
         "sha256_prefix": &sha256[..sha256.len().min(24)],
         "truncated_read": size_bytes > MAX_FILE_READ_BYTES,
+        "liteguard_managed_markers": liteguard_managed_markers,
         "sibling_files": sibling_files,
         "dangerous_exec_matches": dangerous_exec_matches,
+        "shell_suspicious_matches": shell_suspicious_matches,
         "file_write_matches": file_write_matches,
         "decoded_base64_previews": decoded_base64_previews,
         "head_lines": head_lines,
+        "tail_lines": tail_lines,
     }))
 }
 
@@ -664,8 +713,8 @@ fn inspect_network_docker(args: &Value) -> SentinelResult<Value> {
                     continue;
                 }
             }
-            listeners.push(truncate_chars(trimmed, MAX_LINE_CHARS));
-            if listeners.len() >= 60 {
+            listeners.push(truncate_chars(trimmed, 160));
+            if listeners.len() >= 30 {
                 break;
             }
         }
@@ -683,14 +732,14 @@ fn inspect_network_docker(args: &Value) -> SentinelResult<Value> {
                     continue;
                 }
             }
-            active_conns.push(truncate_chars(trimmed, MAX_LINE_CHARS));
-            if active_conns.len() >= 45 {
+            active_conns.push(truncate_chars(trimmed, 160));
+            if active_conns.len() >= 18 {
                 break;
             }
         }
     }
 
-    let mut containers: Vec<Value> = Vec::new();
+    let mut matched_rows: Vec<(String, String, String, String, String)> = Vec::new();
     if let Some(ps_out) = run_readonly_cmd(
         "docker",
         &[
@@ -723,52 +772,76 @@ fn inspect_network_docker(args: &Value) -> SentinelResult<Value> {
                     continue;
                 }
             }
-            let mut network_mode = String::new();
-            let mut privileged = false;
-            let mut docker_sock_mounted = false;
-            if let Some(ins) = run_readonly_cmd(
-                "docker",
-                &[
-                    "inspect",
-                    "--format",
-                    "{{.HostConfig.NetworkMode}}|{{.HostConfig.Privileged}}|{{json .HostConfig.Binds}}",
-                    cid,
-                ],
-                16 * 1024,
-            ) {
-                let iparts: Vec<&str> = ins.trim().splitn(3, '|').collect();
-                if let Some(nm) = iparts.first() {
-                    network_mode = nm.trim().to_string();
-                }
-                if let Some(pr) = iparts.get(1) {
-                    privileged = pr.trim() == "true";
-                }
-                if let Some(binds) = iparts.get(2) {
-                    docker_sock_mounted = binds.contains("docker.sock");
-                }
-            }
-            containers.push(json!({
-                "name": name,
-                "image": truncate_chars(image, 96),
-                "status": truncate_chars(status, 64),
-                "ports": truncate_chars(ports, 180),
-                "network_mode": network_mode,
-                "privileged": privileged,
-                "docker_sock_mounted": docker_sock_mounted,
-            }));
-            if containers.len() >= 30 {
+            matched_rows.push((
+                cid.to_string(),
+                name.to_string(),
+                image.to_string(),
+                status.to_string(),
+                ports.to_string(),
+            ));
+            if matched_rows.len() >= 30 {
                 break;
             }
         }
+    }
+
+    // Batch-inspect all matched containers in a single `docker inspect` call so 20+ containers
+    // never hit the live forensic timeout.
+    let mut inspect_by_id: std::collections::BTreeMap<String, (String, bool, bool)> =
+        std::collections::BTreeMap::new();
+    if !matched_rows.is_empty() {
+        let mut inspect_args: Vec<&str> = vec![
+            "inspect",
+            "--format",
+            "{{.Id}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.Privileged}}|{{json .HostConfig.Binds}}",
+        ];
+        for (cid, _, _, _, _) in &matched_rows {
+            inspect_args.push(cid.as_str());
+        }
+        if let Some(ins_out) = run_readonly_cmd("docker", &inspect_args, 256 * 1024) {
+            for line in ins_out.lines() {
+                let iparts: Vec<&str> = line.trim().splitn(4, '|').collect();
+                if iparts.len() < 3 {
+                    continue;
+                }
+                let full_id = iparts[0].trim();
+                let nm = iparts[1].trim().to_string();
+                let priv_flag = iparts[2].trim() == "true";
+                let sock_flag = iparts.get(3).map(|b| b.contains("docker.sock")).unwrap_or(false);
+                let short_id = &full_id[..full_id.len().min(12)];
+                inspect_by_id.insert(short_id.to_string(), (nm.clone(), priv_flag, sock_flag));
+                inspect_by_id.insert(full_id.to_string(), (nm, priv_flag, sock_flag));
+            }
+        }
+    }
+
+    let mut containers: Vec<Value> = Vec::with_capacity(matched_rows.len());
+    for (cid, name, image, status, ports) in matched_rows {
+        let key = &cid[..cid.len().min(12)];
+        let (network_mode, privileged, docker_sock_mounted) = inspect_by_id
+            .get(key)
+            .or_else(|| inspect_by_id.get(&cid))
+            .cloned()
+            .unwrap_or_default();
+        containers.push(json!({
+            "name": name,
+            "image": truncate_chars(&image, 80),
+            "status": truncate_chars(&status, 48),
+            "ports": truncate_chars(&ports, 140),
+            "network_mode": network_mode,
+            "privileged": privileged,
+            "docker_sock_mounted": docker_sock_mounted,
+        }));
     }
 
     Ok(json!({
         "mode": "network_docker",
         "port_filter": args.get("port").and_then(Value::as_u64),
         "container_filter": container_filter,
+        "docker_containers_count": containers.len(),
+        "docker_containers": containers,
         "listeners": listeners,
         "active_connections": active_conns,
-        "docker_containers": containers,
     }))
 }
 
@@ -1028,6 +1101,21 @@ mod tests {
         // Secret .env file MUST be refused
         assert!(inspect_file_summary(&json!({ "path": env_file.display().to_string() })).is_err());
         assert!(inspect_file_summary(&json!({ "path": "/etc/shadow" })).is_err());
+
+        // Tail lines & LiteGuard marker detection on >20 line shell profile
+        let bashrc = dir.path().join("bash.bashrc");
+        let mut lines = Vec::new();
+        for n in 1..=35 {
+            lines.push(format!("# stock line {n}"));
+        }
+        lines.push("# LiteGuard Dangerous Command Guard".to_string());
+        lines.push("[ -r /etc/profile.d/99-liteguard-cmd-guard.sh ] && . /etc/profile.d/99-liteguard-cmd-guard.sh".to_string());
+        fs::write(&bashrc, lines.join("\n")).unwrap();
+        let bres = inspect_file_summary(&json!({ "path": bashrc.display().to_string() })).unwrap();
+        assert_eq!(bres["total_lines"], json!(37));
+        assert!(!bres["tail_lines"].as_array().unwrap().is_empty());
+        assert!(bres["liteguard_managed_markers"].as_array().unwrap().len() >= 2);
+        assert!(bres["shell_suspicious_matches"].as_array().unwrap().is_empty());
     }
 
     #[test]

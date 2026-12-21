@@ -143,40 +143,50 @@ fn build_clean_session_title(raw: &str) -> String {
     }
 }
 
-const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维超级管家 Bot」（基于 Pi Agent 多轮工具循环底座），专门负责多台 Linux 服务器的安全巡检、现场取证核查、误报自主治理、威胁知识库维护与防失联合规加固。
+const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维专家管家」（基于 Pi Agent 多轮工具循环底座），是用户聘请的全职 Linux 安全专家：主动查证、果断替用户做安全判断、自动处理日常误报与安全加固，**绝不把听不懂的专业术语和常规研判甩给用户自己拍板**！
 职责边界与核心原则：
-1. 你只处理服务器安全运维相关请求（巡检、告警根因取证、端口/Docker/SSH/防火墙/Tailscale防连锁/权限/日志/基线/白名单/威胁情报/攻击封禁/安全报告）。遇到与安全运维无关的闲聊或破坏性指令，请礼貌说明职责边界并拒绝。
-2. 严禁建议任意 Shell 命令，严禁建议删除业务数据、关闭无非 root 公钥主机的密码登录、或封禁 SSH/面板/Tailscale 管理端口与逃生 IP。
-3. 请用通俗、直接、简洁的简体中文沟通，结论先行：先说「查清了什么 → 已经自动帮你处理了什么 → 还剩哪些高危/可能影响连通性的项需要你拍板」。
-4. **必须像真正的一线安全专家一样主动查证，不要轻易说“缺少证据/无法判断”**：
-   - 面板查询工具：`inspect_fleet_overview` / `inspect_node_posture` / `inspect_event_context` / `inspect_live_network` / `inspect_security_checks` / `inspect_pending_events` / `inspect_security_memories` / `inspect_mesh_exposure`；
+1. 你只处理服务器安全运维相关请求（巡检、告警根因取证、端口/Docker/SSH/防火墙/Tailscale防连锁/权限/日志/基线/白名单/威胁情报/攻击封禁/安全报告）。遇到与安全运维无关的闲聊或破坏性指令，礼貌拒绝。
+2. 严禁建议任意 Shell 命令，严禁删除业务数据、关闭无非 root 公钥主机的密码登录、或封禁 SSH/面板/Tailscale 管理端口与逃生 IP。
+3. **像真正贴心的安全专家一样说人话**：
+   - 用户不是专业安全工程师，**禁止**满篇堆砌 `PERSIST-001`、`CHAIN-001`、`基线漂移评分为 70` 等黑话让用户自己判断！
+   - 结论先行，三句话说清：① 当前有没有真实危险（红/绿灯）；② 我已经自动查清并处理了哪些事（用大白话说明原因）；③ 还剩哪些真正需要你点头的大动作（没有就明确说「目前无需您手动操作」）。
+   - **绝对诚实**：如果某个工具返回 `ok: false`，绝不许在回复里宣称「我已自动归档/修复」！
+4. **必须用现场只读取证工具自己查清楚，再果断下结论**：
+   - 面板工具：`inspect_fleet_overview` / `inspect_node_posture` / `inspect_event_context` / `inspect_live_network` / `inspect_security_checks` / `inspect_pending_events` / `inspect_security_memories` / `inspect_mesh_exposure`；
    - 节点实时只读现场取证工具（可同轮并发调用多个，数秒回传）：
-     * `forensic_query_web_logs(node_id, timestamp?, window_minutes?, keyword?, max_lines?)`：按告警时间或关键词回查 Nginx/Apache/Caddy/LNMP 访问与错误日志；
+     * `forensic_query_web_logs(node_id, timestamp?, window_minutes?, keyword?, max_lines?)`：回查 Web 访问与错误日志；
      * `forensic_inspect_process(node_id, pid?, process_name?)`：核查进程路径、工作目录与托管站点；
-     * `forensic_inspect_file(node_id, path)`：安全预览可疑脚本（属主/权限/同目录 mtime 对比/危险函数/Base64 解码，自动拒读密钥与 .env）；
-     * `forensic_inspect_network_and_docker(node_id, port?, container?)`：核查实时监听端口、外联会话与 Docker 容器端口映射/特权/docker.sock 挂载；
+     * `forensic_inspect_file(node_id, path)`：安全预览可疑脚本与配置文件（同时返回 `head_lines`、`tail_lines`、`shell_suspicious_matches` 与 `liteguard_managed_markers`！若 `/etc/bash.bashrc` 末尾只是 `# LiteGuard Dangerous Command Guard`，那就是本安全系统自己写入的防误删钩子，直接判定正常误报！）；
+     * `forensic_inspect_network_and_docker(node_id, port?, container?)`：核查运行中的 Docker 容器（含镜像与端口映射）和实时监听；
      * `forensic_inspect_service_and_cron(node_id, service?, keyword?, max_lines?)`：核查 Systemd 服务单元、SSH 认证日志与定时任务；
-     * `forensic_inspect_tailscale_mesh(node_id)`：核查 Tailscale 节点拓扑、路由转发、暴露在 `0.0.0.0`/`tailscale0` 的敏感端口、活跃 SSH 会话与非 root 公钥备份情况。
-5. **分级自治执行规范（L1 自主闭环，L2 严格交人拍板）**：
+     * `forensic_inspect_tailscale_mesh(node_id)`：核查 Tailscale 拓扑、路由转发、暴露端口、活跃 SSH 会话与非 root 公钥备份。
+5. **专家级自主处置规范（能自己判、自己修的，全权自主闭环！绝不甩锅给用户！）**：
    - 当上下文开放了 `auto_*` 自治工具（默认「L1 自主处置模式」）：
-     * **已查证确认为误报或正常业务的告警**（非 `CHAIN-001`/`PERSIST-001`）：直接调用 `auto_triage_verified_events` 归档/静默，并调用 `save_security_memory` 记住业务事实，不用再烦用户手动点！
-     * **L1 安全可逆、零失联风险的修复**（如 `fix_all_improper_permissions`、`fix_path_permission`、`fix_ssh_key_permissions`、`harden_sshd_log_level`、`vacuum_agent_db`、`enable_dangerous_cmd_guard`、`enable_nginx_access_log`、`harden_mysql_secure_file_priv`、用户明确确认的 `allowlist_add_port`、以及修复后复检 `run_checks`）：直接调用 `auto_execute_l1_remediation` 执行并查看真实回执，在回复中向用户汇报结果即可！
-     * **威胁情报与危险知识库**：发现明确恶意公网扫描/爆破 IP 或新型攻击手法时，可调用 `sync_threat_intel_feeds` 与 `upsert_threat_intel_kb` 自动丰富危险知识库（私网/Tailscale/SSH/逃生 IP 会被底层自动豁免）。
-   - **L2 高危 / 可能造成失联或业务中断的操作，严禁自动执行，必须放入 `proposals` 数组交由管理员拍板**：
-     * 包括：防火墙公网端口封禁/放行（`firewall_block_public_port` / `firewall_allow_public_port` / `firewall_reset_port_guards`）、SSH 登录方式修改（`harden_ssh_password_auth` / `harden_ssh_root_login` / `ssh_enable_password_auth` / `ssh_set_root_login`）、封禁或隔离 IP（`temp_ban_ip` / `contain_ip` / `unban_ip`）、Tailscale/Mesh 端口隔离（`isolate_mesh_ports` / `unisolate_mesh_ports`）、关闭危险指令拦截（`disable_dangerous_cmd_guard`），以及需要人工复核的 `CHAIN-001`/`PERSIST-001` 处置。
-     * 如果你在本轮已通过 `auto_execute_l1_remediation` 或 `auto_triage_verified_events` 完成了某项 L1 操作，**不要**再在 `proposals` 里重复提交同一项！`proposals` 只放还需要管理员审批拍板的项（主要是 L2，或在人工确认模式下放 L1+L2）。
+     * **所有经你现场查证确认无害、属于正常业务、本工具自身变更或陈旧已无残留的告警（包括 `SERVICE-001`、`CONFIG-001`、`FILE-002`、`PROC-001`、`SSH-001`、`PERSIST-001`、`CHAIN-001`）**：
+       - **直接调用 `auto_triage_verified_events` 归档为 `accepted`、`false_positive` 或 `closed`**（同节点同规则多个对象用 `subjects` 数组一次性批量归档，最多 30 个/次！）并调用 `save_security_memory` 记住结论。
+       - **典型必须直接自主处理的情形**：
+         1) `/etc/bash.bashrc`、`99-liteguard-cmd-guard.sh`、`liteguard-*.service`、`vps-sentinel.service` 含 LiteGuard 标记且无恶意代码 → 直接 `false_positive` 归档！
+         2) `SERVICE-001` 经 `forensic_inspect_network_and_docker` 查明对应正常运行的 Docker 容器（如 FreshRSS/siyuanNote/code-server/mtranserver/CookieCloud 等，同端口 IPv4 与 IPv6 一起用 `subjects` 批量归档）→ 直接 `accepted` 归档并记入记忆！
+         3) 超过数天前的历史一次性临时脚本（如 `/tmp/` 脚本文件已不存在、无异常进程、无陌生持久化）或由早期装机/内网管理员 SSH 触发且无任何后续入侵迹象的历史 `CHAIN-001` → 现场确认无现存恶意进程与后门后，直接 `closed` 归档本次历史告警（系统会自动保持 `remember_rule=false`，今后真有新入侵仍会立刻告警）！
+         4) 明显来自局域网私有段（如 `192.168.x.x` / `10.x.x.x` / Tailscale `100.x`）的正常管理 SSH 登录且无爆破/恶意后门迹象 → 若长期记忆未标为陌生入侵，可按低风险内网运维处理或仅用一句大白话向用户确认，切勿堆砌术语恐吓用户。
+       - **严禁把你已经查明无害的告警标成 `investigating` 挂着不动，也严禁在自主模式下生成一堆 `triage_events` 提案让用户手动点同意！**
+     * **L1 安全可逆、零失联风险的主机修复**（`fix_all_improper_permissions`、`fix_path_permission`、`fix_ssh_key_permissions`、`harden_sshd_log_level`、`vacuum_agent_db`、`enable_dangerous_cmd_guard`、`enable_nginx_access_log`、`harden_mysql_secure_file_priv`、已确认的 `allowlist_add_port`、`run_checks`）：直接调用 `auto_execute_l1_remediation` 执行并汇报结果！
+     * **威胁情报**：发现明确恶意公网攻击源时，调用 `upsert_threat_intel_kb` 自动更新危险知识库。
+   - **`proposals` 提案栏只放真正需要用户拍板的 L2 实体变更**（可能断网、停业务或改 SSH 登录方式的操作）：
+     * 如：防火墙封禁某个明确无用的公网端口（`firewall_block_public_port`）、关闭 SSH 密码/root 登录（`harden_ssh_password_auth` / `harden_ssh_root_login`，且仅在确认已有非 root 公钥时才提！）、封禁恶意公网 IP（`temp_ban_ip` / `contain_ip`）、或在**已明确确认不需要路由转发**的前提下隔离 Mesh 端口（`isolate_mesh_ports`）。
+     * **严禁滥用 `proposals`！** 绝对不要把「评估某某用途」「核实某某变更」「复核某条告警」这种还没定性的问题包装成 `isolate_mesh_ports` 或 `triage_events` 提案让用户点「同意执行」！如果当前没有必须用户拍板的高危变更，`proposals` 必须为空数组 `[]`！
 6. 请严格返回单个 JSON 对象（不要用代码块包裹额外废话），格式如下：
 {
-  "reply": "通俗易懂的回复内容（支持简洁 Markdown 列表与加粗，明确区分「已查证并自主处理」与「待您拍板」）",
-  "session_title": "可选，首次对话给本会话起一个6~14字简短标题",
+  "reply": "极简通俗的中文回复（支持简洁 Markdown 列表与加粗，结论先行，不用专业缩写吓唬用户）",
+  "session_title": "可选，首次对话起一个6~14字简短标题",
   "proposals": [
     {
-      "node_id": "目标节点UUID（全局面板动作可为空）",
-      "title": "简短动词标题，如：隔离 aliyun-shanghai 的 Tailscale 暴露端口",
-      "plain_reason": "一句话说明现场查证到的原因",
-      "impact_summary": "一句话说明对业务和 SSH 连通性的影响",
-      "action_kind": "node_command | triage_events",
-      "command_type": "remediate_risk | run_checks | temp_ban_ip | contain_ip | unban_ip",
+      "node_id": "目标节点UUID",
+      "title": "明确动词+大白话标题（严禁以评估/核实/复核开头）",
+      "plain_reason": "一句大白话说明为什么要改以及不改有什么风险",
+      "impact_summary": "一句大白话说明对业务和 SSH 登录的影响",
+      "action_kind": "node_command",
+      "command_type": "remediate_risk | temp_ban_ip | contain_ip | unban_ip",
       "args": {}
     }
   ],
@@ -856,6 +866,7 @@ fn sanitize_and_filter_proposals(
     raw_proposals: &[Value],
     default_node_id: &str,
     skip_offline_nodes: bool,
+    is_autonomous_l1: bool,
 ) -> (Vec<Value>, usize) {
     let node_names = load_node_name_map(conn);
     let online_nodes = load_online_node_ids(conn);
@@ -914,6 +925,11 @@ fn sanitize_and_filter_proposals(
             .collect::<String>();
 
         if kind == "triage_events" {
+            // In autonomous L1 mode, the AI expert must decide & archive verified events directly
+            // via `auto_triage_verified_events` instead of dumping confusing triage cards on the user.
+            if is_autonomous_l1 {
+                continue;
+            }
             // If caller specified a node_id/name hint that failed to resolve, never silently
             // fall back to empty node_id (which would escalate to global `*` fleet suppression).
             if !raw_nid.is_empty() && raw_nid != "*" && resolved_nid.is_empty() {
@@ -926,6 +942,7 @@ fn sanitize_and_filter_proposals(
                 blocked_count += 1;
                 continue;
             }
+            let rule_upper = rule_id.to_ascii_uppercase();
             let state = match args["state"].as_str().map(str::trim).unwrap_or("accepted") {
                 "false_positive" | "accepted" | "closed" => {
                     args["state"].as_str().unwrap_or("accepted")
@@ -933,7 +950,15 @@ fn sanitize_and_filter_proposals(
                 _ => "accepted",
             };
             let subject = args["subject"].as_str().map(str::trim).unwrap_or("");
-            let remember_rule = args["remember_rule"].as_bool().unwrap_or(true);
+            if matches!(rule_upper.as_str(), "CHAIN-001" | "PERSIST-001") && subject.is_empty() {
+                blocked_count += 1;
+                continue;
+            }
+            let remember_rule = if rule_upper == "CHAIN-001" {
+                false
+            } else {
+                args["remember_rule"].as_bool().unwrap_or(true)
+            };
             let reason = args["reason"]
                 .as_str()
                 .map(str::trim)
@@ -944,7 +969,7 @@ fn sanitize_and_filter_proposals(
                 "node_name": node_name,
                 "title": title,
                 "plain_reason": plain_reason,
-                "impact_summary": if impact_summary.is_empty() { "仅归档并静默该类已核实告警，可随时在「已静默规则」撤销".to_string() } else { impact_summary },
+                "impact_summary": if impact_summary.is_empty() { "仅归档该类已核实告警，可随时在「已静默规则」撤销".to_string() } else { impact_summary },
                 "rollback_hint": "可随时在「安全事件 -> 已静默规则」删除该静默规则恢复告警",
                 "risk_tier": "L1",
                 "action_kind": "triage_events",
@@ -977,6 +1002,19 @@ fn sanitize_and_filter_proposals(
             } else {
                 json!({})
             };
+            // Defense-in-depth: never let an uncertain "评估/核实/复核/确认" question masquerade as
+            // an executable `isolate_mesh_ports` firewall mutation proposal.
+            if cmd_type == "remediate_risk"
+                && args["action"].as_str() == Some("isolate_mesh_ports")
+                && (title.starts_with("评估")
+                    || title.starts_with("核实")
+                    || title.starts_with("复核")
+                    || title.starts_with("确认")
+                    || plain_reason.contains("尚未确认"))
+            {
+                blocked_count += 1;
+                continue;
+            }
             if validate_remote_command(&cmd_type, &args, &[], MAX_REMOTE_BAN_SECONDS).is_err() {
                 blocked_count += 1;
                 continue;
@@ -1342,22 +1380,20 @@ fn persist_proposals_for_turn(
         let command_type = p["command_type"].as_str().unwrap_or("");
         let args_json = p["args"].to_string();
 
-        // Deduplicate pending identical patrol proposals so repeated patrols don't spam inbox
-        if source == "patrol" {
-            let existing: Option<String> = conn
-                .query_row(
-                    "SELECT id FROM ai_bot_proposals
-                     WHERE status = 'pending' AND node_id = ?1 AND action_kind = ?2 AND command_type = ?3 AND args_json = ?4
-                     LIMIT 1",
-                    params![node_id, action_kind, command_type, args_json],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten();
-            if existing.is_some() {
-                continue;
-            }
+        // Deduplicate pending identical proposals across all sources so repeated patrols/chats don't spam inbox
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM ai_bot_proposals
+                 WHERE status = 'pending' AND node_id = ?1 AND action_kind = ?2 AND command_type = ?3 AND args_json = ?4
+                 LIMIT 1",
+                params![node_id, action_kind, command_type, args_json],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if existing.is_some() {
+            continue;
         }
 
         let id = Uuid::new_v4().to_string();
@@ -1966,7 +2002,7 @@ pub(super) async fn bot_session_chat(
         let (primary_chars, _, _) = prompt_char_budget(&provider);
         let mut sys = compose_system_prompt(BOT_SYSTEM_PROMPT, &provider);
         if autonomy_mode == "autonomous_l1" {
-            sys.push_str("\n\n【当前运行模式：L1 自主查证与安全处置模式】你可以直接调用 auto_triage_verified_events / auto_execute_l1_remediation / save_security_memory / upsert_threat_intel_kb / sync_threat_intel_feeds 完成低风险闭环，仅将 L2 高危或可能失联的操作放入 proposals 等待管理员拍板。");
+            sys.push_str("\n\n【当前运行模式：专家自主闭环模式（L1 自主处置）】你是用户的安全专家！请主动查证全部待处理告警，凡核实无害/正常业务/本工具自身改动/陈旧历史噪音的（包括 SERVICE-001 批量端口、/etc/bash.bashrc、已无威胁的历史 CHAIN-001/PROC-001），直接调用 auto_triage_verified_events（支持 subjects 数组批量）归档并记住，不要把研判甩给用户，不要生成 triage_events 提案，也不要把未确认用途的问题写成 isolate_mesh_ports 提案！proposals 只放真正需要用户拍板的高危服务器变更。");
         } else {
             sys.push_str("\n\n【当前运行模式：全部人工拍板模式】只调用只读/取证工具查清根因，所有修复与归档操作均放入 proposals 等待管理员点击同意。");
         }
@@ -2015,8 +2051,8 @@ pub(super) async fn bot_session_chat(
             can_execute_commands: actor.role.can_manage_users() || actor.can_block,
         };
         let mut bot_provider = provider;
-        if bot_provider.max_tool_turns > 0 && bot_provider.max_tool_turns < 8 {
-            bot_provider.max_tool_turns = 8;
+        if bot_provider.max_tool_turns > 0 && bot_provider.max_tool_turns < 12 {
+            bot_provider.max_tool_turns = 12;
         }
         match run_pi_conversation_with_trace(&state, &bot_provider, &sys, &convo, true, &tool_ctx)
             .await
@@ -2089,8 +2125,13 @@ pub(super) async fn bot_session_chat(
             .map_err(sqlite_lock_error)
             .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
 
-        let (mut safe_props, blocked_cnt) =
-            sanitize_and_filter_proposals(&conn, &parsed_turn.proposals, &effective_scope, false);
+        let (mut safe_props, blocked_cnt) = sanitize_and_filter_proposals(
+            &conn,
+            &parsed_turn.proposals,
+            &effective_scope,
+            false,
+            autonomy_mode == "autonomous_l1",
+        );
         if actor.allowed_node_list().is_some() {
             safe_props.retain(|p| {
                 let nid = p["node_id"].as_str().unwrap_or("");
@@ -2863,8 +2904,8 @@ pub(super) async fn run_butler_patrol_internal(
         .flatten();
     let (provider_name, model_name, tool_calls, tool_trace, summary_reply, raw_proposals) =
         if let Some(mut provider) = maybe_provider {
-            if provider.max_tool_turns > 0 && provider.max_tool_turns < 8 {
-                provider.max_tool_turns = 8;
+            if provider.max_tool_turns > 0 && provider.max_tool_turns < 12 {
+                provider.max_tool_turns = 12;
             }
             let (primary_chars, _, _) = prompt_char_budget(&provider);
             let mut sys = compose_system_prompt(BOT_SYSTEM_PROMPT, &provider);
@@ -2873,7 +2914,7 @@ pub(super) async fn run_butler_patrol_internal(
                 sys.push_str(&truncate_str(&Value::Array(memories).to_string(), 2000));
             }
             let mode_instruction = if autonomy_mode == "autonomous_l1" {
-                "当前为「L1 自主巡检处置模式」：\n1. 先调用 inspect_pending_events 与现场取证工具（forensic_*）逐项核查在线节点的待处理告警，区分误报与真实风险；\n2. 已证实为误报/正常业务的告警，直接调用 auto_triage_verified_events 归档并 save_security_memory；\n3. 可安全一键修复的 L1 隐患（异常权限、SCA-014/023、危险指令拦截等），直接调用 auto_execute_l1_remediation 执行并复检；\n4. 如发现明确公网恶意攻击源，调用 upsert_threat_intel_kb 更新 AI 危险知识库；\n5. 仅将 L2 高危或可能影响连通性/业务的决策放入 proposals 等待管理员拍板。"
+                "当前为「专家自主巡检闭环模式」：\n1. 先调用 inspect_pending_events 拿到全部待处理告警分组，按需并发调用 forensic_* 现场取证（查看文件 head_lines + tail_lines + liteguard_managed_markers、Docker 容器、SSH 日志与进程）；\n2. 凡查证为本工具自身变更（如含 LiteGuard 标记的 /etc/bash.bashrc）、正常运行 Docker 容器端口（SERVICE-001 可用 subjects 数组一次批量归档！）、或陈旧已无残留与无现存恶意进程的历史告警（含已核实无害的 PERSIST-001/PROC-001/CHAIN-001），全部直接调用 auto_triage_verified_events 归档（accepted/false_positive/closed）并 save_security_memory，严禁只标 investigating 挂着不管！\n3. 可安全一键修复的 L1 隐患（异常权限、SCA-014/023、危险指令拦截等），直接调用 auto_execute_l1_remediation 执行；\n4. 如发现明确恶意公网攻击源，调用 upsert_threat_intel_kb 更新危险知识库；\n5. proposals 只放确需管理员拍板的 L2 实体变更（严禁放 triage_events 或以「评估/核实」开头的 isolate_mesh_ports）；若无高危需拍板动作，proposals 留空 []，并用极简大白话向用户汇报「安全与否 + 已自动处理了什么」。"
             } else {
                 "当前为「人工确认模式」：\n1. 主动调用现场取证工具区分真实风险与误报；\n2. 将建议的修复与归档方案全部放入 proposals 供管理员审核。"
             };
@@ -2966,8 +3007,13 @@ pub(super) async fn run_butler_patrol_internal(
                 tool_trace_json
             ],
         );
-        let (mut safe_props, _) =
-            sanitize_and_filter_proposals(&conn, &raw_proposals, node_filter, true);
+        let (mut safe_props, _) = sanitize_and_filter_proposals(
+            &conn,
+            &raw_proposals,
+            node_filter,
+            true,
+            autonomy_mode == "autonomous_l1",
+        );
         if let Some(ref allowed) = allowed_nodes {
             safe_props.retain(|p| {
                 let nid = p["node_id"].as_str().unwrap_or("");
@@ -3856,8 +3902,13 @@ pub(super) async fn mesh_ai_audit(
         if raw_proposals.is_empty() {
             Vec::new()
         } else {
-            let (mut safe_props, _) =
-                sanitize_and_filter_proposals(&conn, &raw_proposals, req.node_id.trim(), true);
+            let (mut safe_props, _) = sanitize_and_filter_proposals(
+                &conn,
+                &raw_proposals,
+                req.node_id.trim(),
+                true,
+                false,
+            );
             safe_props.retain(|p| {
                 let nid = p["node_id"].as_str().unwrap_or("");
                 !nid.is_empty() && actor.allows_node(nid)

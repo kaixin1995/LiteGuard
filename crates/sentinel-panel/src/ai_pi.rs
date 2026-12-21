@@ -2543,15 +2543,20 @@ fn pi_autonomous_l1_tool_schemas() -> Vec<Value> {
     vec![
         json!({
             "name": "auto_triage_verified_events",
-            "description": "AUTONOMOUS L1 ACTION: After verifying an alert with forensic/panel evidence, immediately archive confirmed false positives or accepted normal business events (or mark real threats as confirmed/investigating). Hard-blocks auto-dismissing critical intrusion chains (CHAIN-001/PERSIST-001).",
+            "description": "AUTONOMOUS SECURITY EXPERT ACTION: After verifying alerts with live forensic/panel evidence, immediately resolve and archive confirmed false positives, normal business/Docker services, LiteGuard self-edits (e.g. /etc/bash.bashrc cmd-guard), or stale/benign historical alerts (including verified PERSIST-001 and CHAIN-001). Supports batching up to 30 explicit subjects in one call via 'subjects'. Prefer archiving verified benign items ('accepted'/'false_positive'/'closed') rather than stalling in 'investigating'. For CHAIN-001 and unmanaged PERSIST-001 files, remember_rule is safely forced to false so future real attacks still alert.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "string", "description": "Target node UUID or node_name" },
-                    "rule_id": { "type": "string", "description": "Rule ID such as FILE-002, NET-001, PORT-001, SERVICE-002" },
-                    "subject": { "type": "string", "description": "Exact subject string from pending events (optional if matching all subjects of rule)" },
+                    "rule_id": { "type": "string", "description": "Rule ID such as FILE-002, SERVICE-001, PERSIST-001, CHAIN-001, SSH-001, PROC-001" },
+                    "subject": { "type": "string", "description": "Exact subject string from pending events (use 'subjects' array to batch multiple subjects for the same node & rule)" },
+                    "subjects": {
+                        "type": "array",
+                        "description": "Optional batch list (up to 30) of exact subject strings for the same node & rule (e.g. multiple verified Docker SERVICE-001 ports in one call)",
+                        "items": { "type": "string" }
+                    },
                     "state": { "type": "string", "enum": ["false_positive", "accepted", "confirmed", "investigating", "closed"] },
-                    "remember_rule": { "type": "boolean", "description": "Write reversible suppression rule so identical benign noise won't re-alert (default true for false_positive/accepted)" },
+                    "remember_rule": { "type": "boolean", "description": "Write reversible suppression rule so identical benign noise won't re-alert (default true for routine false_positive/accepted; auto-forced false for CHAIN-001)" },
                     "forensic_proof": { "type": "string", "description": "Concise Chinese summary of the verified forensic evidence justifying this decision (required, >=10 chars)" }
                 },
                 "required": ["node_id", "rule_id", "state", "forensic_proof"]
@@ -2703,9 +2708,23 @@ fn classify_pi_tool_kind(name: &str) -> &'static str {
     }
 }
 
+fn extract_json_u64_fallback(raw: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":");
+    let idx = raw.find(&needle)?;
+    let rest = raw[idx + needle.len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
 fn summarize_pi_tool_call(name: &str, args: &Value, output_str: &str) -> (String, bool, String) {
     let parsed: Value = serde_json::from_str(output_str).unwrap_or_else(|_| json!({}));
-    let ok = parsed["ok"].as_bool().unwrap_or_else(|| parsed.get("error").is_none());
+    let ok = parsed["ok"].as_bool().unwrap_or_else(|| {
+        if parsed.is_object() && !parsed.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+            parsed.get("error").is_none()
+        } else {
+            !output_str.contains("\"ok\":false") && !output_str.contains("\"error\":")
+        }
+    });
     let target = args["node_id"]
         .as_str()
         .or_else(|| args["path"].as_str())
@@ -2715,7 +2734,11 @@ fn summarize_pi_tool_call(name: &str, args: &Value, output_str: &str) -> (String
         .to_string();
     let summary = match name {
         "inspect_pending_events" => {
-            let n = parsed["pending_groups"].as_array().map(|a| a.len()).unwrap_or(0);
+            let n = parsed["total_pending_groups"]
+                .as_u64()
+                .or_else(|| parsed["pending_groups"].as_array().map(|a| a.len() as u64))
+                .or_else(|| extract_json_u64_fallback(output_str, "total_pending_groups"))
+                .unwrap_or(0);
             format!("查证待处理告警分组（共 {n} 组）")
         }
         "inspect_fleet_overview" => "读取全网安全总览与规则分布".to_string(),
@@ -2726,7 +2749,10 @@ fn summarize_pi_tool_call(name: &str, args: &Value, output_str: &str) -> (String
         "inspect_security_checks" => "读取全盘安全检查失败项".to_string(),
         "inspect_security_memories" => "读取管理员长期业务记忆".to_string(),
         "forensic_query_web_logs" => {
-            let cnt = parsed["forensic"]["matched_count"].as_u64().unwrap_or(0);
+            let cnt = parsed["forensic"]["matched_count"]
+                .as_u64()
+                .or_else(|| extract_json_u64_fallback(output_str, "matched_count"))
+                .unwrap_or(0);
             format!("现场取证 Web 日志（命中 {cnt} 条）")
         }
         "forensic_inspect_process" => {
@@ -2738,7 +2764,11 @@ fn summarize_pi_tool_call(name: &str, args: &Value, output_str: &str) -> (String
             format!("现场安全预览可疑文件 {}", truncate_str(p, 48))
         }
         "forensic_inspect_network_and_docker" => {
-            let dc = parsed["forensic"]["docker_containers"].as_array().map(|a| a.len()).unwrap_or(0);
+            let dc = parsed["forensic"]["docker_containers_count"]
+                .as_u64()
+                .or_else(|| parsed["forensic"]["docker_containers"].as_array().map(|a| a.len() as u64))
+                .or_else(|| extract_json_u64_fallback(output_str, "docker_containers_count"))
+                .unwrap_or(0);
             format!("现场核查实时端口与 Docker 容器（{dc} 个容器）")
         }
         "forensic_inspect_service_and_cron" => "现场核查 Systemd 服务、SSH 认证日志与定时任务".to_string(),
@@ -2747,8 +2777,13 @@ fn summarize_pi_tool_call(name: &str, args: &Value, output_str: &str) -> (String
             let rule = args["rule_id"].as_str().unwrap_or("");
             let st = args["state"].as_str().unwrap_or("");
             let cnt = parsed["updated_count"].as_u64().unwrap_or(0);
+            let sub_cnt = parsed["subjects_processed"].as_u64().unwrap_or(1);
             if ok {
-                format!("自主归档已核实告警 {rule} -> {st}（处理 {cnt} 条）")
+                if sub_cnt > 1 {
+                    format!("自主批量归档 {rule} -> {st}（{sub_cnt} 个对象，共处理 {cnt} 条）")
+                } else {
+                    format!("自主归档已核实告警 {rule} -> {st}（处理 {cnt} 条）")
+                }
             } else {
                 format!("告警处置受护栏拦截：{rule}")
             }
@@ -2889,7 +2924,7 @@ async fn execute_pi_tool_batch(
     ordered_outputs
 }
 
-async fn execute_readonly_security_tool(
+pub(super) async fn execute_readonly_security_tool(
     state: &AppState,
     tool_ctx: &PiToolContext,
     name: &str,
@@ -3110,10 +3145,21 @@ async fn execute_readonly_security_tool(
             }
             let node_ref = args["node_id"].as_str().unwrap_or("").trim();
             let rule_id = args["rule_id"].as_str().unwrap_or("").trim();
-            let subject = args["subject"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let mut explicit_subjects: Vec<String> = Vec::new();
+            if let Some(arr) = args["subjects"].as_array() {
+                for item in arr.iter().take(30) {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !explicit_subjects.iter().any(|x| x == s) {
+                            explicit_subjects.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(single) = args["subject"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !explicit_subjects.iter().any(|x| x == single) {
+                    explicit_subjects.push(single.to_string());
+                }
+            }
             let raw_target_state = args["state"].as_str().unwrap_or("false_positive").trim();
             let target_state = match super::v2_repo::normalize_v2_event_state(raw_target_state) {
                 Ok(s) => s,
@@ -3127,22 +3173,21 @@ async fn execute_readonly_security_tool(
                 }
             };
             let proof = args["forensic_proof"].as_str().unwrap_or("").trim();
-            let is_wildcard_subject = subject
-                .map_or(true, |s| s == "*" || s.ends_with('*'));
+            let has_wildcard = explicit_subjects.is_empty()
+                || explicit_subjects.iter().any(|s| s == "*" || s.ends_with('*'));
             let requested_remember = args["remember_rule"]
                 .as_bool()
-                .unwrap_or(matches!(target_state, "false_positive" | "accepted") && !is_wildcard_subject);
-            let remember_rule = requested_remember && !is_wildcard_subject;
+                .unwrap_or(matches!(target_state, "false_positive" | "accepted") && !has_wildcard);
             if rule_id.is_empty() {
                 return json!({ "ok": false, "error": "missing_rule_id", "detail": "必须提供 rule_id" }).to_string();
             }
+            let rule_upper = rule_id.to_ascii_uppercase();
             if matches!(target_state, "false_positive" | "accepted" | "closed") {
-                if is_wildcard_subject {
+                if has_wildcard {
                     return json!({
                         "ok": false,
-                        "must_escalate_to_proposal": true,
-                        "error": "wildcard_subject_requires_human_review",
-                        "detail": "AI 自主归档必须指定精确的对象 subject，严禁按通配符批量静默整条规则；请逐项核查或放入 proposals 待管理员拍板。"
+                        "error": "wildcard_subject_not_allowed",
+                        "detail": "AI 自主归档必须通过 subject 或 subjects 指定精确对象（最多 30 个），禁止使用通配符。"
                     })
                     .to_string();
                 }
@@ -3150,31 +3195,7 @@ async fn execute_readonly_security_tool(
                     return json!({
                         "ok": false,
                         "error": "missing_forensic_proof",
-                        "detail": "自主静默/归档误报必须提供至少 10 字的现场查证依据（forensic_proof）"
-                    })
-                    .to_string();
-                }
-                let rule_upper = rule_id.to_ascii_uppercase();
-                let is_liteguard_self_persist = rule_upper == "PERSIST-001"
-                    && subject.is_some_and(|s| {
-                        let clean = s.trim().to_ascii_lowercase();
-                        matches!(
-                            clean.as_str(),
-                            "/etc/systemd/system/liteguard-panel.service"
-                                | "/etc/systemd/system/liteguard-agent.service"
-                                | "/etc/systemd/system/vps-sentinel.service"
-                                | "/etc/profile.d/99-liteguard-cmd-guard.sh"
-                                | "/etc/ssh/sshd_config.d/99-liteguard-hardening.conf"
-                        )
-                    });
-                if matches!(rule_upper.as_str(), "CHAIN-001" | "PERSIST-001")
-                    && !is_liteguard_self_persist
-                {
-                    return json!({
-                        "ok": false,
-                        "must_escalate_to_proposal": true,
-                        "error": "critical_rule_requires_human_review",
-                        "detail": "多阶段入侵链 (CHAIN-001) 与持久化后门 (PERSIST-001) 严禁 AI 自动静默，请标记为 investigating/confirmed 或放入 proposals 由管理员拍板。"
+                        "detail": "自主归档必须提供至少 10 字的现场查证依据（forensic_proof）"
                     })
                     .to_string();
                 }
@@ -3203,79 +3224,184 @@ async fn execute_readonly_security_tool(
             }
             let resolved_nid = resolved_node.as_ref().map(|(id, _)| id.as_str());
             let resolved_name = resolved_node.as_ref().map(|(_, n)| n.as_str()).unwrap_or("全局");
-            let res = state
+
+            let proof_lower = proof.to_ascii_lowercase();
+            let target_list: Vec<Option<String>> = if explicit_subjects.is_empty() {
+                vec![None]
+            } else {
+                explicit_subjects.iter().cloned().map(Some).collect()
+            };
+            let mut total_updated = 0u64;
+            let mut any_remembered = false;
+            let mut last_err: Option<(String, String)> = None;
+
+            for sub_opt in &target_list {
+                let sub_ref = sub_opt.as_deref();
+                // Safety rule: CHAIN-001 can ALWAYS be closed/accepted for THIS verified incident,
+                // but NEVER permanently suppressed (remember_rule forced false) so future chains still alert.
+                // PERSIST-001 can ALWAYS be archived after forensic check, with remember_rule only allowed
+                // for verified LiteGuard-managed files so future unexpected tampering to arbitrary files still alerts.
+                let effective_remember = if !requested_remember
+                    || sub_ref.is_none()
+                    || target_state == "closed"
+                    || rule_upper == "CHAIN-001"
+                {
+                    false
+                } else if rule_upper == "PERSIST-001" {
+                    let clean = sub_ref.unwrap_or("").trim().to_ascii_lowercase();
+                    let is_lg_managed = matches!(
+                        clean.as_str(),
+                        "/etc/systemd/system/liteguard-panel.service"
+                            | "/etc/systemd/system/liteguard-agent.service"
+                            | "/etc/systemd/system/vps-sentinel.service"
+                            | "/etc/profile.d/99-liteguard-cmd-guard.sh"
+                            | "/etc/ssh/sshd_config.d/99-liteguard-hardening.conf"
+                    ) || (clean == "/etc/bash.bashrc"
+                        && (proof_lower.contains("liteguard")
+                            || proof_lower.contains("99-liteguard-cmd-guard")
+                            || proof.contains("防误删")
+                            || proof.contains("危险指令拦截")));
+                    is_lg_managed
+                } else {
+                    true
+                };
+                if effective_remember {
+                    any_remembered = true;
+                }
+                match state
+                    .repo
+                    .triage_event_group(
+                        super::v2_repo::EventGroupTriageInput {
+                            node_id: resolved_nid,
+                            rule_id,
+                            subject: sub_ref,
+                            state: target_state,
+                            reason: &format!("[AI 安全专家自主核实] {proof}"),
+                            remember_rule: effective_remember,
+                            all_nodes: resolved_nid.is_none(),
+                            match_all_subjects: sub_ref.is_none(),
+                            reviewer_user_id: None,
+                            reviewer_name: "ai-butler-auto",
+                        },
+                        allowed_slice,
+                    )
+                    .await
+                {
+                    Ok(v) => {
+                        total_updated += v["updated_count"].as_u64().unwrap_or(0);
+                    }
+                    Err(err) => {
+                        last_err = Some((err.code, err.detail));
+                    }
+                }
+            }
+
+            if total_updated == 0 {
+                if let Some((code, detail)) = last_err {
+                    return json!({ "ok": false, "error": code, "detail": detail }).to_string();
+                }
+            }
+
+            let subjects_summary = if explicit_subjects.is_empty() {
+                "*".to_string()
+            } else if explicit_subjects.len() <= 3 {
+                explicit_subjects.join(", ")
+            } else {
+                format!("{} 等 {} 项", explicit_subjects[..2].join(", "), explicit_subjects.len())
+            };
+            let _ = state
                 .repo
-                .triage_event_group(
-                    super::v2_repo::EventGroupTriageInput {
-                        node_id: resolved_nid,
-                        rule_id,
-                        subject,
-                        state: target_state,
-                        reason: &format!("[AI 管家自动核实] {proof}"),
-                        remember_rule,
-                        all_nodes: resolved_nid.is_none(),
-                        match_all_subjects: subject.is_none(),
-                        reviewer_user_id: None,
-                        reviewer_name: "ai-butler-auto",
-                    },
-                    allowed_slice,
-                )
+                .append_audit_log(AuditLogEntry {
+                    actor_user_id: None,
+                    actor: &tool_ctx.actor_name,
+                    action: "ai_butler_auto_triage",
+                    target_type: "finding_group",
+                    target_id: rule_id,
+                    result: "success",
+                    detail: json!({
+                        "node_id": resolved_nid.unwrap_or(""),
+                        "rule_id": rule_id,
+                        "subjects": explicit_subjects,
+                        "state": target_state,
+                        "remember_rule": any_remembered,
+                        "updated_count": total_updated,
+                        "proof": truncate_str(proof, 240),
+                    }),
+                    source_ip: "127.0.0.1",
+                    request_id: &Uuid::new_v4().to_string(),
+                })
                 .await;
-            match res {
-                Ok(v) => {
-                    let updated_cnt = v["updated_count"].as_u64().unwrap_or(0);
-                    let _ = state
-                        .repo
-                        .append_audit_log(AuditLogEntry {
-                            actor_user_id: None,
-                            actor: &tool_ctx.actor_name,
-                            action: "ai_butler_auto_triage",
-                            target_type: "finding_group",
-                            target_id: rule_id,
-                            result: "success",
-                            detail: json!({
-                                "node_id": resolved_nid.unwrap_or(""),
-                                "rule_id": rule_id,
-                                "subject": subject.unwrap_or("*"),
-                                "state": target_state,
-                                "remember_rule": remember_rule,
-                                "updated_count": updated_cnt,
-                                "proof": truncate_str(proof, 240),
-                            }),
-                            source_ip: "127.0.0.1",
-                            request_id: &Uuid::new_v4().to_string(),
-                        })
-                        .await;
-                    if let Ok(conn) = state.repo.connection.lock() {
-                        let now = Utc::now().to_rfc3339();
+
+            if let Ok(conn) = state.repo.connection.lock() {
+                let now = Utc::now().to_rfc3339();
+                // Auto-resolve any matching stale pending triage_events proposals so inbox stays clean
+                if matches!(target_state, "false_positive" | "accepted" | "closed") {
+                    let mut stale_ids = Vec::new();
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT id, args_json FROM ai_bot_proposals
+                         WHERE status = 'pending' AND action_kind = 'triage_events' AND node_id = ?1",
+                    ) {
+                        if let Ok(rows) = stmt.query_map(params![resolved_nid.unwrap_or("")], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        }) {
+                            for (pid, aj) in rows.flatten() {
+                                if let Ok(v) = serde_json::from_str::<Value>(&aj) {
+                                    let prule = v["rule_id"].as_str().unwrap_or("").trim();
+                                    let psub = v["subject"].as_str().unwrap_or("").trim();
+                                    if prule.eq_ignore_ascii_case(rule_id)
+                                        && (psub.is_empty()
+                                            || explicit_subjects.iter().any(|s| s == psub))
+                                    {
+                                        stale_ids.push(pid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for pid in stale_ids {
                         let _ = conn.execute(
-                            "INSERT INTO ai_bot_proposals
-                             (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
-                              impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
-                              status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
-                             VALUES (?1, ?2, '', 'auto_l1', ?3, ?4, ?5, ?6, '仅更新面板侧告警归档状态，未修改服务器配置，未关闭检测规则', '可随时在「安全事件 -> 已静默规则」撤销', 'L1', 'triage_events', '', ?7, 'succeeded', '', ?8, 'ai-butler-auto', ?9, ?9, ?9)",
+                            "UPDATE ai_bot_proposals
+                             SET status = 'succeeded', decided_by = 'ai-butler-auto', decided_at = ?1,
+                                 result_detail = ?2, updated_at = ?1
+                             WHERE id = ?3 AND status = 'pending'",
                             params![
-                                Uuid::new_v4().to_string(),
-                                tool_ctx.session_id,
-                                resolved_nid.unwrap_or(""),
-                                resolved_name,
-                                format!("[AI 自主归档] {resolved_name} · {rule_id} ({target_state})"),
-                                truncate_str(proof, 260),
-                                json!({ "rule_id": rule_id, "subject": subject.unwrap_or(""), "state": target_state, "remember_rule": remember_rule }).to_string(),
-                                format!("已自主归档 {updated_cnt} 条同类告警（静默规则={remember_rule}）"),
                                 now,
+                                format!("已由 AI 安全专家自动核实并归档（{target_state}）"),
+                                pid,
                             ],
                         );
                     }
-                    return truncate_str(
-                        &json!({ "ok": true, "updated_count": updated_cnt, "state": target_state, "remember_rule": remember_rule }).to_string(),
-                        tool_output_limit,
-                    );
                 }
-                Err(err) => {
-                    return json!({ "ok": false, "error": err.code, "detail": err.detail }).to_string();
-                }
+                let _ = conn.execute(
+                    "INSERT INTO ai_bot_proposals
+                     (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
+                      impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
+                      status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+                     VALUES (?1, ?2, '', 'auto_l1', ?3, ?4, ?5, ?6, '仅更新面板侧告警归档状态，未修改服务器配置，未关闭检测规则', '可随时在「安全事件 -> 已静默规则」撤销', 'L1', 'triage_events', '', ?7, 'succeeded', '', ?8, 'ai-butler-auto', ?9, ?9, ?9)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        tool_ctx.session_id,
+                        resolved_nid.unwrap_or(""),
+                        resolved_name,
+                        format!("[AI 自主归档] {resolved_name} · {rule_id} ({target_state})"),
+                        truncate_str(proof, 260),
+                        json!({ "rule_id": rule_id, "subject": subjects_summary, "state": target_state, "remember_rule": any_remembered }).to_string(),
+                        format!("已自主归档 {total_updated} 条告警（对象：{subjects_summary}，持久静默={any_remembered}）"),
+                        now,
+                    ],
+                );
             }
+            return truncate_str(
+                &json!({
+                    "ok": true,
+                    "updated_count": total_updated,
+                    "subjects_processed": target_list.len(),
+                    "state": target_state,
+                    "remember_rule": any_remembered
+                })
+                .to_string(),
+                tool_output_limit,
+            );
         }
         "save_security_memory" => {
             if tool_ctx.autonomy_mode != "autonomous_l1" {
@@ -3484,10 +3610,11 @@ async fn execute_readonly_security_tool(
         }
         "inspect_pending_events" => {
             let nid = args["node_id"].as_str().map(str::trim).unwrap_or("");
-            let limit = args["limit"].as_u64().unwrap_or(25).clamp(1, 60) as i64;
+            let limit = args["limit"].as_u64().unwrap_or(35).clamp(1, 60) as i64;
             let mut items = Vec::new();
+            let mut seen_keys = std::collections::BTreeSet::<(String, String, String)>::new();
             let finding_sql = if nid.is_empty() {
-                "SELECT f.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title), MAX(f.id), MAX(f.evidence_json)
+                "SELECT f.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title), MAX(f.id), COALESCE(MAX(r.state), 'needs_review'), MAX(f.evidence_json)
                  FROM findings f
                  LEFT JOIN nodes n ON n.node_id = f.node_id
                  LEFT JOIN node_meta m ON m.node_id = f.node_id
@@ -3503,7 +3630,7 @@ async fn execute_readonly_security_tool(
                  ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
                  LIMIT ?1"
             } else {
-                "SELECT f.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title), MAX(f.id), MAX(f.evidence_json)
+                "SELECT f.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title), MAX(f.id), COALESCE(MAX(r.state), 'needs_review'), MAX(f.evidence_json)
                  FROM findings f
                  LEFT JOIN nodes n ON n.node_id = f.node_id
                  LEFT JOIN node_meta m ON m.node_id = f.node_id
@@ -3522,35 +3649,47 @@ async fn execute_readonly_security_tool(
             };
             if let Ok(mut stmt) = conn.prepare(finding_sql) {
                 let mapper = |r: &rusqlite::Row<'_>| {
-                    let ev_raw: String = r.get::<_, String>(9).unwrap_or_default();
-                    Ok(json!({
-                        "event_type": "finding",
-                        "node_id": r.get::<_, String>(0)?,
-                        "node_name": r.get::<_, String>(1)?,
-                        "rule_id": r.get::<_, String>(2)?,
-                        "severity": r.get::<_, String>(3)?,
-                        "subject": r.get::<_, String>(4)?,
-                        "count": r.get::<_, i64>(5)?,
-                        "last_seen": r.get::<_, String>(6)?,
-                        "title": r.get::<_, String>(7)?,
-                        "sample_event_id": r.get::<_, String>(8)?,
-                        "sample_evidence": truncate_str(&ev_raw, 360),
-                    }))
+                    let node_id: String = r.get(0)?;
+                    let rule_id: String = r.get(2)?;
+                    let subject: String = r.get(4)?;
+                    let ev_raw: String = r.get::<_, String>(10).unwrap_or_default();
+                    Ok((
+                        (node_id.clone(), rule_id.clone(), subject.clone()),
+                        json!({
+                            "node_id": node_id,
+                            "node_name": r.get::<_, String>(1)?,
+                            "rule_id": rule_id,
+                            "severity": r.get::<_, String>(3)?,
+                            "subject": subject,
+                            "state": r.get::<_, String>(9)?,
+                            "count": r.get::<_, i64>(5)?,
+                            "last_seen": r.get::<_, String>(6)?,
+                            "title": truncate_str(&r.get::<_, String>(7)?, 64),
+                            "sample_event_id": r.get::<_, String>(8)?,
+                            "evidence": truncate_str(&ev_raw, 120),
+                        }),
+                    ))
+                };
+                let mut collect = |pair: ((String, String, String), Value)| {
+                    if node_allowed_in_scope(allowed_slice, &pair.0 .0) {
+                        seen_keys.insert(pair.0);
+                        items.push(pair.1);
+                    }
                 };
                 if nid.is_empty() {
                     if let Ok(rows) = stmt.query_map(params![limit], mapper) {
-                        items.extend(rows.flatten().filter(|v| {
-                            node_allowed_in_scope(allowed_slice, v["node_id"].as_str().unwrap_or(""))
-                        }));
+                        for pair in rows.flatten() {
+                            collect(pair);
+                        }
                     }
                 } else if let Ok(rows) = stmt.query_map(params![nid, limit], mapper) {
-                    items.extend(rows.flatten().filter(|v| {
-                        node_allowed_in_scope(allowed_slice, v["node_id"].as_str().unwrap_or(""))
-                    }));
+                    for pair in rows.flatten() {
+                        collect(pair);
+                    }
                 }
             }
             let drift_sql = if nid.is_empty() {
-                "SELECT b.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, b.node_id), b.rule_id, b.severity, b.subject, COUNT(*) as cnt, MAX(b.timestamp) as last_ts, MAX(b.id), MAX(b.reasons_json)
+                "SELECT b.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, b.node_id), b.rule_id, b.severity, b.subject, COUNT(*) as cnt, MAX(b.timestamp) as last_ts, MAX(b.id), COALESCE(MAX(r.state), 'needs_review'), MAX(b.reasons_json)
                  FROM baseline_drifts b
                  LEFT JOIN nodes n ON n.node_id = b.node_id
                  LEFT JOIN node_meta m ON m.node_id = b.node_id
@@ -3566,7 +3705,7 @@ async fn execute_readonly_security_tool(
                  ORDER BY CASE b.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, last_ts DESC
                  LIMIT ?1"
             } else {
-                "SELECT b.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, b.node_id), b.rule_id, b.severity, b.subject, COUNT(*) as cnt, MAX(b.timestamp) as last_ts, MAX(b.id), MAX(b.reasons_json)
+                "SELECT b.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, b.node_id), b.rule_id, b.severity, b.subject, COUNT(*) as cnt, MAX(b.timestamp) as last_ts, MAX(b.id), COALESCE(MAX(r.state), 'needs_review'), MAX(b.reasons_json)
                  FROM baseline_drifts b
                  LEFT JOIN nodes n ON n.node_id = b.node_id
                  LEFT JOIN node_meta m ON m.node_id = b.node_id
@@ -3585,35 +3724,50 @@ async fn execute_readonly_security_tool(
             };
             if let Ok(mut stmt) = conn.prepare(drift_sql) {
                 let mapper = |r: &rusqlite::Row<'_>| {
-                    let rule: String = r.get::<_, String>(2)?;
-                    let ev_raw: String = r.get::<_, String>(8).unwrap_or_default();
-                    Ok(json!({
-                        "event_type": "baseline_drift",
-                        "node_id": r.get::<_, String>(0)?,
-                        "node_name": r.get::<_, String>(1)?,
-                        "rule_id": rule,
-                        "severity": r.get::<_, String>(3)?,
-                        "subject": r.get::<_, String>(4)?,
-                        "count": r.get::<_, i64>(5)?,
-                        "last_seen": r.get::<_, String>(6)?,
-                        "title": format!("基线变更 ({})", rule),
-                        "sample_event_id": r.get::<_, String>(7)?,
-                        "sample_evidence": truncate_str(&ev_raw, 360),
-                    }))
+                    let node_id: String = r.get(0)?;
+                    let rule: String = r.get(2)?;
+                    let subject: String = r.get(4)?;
+                    let ev_raw: String = r.get::<_, String>(9).unwrap_or_default();
+                    Ok((
+                        (node_id.clone(), rule.clone(), subject.clone()),
+                        json!({
+                            "event_type": "baseline_drift",
+                            "node_id": node_id,
+                            "node_name": r.get::<_, String>(1)?,
+                            "rule_id": rule,
+                            "severity": r.get::<_, String>(3)?,
+                            "subject": subject,
+                            "state": r.get::<_, String>(8)?,
+                            "count": r.get::<_, i64>(5)?,
+                            "last_seen": r.get::<_, String>(6)?,
+                            "title": format!("基线变更 ({})", rule),
+                            "sample_event_id": r.get::<_, String>(7)?,
+                            "evidence": truncate_str(&ev_raw, 120),
+                        }),
+                    ))
+                };
+                let mut collect = |pair: ((String, String, String), Value)| {
+                    if node_allowed_in_scope(allowed_slice, &pair.0 .0) && !seen_keys.contains(&pair.0) {
+                        seen_keys.insert(pair.0);
+                        items.push(pair.1);
+                    }
                 };
                 if nid.is_empty() {
                     if let Ok(rows) = stmt.query_map(params![limit], mapper) {
-                        items.extend(rows.flatten().filter(|v| {
-                            node_allowed_in_scope(allowed_slice, v["node_id"].as_str().unwrap_or(""))
-                        }));
+                        for pair in rows.flatten() {
+                            collect(pair);
+                        }
                     }
                 } else if let Ok(rows) = stmt.query_map(params![nid, limit], mapper) {
-                    items.extend(rows.flatten().filter(|v| {
-                        node_allowed_in_scope(allowed_slice, v["node_id"].as_str().unwrap_or(""))
-                    }));
+                    for pair in rows.flatten() {
+                        collect(pair);
+                    }
                 }
             }
-            json!({ "pending_groups": items })
+            json!({
+                "total_pending_groups": items.len(),
+                "pending_groups": items,
+            })
         }
         "inspect_security_memories" => {
             let nid = args["node_id"].as_str().map(str::trim).unwrap_or("");
