@@ -213,10 +213,10 @@ export function RichMarkdown({ content, language = "zh" }: { content: string; la
       continue;
     }
 
-    if (trimmed.startsWith("### ")) {
+    if (/^#{3,6}\s+/.test(trimmed)) {
       blocks.push(
         <div key={`h3-${i}`} className="lg-md-h3">
-          {renderInlineMarkdown(trimmed.slice(4))}
+          {renderInlineMarkdown(trimmed.replace(/^#{3,6}\s+/, ""))}
         </div>,
       );
       i += 1;
@@ -682,6 +682,7 @@ export function AiButlerWorkspace({
   providerId,
   compact = false,
   hideScopeSelect = false,
+  refreshTick = 0,
   onNodeScopeChange,
   onDataChanged,
   onPendingCountChange,
@@ -693,6 +694,7 @@ export function AiButlerWorkspace({
   providerId?: string;
   compact?: boolean;
   hideScopeSelect?: boolean;
+  refreshTick?: number;
   onNodeScopeChange?: (nodeId: string) => void;
   onDataChanged?: () => void;
   onPendingCountChange?: (count: number) => void;
@@ -711,6 +713,7 @@ export function AiButlerWorkspace({
   const [nodeScope, setNodeScope] = useState<string>(defaultNodeId);
   const [viewMode, setViewMode] = useState<WorkspaceMode>("chat");
   const [approvalFilter, setApprovalFilter] = useState<"all" | "L1" | "L2">("all");
+  const [isWideDesktop, setIsWideDesktop] = useState<boolean>(true);
   const [rightPanelOpen, setRightPanelOpen] = useState(!compact);
   const [rightTab, setRightTab] = useState<OpsInspectorTab>("ops");
   const [opsFilter, setOpsFilter] = useState<"all" | "pending" | "succeeded" | "rejected">("all");
@@ -726,6 +729,33 @@ export function AiButlerWorkspace({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const prevSessionRef = useRef<string>("");
   const settingsRef = useRef<HTMLDivElement | null>(null);
+  const onDataChangedRef = useRef(onDataChanged);
+  const onPendingCountChangeRef = useRef(onPendingCountChange);
+
+  useEffect(() => {
+    onDataChangedRef.current = onDataChanged;
+  }, [onDataChanged]);
+
+  useEffect(() => {
+    onPendingCountChangeRef.current = onPendingCountChange;
+  }, [onPendingCountChange]);
+
+  useEffect(() => {
+    if (compact || typeof window === "undefined" || !window.matchMedia) return undefined;
+    const mq = window.matchMedia("(min-width: 1200px)");
+    const sync = () => setIsWideDesktop(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, [compact]);
+
+  const showRightWorkbench = !compact && rightPanelOpen && isWideDesktop;
+
+  useEffect(() => {
+    if (showRightWorkbench && viewMode !== "chat") {
+      setViewMode("chat");
+    }
+  }, [showRightWorkbench, viewMode]);
 
   useEffect(() => {
     setNodeScope(defaultNodeId);
@@ -794,11 +824,11 @@ export function AiButlerWorkspace({
       ]);
       setPendingQueue(pendingRes.items || []);
       setFleetProposals(allRes.items || []);
-      onPendingCountChange?.(pendingRes.pending_count ?? (pendingRes.items || []).length);
+      onPendingCountChangeRef.current?.(pendingRes.pending_count ?? (pendingRes.items || []).length);
     } catch {
       /* ignore */
     }
-  }, [nodeScope, onPendingCountChange]);
+  }, [nodeScope]);
 
   const loadMemoriesAndPatrol = useCallback(async () => {
     try {
@@ -813,28 +843,32 @@ export function AiButlerWorkspace({
   useEffect(() => {
     void loadSessions();
     void loadMemoriesAndPatrol();
-  }, [loadSessions, loadMemoriesAndPatrol]);
+  }, [loadSessions, loadMemoriesAndPatrol, refreshTick]);
 
   useEffect(() => {
     void loadPendingQueue();
-  }, [loadPendingQueue]);
+  }, [loadPendingQueue, refreshTick]);
 
   useEffect(() => {
     if (activeSessionId) {
       void loadActiveSession(activeSessionId);
     }
-  }, [activeSessionId, loadActiveSession]);
+  }, [activeSessionId, loadActiveSession, refreshTick]);
 
-  const hasExecuting = proposals.some((p) => p.status === "executing");
+  const hasExecuting =
+    proposals.some((p) => p.status === "executing") ||
+    pendingQueue.some((p) => p.status === "executing") ||
+    fleetProposals.some((p) => p.status === "executing");
   useEffect(() => {
-    if (!hasExecuting || !activeSessionId) return;
+    if (!hasExecuting) return;
     const timer = window.setInterval(() => {
-      void loadActiveSession(activeSessionId);
+      if (activeSessionId) void loadActiveSession(activeSessionId);
       void loadPendingQueue();
-      onDataChanged?.();
+      void loadSessions();
+      onDataChangedRef.current?.();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [hasExecuting, activeSessionId, loadActiveSession, loadPendingQueue, onDataChanged]);
+  }, [hasExecuting, activeSessionId, loadActiveSession, loadPendingQueue, loadSessions]);
 
   useEffect(() => {
     if (viewMode !== "chat") return;
@@ -868,7 +902,11 @@ export function AiButlerWorkspace({
   const mergedOpsItems = useMemo(() => {
     const byId = new Map<string, V2BotProposal>();
     for (const p of pendingQueue) byId.set(p.id, p);
-    for (const p of proposals) byId.set(p.id, p);
+    for (const p of proposals) {
+      if (!nodeScope || p.node_id === nodeScope) {
+        byId.set(p.id, p);
+      }
+    }
     for (const p of fleetProposals) {
       if (!byId.has(p.id)) byId.set(p.id, p);
     }
@@ -879,7 +917,7 @@ export function AiButlerWorkspace({
       if (dr !== 0) return dr;
       return (b.updated_at || b.created_at || "").localeCompare(a.updated_at || a.created_at || "");
     });
-  }, [pendingQueue, proposals, fleetProposals]);
+  }, [pendingQueue, proposals, fleetProposals, nodeScope]);
 
   const opsCounts = useMemo(() => {
     let pending = 0;
@@ -953,6 +991,7 @@ export function AiButlerWorkspace({
     setError("");
     setViewMode("chat");
     if (!customText) setDraft("");
+    const tempId = `temp-${Date.now()}`;
     try {
       let sid = activeSessionId;
       if (!sid) {
@@ -964,7 +1003,7 @@ export function AiButlerWorkspace({
         setActiveSessionId(sid);
       }
       const tempUserMsg: V2BotMessage = {
-        id: `temp-${Date.now()}`,
+        id: tempId,
         role: "user",
         content,
         tool_calls_count: 0,
@@ -977,7 +1016,7 @@ export function AiButlerWorkspace({
       const res = await sendBotChatMessageV2(sid, {
         message: content,
         node_scope: nodeScope,
-        provider_id: providerId && providerId !== "offline-rule-engine" ? providerId : undefined,
+        provider_id: providerId || undefined,
       });
       await Promise.all([
         loadActiveSession(sid),
@@ -995,8 +1034,10 @@ export function AiButlerWorkspace({
           "info",
         );
       }
-      onDataChanged?.();
+      onDataChangedRef.current?.();
     } catch (e) {
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      if (!customText) setDraft(content);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSending(false);
@@ -1008,7 +1049,10 @@ export function AiButlerWorkspace({
     setPatrolling(true);
     setError("");
     try {
-      const res = await runBotPatrolV2({ node_id: nodeScope });
+      const res = await runBotPatrolV2({
+        node_id: nodeScope || undefined,
+        provider_id: providerId || undefined,
+      });
       await Promise.all([loadSessions(), loadPendingQueue(), loadMemoriesAndPatrol()]);
       setActiveSessionId(res.session_id);
       setViewMode("chat");
@@ -1021,7 +1065,7 @@ export function AiButlerWorkspace({
         ),
         "ok",
       );
-      onDataChanged?.();
+      onDataChangedRef.current?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1087,7 +1131,7 @@ export function AiButlerWorkspace({
 
   return (
     <div
-      className={`lg-bot-workspace${compact ? " compact" : ""}${!compact && !sidebarOpen ? " sidebar-collapsed" : ""}${!compact && rightPanelOpen ? " has-right" : ""}`}
+      className={`lg-bot-workspace${compact ? " compact" : ""}${!compact && !sidebarOpen ? " sidebar-collapsed" : ""}${showRightWorkbench ? " has-right" : ""}`}
     >
       {/* Clean Session Rail (full workspace mode) */}
       {!compact && sidebarOpen && (
@@ -1397,10 +1441,10 @@ export function AiButlerWorkspace({
                 className="lg-select"
                 style={{ minHeight: 28, fontSize: 12, maxWidth: 136, padding: "2px 8px" }}
                 value={nodeScope}
-                onChange={(e) => setNodeScope(e.target.value)}
+                onChange={(e) => updateNodeScope(e.target.value)}
               >
                 <option value="">{text(language, "全部服务器", "All Servers")}</option>
-                {nodes.map((n) => (
+                {activeFleetNodes.map((n) => (
                   <option key={n.node_id} value={n.node_id}>
                     {n.node_name}
                   </option>
@@ -1421,7 +1465,7 @@ export function AiButlerWorkspace({
               </button>
             )}
 
-            <div className={`lg-bot-mode-tabs${!compact && rightPanelOpen ? " lg-bot-mode-tabs-narrow" : ""}`} role="tablist">
+            <div className={`lg-bot-mode-tabs${showRightWorkbench ? " lg-bot-mode-tabs-narrow" : ""}`} role="tablist">
               <button
                 type="button"
                 role="tab"
@@ -1618,7 +1662,7 @@ export function AiButlerWorkspace({
                     onChange={(e) => setNewMemNode(e.target.value)}
                   >
                     <option value="">{text(language, "全局通用", "Global")}</option>
-                    {nodes.map((n) => (
+                    {activeFleetNodes.map((n) => (
                       <option key={n.node_id} value={n.node_id}>
                         {n.node_name}
                       </option>
@@ -1863,7 +1907,7 @@ export function AiButlerWorkspace({
                 )}
 
                 {unattachedProposals.length > 0 && (
-                  !compact && rightPanelOpen ? (
+                  showRightWorkbench ? (
                     <div className="lg-bot-ops-link-row" style={{ paddingLeft: 40 }}>
                       <button
                         type="button"
@@ -2023,7 +2067,7 @@ export function AiButlerWorkspace({
       </section>
 
       {/* Right Live Ops Workbench (fills wide screens purposefully) */}
-      {!compact && rightPanelOpen && (
+      {showRightWorkbench && (
         <aside className="lg-bot-ops-panel">
           <div className="lg-bot-ops-head">
             <div className="lg-bot-ops-tabs" role="tablist">
@@ -2553,6 +2597,7 @@ export function AiButlerFloatingLauncher({
     return null;
   });
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number; moved: boolean } | null>(null);
+  const justDraggedRef = useRef(false);
 
   useEffect(() => {
     function handleResize() {
@@ -2576,6 +2621,7 @@ export function AiButlerFloatingLauncher({
     const rect = e.currentTarget.parentElement?.getBoundingClientRect();
     const origX = pos ? pos.x : rect ? rect.left : window.innerWidth - 196;
     const origY = pos ? pos.y : rect ? rect.top : window.innerHeight - 66;
+    justDraggedRef.current = false;
     dragRef.current = { startX: e.clientX, startY: e.clientY, origX, origY, moved: false };
 
     const onMove = (ev: PointerEvent) => {
@@ -2597,6 +2643,10 @@ export function AiButlerFloatingLauncher({
       const d = dragRef.current;
       dragRef.current = null;
       if (d?.moved) {
+        justDraggedRef.current = true;
+        window.setTimeout(() => {
+          justDraggedRef.current = false;
+        }, 0);
         setPos((latest) => {
           if (latest) {
             try {
@@ -2657,7 +2707,10 @@ export function AiButlerFloatingLauncher({
         title={text(language, "点击打开 AI 管家 · 按住可拖动位置", "Click to open · Drag to reposition")}
         onPointerDown={handlePointerDown}
         onClick={() => {
-          if (dragRef.current?.moved) return;
+          if (justDraggedRef.current) {
+            justDraggedRef.current = false;
+            return;
+          }
           onOpen();
         }}
       >

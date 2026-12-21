@@ -2705,6 +2705,9 @@ button:disabled {
     height: 76vh;
     min-height: 540px;
   }
+  .lg-bot-workspace.sidebar-collapsed:not(.compact) {
+    grid-template-rows: minmax(0, 1fr);
+  }
   .lg-bot-sidebar {
     max-height: 220px;
     border-right: none !important;

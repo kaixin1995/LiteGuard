@@ -140,6 +140,7 @@ export function AiIntelView({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [livePendingCount, setLivePendingCount] = useState(pendingProposalsCount);
+  const [localRefreshTick, setLocalRefreshTick] = useState(0);
 
   const [nodes, setNodes] = useState<V2NodeRow[]>([]);
   const [internalNode, setInternalNode] = useState(selectedNodeId ?? "");
@@ -198,9 +199,10 @@ export function AiIntelView({
         isAdmin ? fetchAiProvidersV2().catch(() => ({ items: [] as V2AiProvider[] })) : Promise.resolve({ items: [] as V2AiProvider[] }),
       ]);
       setNodes(nodeRes.items || []);
-      setAnalyses(analysisRes.items || []);
-      if (analysisRes.items?.length && !latestAnalysis) {
-        setLatestAnalysis(analysisRes.items[0]);
+      const nextAnalyses = analysisRes.items || [];
+      setAnalyses(nextAnalyses);
+      if (nextAnalyses.length) {
+        setLatestAnalysis((prev) => prev ?? nextAnalyses[0]);
       }
       setIntelSummary(intelSum);
       const nextFeeds = feedRes.items || [];
@@ -209,29 +211,32 @@ export function AiIntelView({
       setMeshSummary(meshRes);
       const nextProviders = provRes.items || [];
       setProviders(nextProviders);
-      if (!nextProviders.length) {
-        if (selectedProviderId !== "offline-rule-engine") setSelectedProviderId("offline-rule-engine");
+      if (!isAdmin) {
+        setSelectedProviderId("");
+      } else if (!nextProviders.length) {
+        setSelectedProviderId("offline-rule-engine");
       } else {
-        const curExists =
-          selectedProviderId === "offline-rule-engine" ||
-          nextProviders.some((p) => p.id === selectedProviderId && p.enabled);
-        if (!selectedProviderId || !curExists) {
+        setSelectedProviderId((prev) => {
+          const curExists =
+            prev === "offline-rule-engine" ||
+            nextProviders.some((p) => p.id === prev && p.enabled);
+          if (prev && curExists) return prev;
           const def =
             nextProviders.find((p) => p.is_default && p.enabled) ||
             nextProviders.find((p) => p.enabled);
-          setSelectedProviderId(def ? def.id : "offline-rule-engine");
-        }
+          return def ? def.id : "offline-rule-engine";
+        });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [isAdmin, latestAnalysis, selectedProviderId]);
+  }, [isAdmin]);
 
   useEffect(() => {
     void loadAll();
-  }, [refreshTick, isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [loadAll, refreshTick]);
 
   async function runCopilotAsk(presetQuestion?: string) {
     const q = (presetQuestion ?? copilotQuestion).trim();
@@ -463,7 +468,7 @@ export function AiIntelView({
     setNotice("");
     try {
       const res = await refreshIntelAiKbV2({
-        provider_id: selectedProviderId && selectedProviderId !== "offline-rule-engine" ? selectedProviderId : undefined,
+        provider_id: selectedProviderId || undefined,
       });
       setIntelAiResult(res);
       setNotice(
@@ -488,7 +493,7 @@ export function AiIntelView({
     try {
       const res = await runMeshAiAuditV2({
         node_id: selectedNode || undefined,
-        provider_id: selectedProviderId && selectedProviderId !== "offline-rule-engine" ? selectedProviderId : undefined,
+        provider_id: selectedProviderId || undefined,
       });
       setMeshAiResult(res);
       setNotice(
@@ -507,6 +512,9 @@ export function AiIntelView({
     }
   }
 
+  const activeNodes = nodes.filter(
+    (n) => (n.meta_status !== "archived" && n.meta_status !== "revoked") || n.node_id === selectedNode,
+  );
   const kbCount = intelSummary?.kb_entries?.length ?? 0;
   const meshFindingsCount = meshSummary?.mesh_findings?.length ?? 0;
   const antiLockoutNodes = meshSummary?.anti_lockout_nodes ?? [];
@@ -577,7 +585,7 @@ export function AiIntelView({
             onChange={(e) => setSelectedNode(e.target.value)}
           >
             <option value="">{text(language, "全部服务器", "All Servers")}</option>
-            {nodes.map((n) => (
+            {activeNodes.map((n) => (
               <option key={n.node_id} value={n.node_id}>
                 {n.node_name}
               </option>
@@ -621,7 +629,10 @@ export function AiIntelView({
           <button
             type="button"
             className="lg-bot-icon-btn"
-            onClick={() => void loadAll()}
+            onClick={() => {
+              setLocalRefreshTick((n) => n + 1);
+              void loadAll();
+            }}
             disabled={loading}
             title={text(language, "刷新数据", "Refresh")}
           >
@@ -664,6 +675,7 @@ export function AiIntelView({
           defaultNodeId={selectedNode}
           providerId={selectedProviderId}
           hideScopeSelect
+          refreshTick={refreshTick + localRefreshTick}
           onNodeScopeChange={setSelectedNode}
           onPendingCountChange={setLivePendingCount}
           onDataChanged={() => {
