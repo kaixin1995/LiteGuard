@@ -2734,9 +2734,11 @@ fn summarize_pi_tool_call(name: &str, args: &Value, output_str: &str) -> (String
         .to_string();
     let summary = match name {
         "inspect_pending_events" => {
-            let n = parsed["total_pending_groups"]
+            let n = parsed["count_total_pending_groups"]
                 .as_u64()
+                .or_else(|| parsed["total_pending_groups"].as_u64())
                 .or_else(|| parsed["pending_groups"].as_array().map(|a| a.len() as u64))
+                .or_else(|| extract_json_u64_fallback(output_str, "count_total_pending_groups"))
                 .or_else(|| extract_json_u64_fallback(output_str, "total_pending_groups"))
                 .unwrap_or(0);
             format!("查证待处理告警分组（共 {n} 组）")
@@ -3610,9 +3612,65 @@ pub(super) async fn execute_readonly_security_tool(
         }
         "inspect_pending_events" => {
             let nid = args["node_id"].as_str().map(str::trim).unwrap_or("");
-            let limit = args["limit"].as_u64().unwrap_or(35).clamp(1, 60) as i64;
-            let mut items = Vec::new();
-            let mut seen_keys = std::collections::BTreeSet::<(String, String, String)>::new();
+            let limit = args["limit"].as_u64().unwrap_or(60).clamp(1, 100) as i64;
+            struct PendingRuleBucket {
+                node_id: String,
+                node_name: String,
+                rule_id: String,
+                severity: String,
+                title: String,
+                state: String,
+                last_seen: String,
+                sample_event_id: String,
+                sample_evidence: String,
+                total_events: i64,
+                subjects: Vec<String>,
+            }
+            let mut buckets: std::collections::BTreeMap<(String, String), PendingRuleBucket> =
+                std::collections::BTreeMap::new();
+            let mut seen_subjects = std::collections::BTreeSet::<(String, String, String)>::new();
+
+            let mut add_row = |node_id: String,
+                               node_name: String,
+                               rule_id: String,
+                               severity: String,
+                               subject: String,
+                               state: String,
+                               cnt: i64,
+                               last_seen: String,
+                               title: String,
+                               sample_id: String,
+                               ev_raw: String| {
+                if !node_allowed_in_scope(allowed_slice, &node_id) {
+                    return;
+                }
+                let sub_key = (node_id.clone(), rule_id.clone(), subject.clone());
+                if !seen_subjects.insert(sub_key) {
+                    return;
+                }
+                let bkey = (node_id.clone(), rule_id.clone());
+                let entry = buckets.entry(bkey).or_insert_with(|| PendingRuleBucket {
+                    node_id,
+                    node_name,
+                    rule_id,
+                    severity,
+                    title: truncate_str(&title, 54),
+                    state,
+                    last_seen: last_seen.clone(),
+                    sample_event_id: sample_id,
+                    sample_evidence: truncate_str(&ev_raw, 90),
+                    total_events: 0,
+                    subjects: Vec::new(),
+                });
+                entry.total_events += cnt;
+                if last_seen > entry.last_seen {
+                    entry.last_seen = last_seen;
+                }
+                if entry.subjects.len() < 30 {
+                    entry.subjects.push(subject);
+                }
+            };
+
             let finding_sql = if nid.is_empty() {
                 "SELECT f.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, f.node_id), f.rule_id, f.severity, f.subject, COUNT(*) as cnt, MAX(f.timestamp) as last_ts, MAX(f.title), MAX(f.id), COALESCE(MAX(r.state), 'needs_review'), MAX(f.evidence_json)
                  FROM findings f
@@ -3649,42 +3707,29 @@ pub(super) async fn execute_readonly_security_tool(
             };
             if let Ok(mut stmt) = conn.prepare(finding_sql) {
                 let mapper = |r: &rusqlite::Row<'_>| {
-                    let node_id: String = r.get(0)?;
-                    let rule_id: String = r.get(2)?;
-                    let subject: String = r.get(4)?;
-                    let ev_raw: String = r.get::<_, String>(10).unwrap_or_default();
                     Ok((
-                        (node_id.clone(), rule_id.clone(), subject.clone()),
-                        json!({
-                            "node_id": node_id,
-                            "node_name": r.get::<_, String>(1)?,
-                            "rule_id": rule_id,
-                            "severity": r.get::<_, String>(3)?,
-                            "subject": subject,
-                            "state": r.get::<_, String>(9)?,
-                            "count": r.get::<_, i64>(5)?,
-                            "last_seen": r.get::<_, String>(6)?,
-                            "title": truncate_str(&r.get::<_, String>(7)?, 64),
-                            "sample_event_id": r.get::<_, String>(8)?,
-                            "evidence": truncate_str(&ev_raw, 120),
-                        }),
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10).unwrap_or_default(),
                     ))
-                };
-                let mut collect = |pair: ((String, String, String), Value)| {
-                    if node_allowed_in_scope(allowed_slice, &pair.0 .0) {
-                        seen_keys.insert(pair.0);
-                        items.push(pair.1);
-                    }
                 };
                 if nid.is_empty() {
                     if let Ok(rows) = stmt.query_map(params![limit], mapper) {
-                        for pair in rows.flatten() {
-                            collect(pair);
+                        for (a, b, c, d, e, f, g, h, i, j, k) in rows.flatten() {
+                            add_row(a, b, c, d, e, j, f, g, h, i, k);
                         }
                     }
                 } else if let Ok(rows) = stmt.query_map(params![nid, limit], mapper) {
-                    for pair in rows.flatten() {
-                        collect(pair);
+                    for (a, b, c, d, e, f, g, h, i, j, k) in rows.flatten() {
+                        add_row(a, b, c, d, e, j, f, g, h, i, k);
                     }
                 }
             }
@@ -3724,48 +3769,67 @@ pub(super) async fn execute_readonly_security_tool(
             };
             if let Ok(mut stmt) = conn.prepare(drift_sql) {
                 let mapper = |r: &rusqlite::Row<'_>| {
-                    let node_id: String = r.get(0)?;
                     let rule: String = r.get(2)?;
-                    let subject: String = r.get(4)?;
-                    let ev_raw: String = r.get::<_, String>(9).unwrap_or_default();
                     Ok((
-                        (node_id.clone(), rule.clone(), subject.clone()),
-                        json!({
-                            "event_type": "baseline_drift",
-                            "node_id": node_id,
-                            "node_name": r.get::<_, String>(1)?,
-                            "rule_id": rule,
-                            "severity": r.get::<_, String>(3)?,
-                            "subject": subject,
-                            "state": r.get::<_, String>(8)?,
-                            "count": r.get::<_, i64>(5)?,
-                            "last_seen": r.get::<_, String>(6)?,
-                            "title": format!("基线变更 ({})", rule),
-                            "sample_event_id": r.get::<_, String>(7)?,
-                            "evidence": truncate_str(&ev_raw, 120),
-                        }),
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        rule.clone(),
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                        format!("基线变更 ({rule})"),
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9).unwrap_or_default(),
                     ))
-                };
-                let mut collect = |pair: ((String, String, String), Value)| {
-                    if node_allowed_in_scope(allowed_slice, &pair.0 .0) && !seen_keys.contains(&pair.0) {
-                        seen_keys.insert(pair.0);
-                        items.push(pair.1);
-                    }
                 };
                 if nid.is_empty() {
                     if let Ok(rows) = stmt.query_map(params![limit], mapper) {
-                        for pair in rows.flatten() {
-                            collect(pair);
+                        for (a, b, c, d, e, f, g, h, i, j, k) in rows.flatten() {
+                            add_row(a, b, c, d, e, j, f, g, h, i, k);
                         }
                     }
                 } else if let Ok(rows) = stmt.query_map(params![nid, limit], mapper) {
-                    for pair in rows.flatten() {
-                        collect(pair);
+                    for (a, b, c, d, e, f, g, h, i, j, k) in rows.flatten() {
+                        add_row(a, b, c, d, e, j, f, g, h, i, k);
                     }
                 }
             }
+            let total_subject_groups = seen_subjects.len();
+            let mut grouped_list: Vec<PendingRuleBucket> = buckets.into_values().collect();
+            let sev_rank = |s: &str| match s {
+                "critical" => 1,
+                "high" => 2,
+                "medium" => 3,
+                _ => 4,
+            };
+            grouped_list.sort_by(|a, b| {
+                sev_rank(&a.severity)
+                    .cmp(&sev_rank(&b.severity))
+                    .then_with(|| b.last_seen.cmp(&a.last_seen))
+            });
+            let items: Vec<Value> = grouped_list
+                .into_iter()
+                .map(|g| {
+                    json!({
+                        "node_id": g.node_id,
+                        "node_name": g.node_name,
+                        "rule_id": g.rule_id,
+                        "severity": g.severity,
+                        "state": g.state,
+                        "title": g.title,
+                        "count": g.total_events,
+                        "last_seen": g.last_seen,
+                        "subjects": g.subjects,
+                        "sample_event_id": g.sample_event_id,
+                        "evidence": g.sample_evidence,
+                    })
+                })
+                .collect();
             json!({
-                "total_pending_groups": items.len(),
+                "count_total_pending_groups": total_subject_groups,
+                "total_pending_groups": total_subject_groups,
                 "pending_groups": items,
             })
         }
