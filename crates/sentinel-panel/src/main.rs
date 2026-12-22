@@ -995,6 +995,15 @@ fn build_router(
                 .patch(v2_api::node_v2_update)
                 .layer(DefaultBodyLimit::max(write_body_limit)),
         )
+        .route("/api/v2/nodes/:id/processes", get(report_v2::node_processes_v2))
+        .route(
+            "/api/v2/nodes/:id/processes/refresh",
+            post(report_v2::node_processes_refresh_v2).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/nodes/:id/processes/kill",
+            post(report_v2::node_process_kill_v2).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
         .route(
             "/api/v2/groups",
             get(v2_api::groups_v2_list)

@@ -431,6 +431,9 @@ pub async fn run_scan(config: SentinelConfig, options: ScanOptions) -> SentinelR
             );
             crate::sca::save_latest_sca_checks(store, &sca_checks)?;
             crate::panel::save_latest_live_network(store, &config, &detection_events)?;
+            if let Err(err) = crate::live_processes::save_latest_live_processes(store) {
+                warn!(error = %err, "failed saving live process snapshot");
+            }
             if let Err(err) = crate::forensics::capture_forensic_snapshot(
                 &config,
                 &findings,

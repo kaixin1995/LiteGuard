@@ -162,6 +162,13 @@ function formatCommandSummary(commandType: string, args: Record<string, unknown>
     );
   }
   if (commandType === "remediate_risk") {
+    if (String(a.action || "") === "terminate_process") {
+      return text(
+        language,
+        `安全结束进程 PID ${String(a.pid || "-")}${a.expected_name ? ` (${String(a.expected_name)})` : ""} [${String(a.signal || "TERM")}]`,
+        `Terminate PID ${String(a.pid || "-")}${a.expected_name ? ` (${String(a.expected_name)})` : ""} [${String(a.signal || "TERM")}]`,
+      );
+    }
     return text(
       language,
       `安全加固修复：${String(a.action || "-")}`,

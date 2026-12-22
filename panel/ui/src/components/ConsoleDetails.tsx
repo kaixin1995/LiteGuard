@@ -1,17 +1,21 @@
 "use client";
 
 import {
+  Activity,
   ArchiveRestore,
   ArrowLeft,
   ArrowUpCircle,
   Bot,
   Cpu,
   Database,
+  HardDrive,
   Info,
   Lock,
+  MemoryStick,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Terminal,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -26,13 +30,16 @@ import {
   eventStatusLabel,
   text,
 } from "@/components/ConsoleCommon";
+import { NodeProcessesPanel } from "@/components/NodeProcessesPanel";
 import { LiveNetworkPanel, RecommendedActionsCard } from "@/components/SecurityActions";
 import {
   analyzeEventAiV2,
   fetchAiAnalysesV2,
   fetchEventDetailV2,
   fetchNodeDetailV2,
+  fetchNodeProcessesV2,
   humanCorrectKnowledgeV2,
+  refreshNodeProcessesV2,
   restoreQuarantineFileV2,
   revokeNodeV2,
   rotateNodeKeyV2,
@@ -60,6 +67,7 @@ import type {
   V2EventState,
   V2NodeDetail,
   V2NodeGroup,
+  V2NodeProcessesResponse,
   V2RotatedKeyResult,
 } from "@/types";
 
@@ -768,6 +776,9 @@ export function NodeDetailPanel({
 }) {
   const [tab, setTab] = useState<NodeTabId>("summary");
   const [detail, setDetail] = useState<V2NodeDetail | null>(null);
+  const [procSnap, setProcSnap] = useState<V2NodeProcessesResponse | null>(null);
+  const [probingLive, setProbingLive] = useState(false);
+  const [liveNotice, setLiveNotice] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -779,30 +790,72 @@ export function NodeDetailPanel({
 
   useEffect(() => {
     setDetail(null);
+    setProcSnap(null);
     setRotatedKey(null);
     setKeyNotice("");
+    setLiveNotice("");
     setError("");
     setTab("summary");
   }, [nodeId]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError("");
     try {
-      const data = await fetchNodeDetailV2(nodeId);
+      const [data, procs] = await Promise.all([
+        fetchNodeDetailV2(nodeId),
+        fetchNodeProcessesV2(nodeId, { limit: 150 }).catch(() => null),
+      ]);
       setDetail(data);
-      setDisplayName(data.node.node_name || "");
-      setGroupId(data.node.group_id || "");
+      if (procs) setProcSnap(procs);
+      if (!silent) {
+        setDisplayName(data.node.node_name || "");
+        setGroupId(data.node.group_id || "");
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!silent) setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
   }, [nodeId]);
 
   useEffect(() => {
-    void load();
+    void load(false);
   }, [load, refreshTick]);
+
+  // Silent partial refresh of host resources every 15 seconds while viewing overview
+  useEffect(() => {
+    if (tab !== "summary") return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void load(true);
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [tab, load]);
+
+  async function triggerLiveResourceProbe() {
+    if (probingLive) return;
+    setProbingLive(true);
+    setError("");
+    setLiveNotice("");
+    try {
+      const fresh = await refreshNodeProcessesV2(nodeId);
+      setProcSnap(fresh);
+      setLiveNotice(
+        text(
+          language,
+          `已完成实机实时采样（当前进程 ${fresh.summary?.total_count ?? fresh.items.length} 个）。`,
+          `Live host telemetry sampled (${fresh.summary?.total_count ?? fresh.items.length} processes).`,
+        ),
+      );
+      await load(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbingLive(false);
+    }
+  }
 
   async function saveMeta(event: React.FormEvent) {
     event.preventDefault();
@@ -879,14 +932,15 @@ export function NodeDetailPanel({
     }
   }
 
+  const procCount = procSnap?.summary?.total_count ?? procSnap?.items?.length ?? 0;
   const tabs: Array<{ id: NodeTabId; label: string }> = [
-    { id: "summary", label: text(language, "总览", "Overview") },
+    { id: "summary", label: text(language, "总览与资源", "Overview & Resources") },
+    { id: "processes", label: procCount > 0 ? text(language, `进程 (${procCount})`, `Processes (${procCount})`) : text(language, "进程", "Processes") },
     { id: "live_network", label: text(language, "实时连接", "Live Network") },
     { id: "ssh", label: "SSH" },
     { id: "accounts", label: text(language, "账号", "Accounts") },
     { id: "files", label: text(language, "文件", "Files") },
     { id: "persistence", label: text(language, "持久化", "Persistence") },
-    { id: "processes", label: text(language, "进程", "Processes") },
     { id: "network", label: text(language, "网络", "Network") },
     { id: "bans", label: text(language, "封禁", "Bans") },
     { id: "checks", label: text(language, "安全检查", "Checks") },
@@ -895,6 +949,7 @@ export function NodeDetailPanel({
   ];
 
   const isAdmin = currentUser?.role === "admin";
+  const canProbeLive = currentUser?.role === "admin" || currentUser?.role === "operator";
   const upgrade = useAgentUpgradeDispatcher(language, async () => {
     await load();
     await onUpdated();
@@ -964,96 +1019,359 @@ export function NodeDetailPanel({
             ))}
           </div>
 
-          {tab === "summary" && (
-            <div className="lg-grid-equal">
-              <div className="lg-card">
-                <div className="lg-card-head">
-                  <h3>{detail.node.node_name}</h3>
-                  <span className="mono" style={{ fontSize: 12 }}>{detail.node.privacy_mode}</span>
-                </div>
-                <div className="lg-card-body" style={{ fontSize: 13 }}>
-                  <div><strong>CPU：</strong>{detail.node.metrics?.cpu_percent ?? "-"}% ({detail.node.metrics?.cpu_cores ?? "-"} cores)</div>
-                  <div><strong>{text(language, "内存：", "Memory: ")}</strong>{detail.node.metrics?.memory_used_percent ?? "-"}% ({bytes(detail.node.metrics?.memory_used_bytes)} / {bytes(detail.node.metrics?.memory_total_bytes)})</div>
-                  <div><strong>Agent RSS：</strong>{bytes(detail.node.metrics?.agent_rss_bytes)}</div>
-                  <div><strong>{text(language, "时钟偏差：", "Clock Skew: ")}</strong><span className="mono">{detail.node.clock_skew_seconds}s</span></div>
-                  <div><strong>{text(language, "运行架构：", "Arch: ")}</strong><span className="mono">{detail.node.arch || "-"}</span></div>
-                  <div><strong>{text(language, "二进制校验和：", "Binary SHA-256: ")}</strong><span className="mono">{detail.node.binary_sha256 ? `${detail.node.binary_sha256.slice(0, 16)}…` : "-"}</span></div>
-                  <div>
-                    <strong>{text(language, "主动防御等级：", "Defense Level: ")}</strong>
-                    <span className="lg-badge unknown" style={{ marginRight: 6 }}>
-                      {String(detail.node.capabilities?.defense_level || "L2")}
-                    </span>
-                    <span style={{ color: "var(--lg-muted)", fontSize: 12 }}>
-                      {text(language, "资源档位：", "Profile: ")}
-                      <span className="mono">{String(detail.node.capabilities?.resource_profile || "standard")}</span>
-                      {detail.node.capabilities?.host_killchain_enabled !== undefined && (
-                        <>
-                          {" · "}
-                          {detail.node.capabilities.host_killchain_enabled
-                            ? text(language, "攻击链关联已开启", "Kill-Chain ON")
-                            : text(language, "攻击链关联已关闭", "Kill-Chain OFF")}
-                        </>
-                      )}
-                    </span>
-                  </div>
-                  {Boolean(detail.node.capabilities?.agent_binary_blake3) && (
-                    <div>
-                      <strong>{text(language, "Agent 自校验 BLAKE3：", "Agent Self-Check BLAKE3: ")}</strong>
-                      <span className="mono">{`${String(detail.node.capabilities.agent_binary_blake3).slice(0, 20)}…`}</span>
-                    </div>
-                  )}
-                  <div><strong>{text(language, "远程自升级状态：", "Remote Upgrade Ready: ")}</strong>{detail.node.self_upgrade_writable ? text(language, "目录可写（支持面板一键升级）", "Writable (one-click supported)") : text(language, "受系统只读保护（终端可执行 sudo vps-sentinel upgrade）", "Read-only sandbox (run sudo vps-sentinel upgrade once)")}</div>
-                  <div><strong>{text(language, "已启用检测模块：", "Enabled Modules: ")}</strong>{detail.node.enabled_features.join(", ") || "-"}</div>
-                </div>
-              </div>
+          {tab === "summary" && (() => {
+            const m = { ...(detail.node.metrics || {}), ...(procSnap?.metrics || {}) };
+            const cpuPct = typeof m.cpu_percent === "number" ? m.cpu_percent : null;
+            const memPct = typeof m.memory_used_percent === "number" ? m.memory_used_percent : null;
+            const swapTotal = typeof m.swap_total_bytes === "number" ? m.swap_total_bytes : 0;
+            const swapUsed = typeof m.swap_used_bytes === "number" ? m.swap_used_bytes : 0;
+            const swapPct = swapTotal > 0 ? Math.round((swapUsed / swapTotal) * 1000) / 10 : 0;
+            const diskPct = typeof m.disk_used_percent === "number" ? m.disk_used_percent : null;
+            const rxRate = m.network_rx_rate_bps ?? m.network_rx_bytes_per_second ?? m.rx_bytes_per_second;
+            const txRate = m.network_tx_rate_bps ?? m.network_tx_bytes_per_second ?? m.tx_bytes_per_second;
+            const rxTotal = m.network_rx_bytes ?? m.rx_bytes;
+            const txTotal = m.network_tx_bytes ?? m.tx_bytes;
+            const agentRssBytes =
+              typeof m.agent_rss_bytes === "number" && m.agent_rss_bytes > 0
+                ? m.agent_rss_bytes
+                : typeof m.agent_rss_kb === "number" && m.agent_rss_kb > 0
+                  ? m.agent_rss_kb * 1024
+                  : undefined;
+            const uptimeSec = typeof m.uptime_seconds === "number" ? m.uptime_seconds : 0;
+            const uptimeLabel = uptimeSec > 0
+              ? `${Math.floor(uptimeSec / 86400)}${text(language, "天", "d")} ${Math.floor((uptimeSec % 86400) / 3600)}${text(language, "时", "h")}`
+              : "-";
+            const osLabel =
+              m.os_pretty_name ||
+              (typeof detail.node.os_info?.os_pretty_name === "string" && detail.node.os_info.os_pretty_name) ||
+              `${String(detail.node.os_info?.os || "Linux")} ${detail.node.arch || ""}`.trim();
+            const meterColor = (p: number | null) =>
+              p === null ? "#64748b" : p >= 85 ? "#ef4444" : p >= 70 ? "#f59e0b" : "#2563eb";
+            const fmtRate = (v?: number) =>
+              typeof v === "number" && Number.isFinite(v) ? `${bytes(v)}/s` : "-";
+            const topCpuProcs = [...(procSnap?.items ?? [])]
+              .sort((a, b) => b.cpu_percent - a.cpu_percent || b.rss_bytes - a.rss_bytes)
+              .slice(0, 5);
+            const topMemProcs = [...(procSnap?.items ?? [])]
+              .sort((a, b) => b.rss_bytes - a.rss_bytes || b.cpu_percent - a.cpu_percent)
+              .slice(0, 5);
 
-              {isAdmin && (
-                <form className="lg-card" onSubmit={saveMeta}>
-                  <div className="lg-card-head">
-                    <h3>{text(language, "节点分组与显示名称", "Node Group & Label")}</h3>
-                    <button className="lg-btn sm" type="button" disabled={savingMeta} onClick={() => void toggleArchive()}>
-                      {detail.node.meta_status === "archived"
-                        ? text(language, "取消归档", "Unarchive")
-                        : text(language, "归档节点", "Archive Node")}
+            return (
+              <div style={{ display: "grid", gap: 14 }}>
+                {liveNotice && (
+                  <div className="lg-ai-status-bar success">
+                    <ShieldCheck size={14} />
+                    <span style={{ flex: 1 }}>{liveNotice}</span>
+                    <button type="button" className="lg-bot-icon-btn" onClick={() => setLiveNotice("")} aria-label="dismiss">
+                      <X size={13} />
                     </button>
                   </div>
-                  <div className="lg-card-body">
-                    <input
-                      className="lg-input"
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
-                      placeholder={text(language, "显示名称", "Display name")}
-                    />
-                    <select className="lg-select" value={groupId} onChange={(e) => setGroupId(e.target.value)}>
-                      <option value="">{text(language, "默认未分组", "No group")}</option>
-                      {groups.map((g) => (
-                        <option key={g.id} value={g.id}>{g.name}</option>
-                      ))}
-                    </select>
-                    <button className="lg-btn primary" type="submit" disabled={savingMeta}>
-                      {translate(language, "saveBtn")}
-                    </button>
-                    <div style={{ borderTop: "1px solid var(--lg-line)", paddingTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button className="lg-btn sm" type="button" disabled={keyBusy} onClick={() => void handleRotateKey()}>
-                        {text(language, "轮换节点密钥", "Rotate Node Key")}
-                      </button>
-                      <button className="lg-btn sm danger" type="button" disabled={keyBusy} onClick={() => void handleRevokeNode()}>
-                        {text(language, "撤销节点认证", "Revoke Node")}
+                )}
+
+                {/* Real-time Resource Monitor Card */}
+                <div className="lg-card">
+                  <div className="lg-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <Cpu size={16} style={{ color: "var(--lg-accent)" }} />
+                      <h3>{text(language, "服务器实时资源态势", "Live Host Resources")}</h3>
+                      <span className="mono" style={{ fontSize: 12, color: "var(--lg-muted)" }}>{osLabel}</span>
+                    </div>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      {canProbeLive && detail.node.remote_control_enabled && (
+                        <button
+                          type="button"
+                          className="lg-btn sm primary"
+                          disabled={probingLive || detail.node.status === "offline"}
+                          onClick={() => void triggerLiveResourceProbe()}
+                        >
+                          <Activity size={13} className={probingLive ? "lg-spin" : undefined} />
+                          {probingLive
+                            ? text(language, "实时采集中…", "Sampling…")
+                            : text(language, "立即实时采集", "Live Sample")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="lg-btn sm"
+                        onClick={() => setTab("processes")}
+                      >
+                        <Terminal size={13} />
+                        {text(language, "进程管理与结束", "Manage Processes")}
                       </button>
                     </div>
-                    {keyNotice && <div className="lg-notice">{keyNotice}</div>}
-                    {rotatedKey && (
-                      <div className="lg-notice warn" style={{ display: "grid", gap: 4 }}>
-                        <strong>{text(language, "新密钥仅显示一次，请妥善更新节点凭据：", "New secret (shown once):")}</strong>
-                        <div className="mono" style={{ fontSize: 12 }}>key_id: {rotatedKey.key_id}</div>
-                        <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>node_secret: {rotatedKey.node_secret}</div>
-                        <small>{text(language, "旧密钥过渡期截止：", "Previous key valid until: ")}<span className="mono">{formatTime(rotatedKey.previous_valid_until, language)}</span></small>
+                  </div>
+                  <div className="lg-card-body" style={{ display: "grid", gap: 12 }}>
+                    <div className="lg-node-res-grid">
+                      <div className="lg-node-res-card">
+                        <div className="lg-node-res-head">
+                          <span><Cpu size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />CPU</span>
+                          <span className="mono">{m.cpu_cores ? `${m.cpu_cores} ${text(language, "核", "cores")}` : "-"}</span>
+                        </div>
+                        <div className="lg-node-res-val mono">
+                          <span>{cpuPct === null ? "-" : `${cpuPct.toFixed(1)}%`}</span>
+                          <small style={{ fontSize: 11.5, fontWeight: 500, color: "var(--lg-muted)" }}>
+                            {typeof m.load1 === "number"
+                              ? `${text(language, "负载", "Load")} ${m.load1.toFixed(2)} / ${Number(m.load5 ?? 0).toFixed(2)} / ${Number(m.load15 ?? 0).toFixed(2)}`
+                              : ""}
+                          </small>
+                        </div>
+                        <div className="lg-node-res-track">
+                          <div
+                            className="lg-node-res-fill"
+                            style={{ width: `${Math.min(100, Math.max(0, cpuPct ?? 0))}%`, background: meterColor(cpuPct) }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="lg-node-res-card">
+                        <div className="lg-node-res-head">
+                          <span><MemoryStick size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />{text(language, "内存 (RAM)", "Memory (RAM)")}</span>
+                          <span className="mono">{m.memory_total_bytes ? bytes(m.memory_total_bytes) : "-"}</span>
+                        </div>
+                        <div className="lg-node-res-val mono">
+                          <span>{memPct === null ? "-" : `${memPct.toFixed(1)}%`}</span>
+                          <small style={{ fontSize: 11.5, fontWeight: 500, color: "var(--lg-muted)" }}>
+                            {m.memory_total_bytes ? `${bytes(m.memory_used_bytes)} / ${bytes(m.memory_total_bytes)}` : "-"}
+                          </small>
+                        </div>
+                        <div className="lg-node-res-track">
+                          <div
+                            className="lg-node-res-fill"
+                            style={{ width: `${Math.min(100, Math.max(0, memPct ?? 0))}%`, background: meterColor(memPct) }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="lg-node-res-card">
+                        <div className="lg-node-res-head">
+                          <span><HardDrive size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />{text(language, "磁盘 (根目录)", "Disk (Root)")}</span>
+                          <span className="mono">{m.disk_total_bytes ? bytes(m.disk_total_bytes) : "-"}</span>
+                        </div>
+                        <div className="lg-node-res-val mono">
+                          <span>{diskPct === null ? "-" : `${diskPct.toFixed(1)}%`}</span>
+                          <small style={{ fontSize: 11.5, fontWeight: 500, color: "var(--lg-muted)" }}>
+                            {m.disk_total_bytes ? `${bytes(m.disk_used_bytes)} / ${bytes(m.disk_total_bytes)}` : "-"}
+                          </small>
+                        </div>
+                        <div className="lg-node-res-track">
+                          <div
+                            className="lg-node-res-fill"
+                            style={{ width: `${Math.min(100, Math.max(0, diskPct ?? 0))}%`, background: meterColor(diskPct) }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="lg-node-res-card">
+                        <div className="lg-node-res-head">
+                          <span>Swap</span>
+                          <span className="mono">{swapTotal > 0 ? bytes(swapTotal) : text(language, "未启用", "Off")}</span>
+                        </div>
+                        <div className="lg-node-res-val mono">
+                          <span>{swapTotal > 0 ? `${swapPct.toFixed(1)}%` : text(language, "未启用", "Off")}</span>
+                          <small style={{ fontSize: 11.5, fontWeight: 500, color: "var(--lg-muted)" }}>
+                            {swapTotal > 0 ? `${bytes(swapUsed)} / ${bytes(swapTotal)}` : "-"}
+                          </small>
+                        </div>
+                        <div className="lg-node-res-track">
+                          <div
+                            className="lg-node-res-fill"
+                            style={{ width: `${swapTotal > 0 ? Math.min(100, swapPct) : 0}%`, background: meterColor(swapTotal > 0 ? swapPct : 0) }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="lg-node-telemetry-strip mono">
+                      <span>
+                        <strong style={{ color: "#2563eb" }}>↓ {fmtRate(rxRate)}</strong>
+                        {"  "}
+                        <strong style={{ color: "#10b981" }}>↑ {fmtRate(txRate)}</strong>
+                      </span>
+                      <span style={{ color: "var(--lg-muted)" }}>
+                        {text(language, "累计流量", "Traffic")}: ↓{bytes(rxTotal)} ↑{bytes(txTotal)}
+                      </span>
+                      <span>
+                        {text(language, "运行时间", "Uptime")}: <strong>{uptimeLabel}</strong>
+                      </span>
+                      {typeof m.docker_total === "number" && (
+                        <span>
+                          Docker: <strong>{m.docker_running ?? 0}/{m.docker_total}</strong>
+                        </span>
+                      )}
+                      <span>
+                        Agent RSS: <strong>{agentRssBytes ? bytes(agentRssBytes) : "-"}</strong>
+                      </span>
+                      {procCount > 0 && (
+                        <span>
+                          {text(language, "进程", "Procs")}:{" "}
+                          <strong>{procSnap?.summary?.running_count ?? 0}</strong> {text(language, "运行", "run")} /{" "}
+                          <strong>{procCount}</strong>
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Top 5 CPU & Memory Processes Quick Preview */}
+                    {(topCpuProcs.length > 0 || topMemProcs.length > 0) && (
+                      <div className="lg-grid-equal">
+                        <div className="lg-node-res-card">
+                          <div className="lg-node-res-head">
+                            <strong>{text(language, "Top 5 CPU 占用进程", "Top 5 CPU Processes")}</strong>
+                            <button
+                              type="button"
+                              className="lg-btn sm"
+                              style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+                              onClick={() => setTab("processes")}
+                            >
+                              {text(language, "全部 / 结束 →", "All / Kill →")}
+                            </button>
+                          </div>
+                          <div style={{ display: "grid", gap: 6, fontSize: 12 }}>
+                            {topCpuProcs.map((p) => (
+                              <div key={`cpu-${p.pid}`} style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
+                                <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p.cmdline || p.exe}>
+                                  <strong>{p.name}</strong> <small style={{ color: "var(--lg-muted)" }}>#{p.pid} ({p.user})</small>
+                                </span>
+                                <span className="mono" style={{ flexShrink: 0, fontWeight: 600 }}>
+                                  {p.cpu_percent.toFixed(1)}% · {bytes(p.rss_bytes)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="lg-node-res-card">
+                          <div className="lg-node-res-head">
+                            <strong>{text(language, "Top 5 内存占用进程", "Top 5 Memory Processes")}</strong>
+                            <button
+                              type="button"
+                              className="lg-btn sm"
+                              style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+                              onClick={() => setTab("processes")}
+                            >
+                              {text(language, "全部 / 结束 →", "All / Kill →")}
+                            </button>
+                          </div>
+                          <div style={{ display: "grid", gap: 6, fontSize: 12 }}>
+                            {topMemProcs.map((p) => (
+                              <div key={`mem-${p.pid}`} style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
+                                <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p.cmdline || p.exe}>
+                                  <strong>{p.name}</strong> <small style={{ color: "var(--lg-muted)" }}>#{p.pid} ({p.user})</small>
+                                </span>
+                                <span className="mono" style={{ flexShrink: 0, fontWeight: 600 }}>
+                                  {bytes(p.rss_bytes)} ({p.mem_percent.toFixed(1)}%)
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>
-                </form>
-              )}
-            </div>
+                </div>
+
+                {/* Node Identity, Security Profile & Admin Metadata */}
+                <div className="lg-grid-equal">
+                  <div className="lg-card">
+                    <div className="lg-card-head">
+                      <h3>{detail.node.node_name}</h3>
+                      <span className="mono" style={{ fontSize: 12 }}>{detail.node.privacy_mode}</span>
+                    </div>
+                    <div className="lg-card-body" style={{ fontSize: 13 }}>
+                      <div><strong>Agent RSS：</strong>{agentRssBytes ? bytes(agentRssBytes) : "-"}</div>
+                      <div><strong>{text(language, "时钟偏差：", "Clock Skew: ")}</strong><span className="mono">{detail.node.clock_skew_seconds}s</span></div>
+                      <div><strong>{text(language, "运行架构：", "Arch: ")}</strong><span className="mono">{detail.node.arch || "-"}</span></div>
+                      <div><strong>{text(language, "二进制校验和：", "Binary SHA-256: ")}</strong><span className="mono">{detail.node.binary_sha256 ? `${detail.node.binary_sha256.slice(0, 16)}…` : "-"}</span></div>
+                      <div>
+                        <strong>{text(language, "主动防御等级：", "Defense Level: ")}</strong>
+                        <span className="lg-badge unknown" style={{ marginRight: 6 }}>
+                          {String(detail.node.capabilities?.defense_level || "L2")}
+                        </span>
+                        <span style={{ color: "var(--lg-muted)", fontSize: 12 }}>
+                          {text(language, "资源档位：", "Profile: ")}
+                          <span className="mono">{String(detail.node.capabilities?.resource_profile || "standard")}</span>
+                          {detail.node.capabilities?.host_killchain_enabled !== undefined && (
+                            <>
+                              {" · "}
+                              {detail.node.capabilities.host_killchain_enabled
+                                ? text(language, "攻击链关联已开启", "Kill-Chain ON")
+                                : text(language, "攻击链关联已关闭", "Kill-Chain OFF")}
+                            </>
+                          )}
+                        </span>
+                      </div>
+                      {Boolean(detail.node.capabilities?.agent_binary_blake3) && (
+                        <div>
+                          <strong>{text(language, "Agent 自校验 BLAKE3：", "Agent Self-Check BLAKE3: ")}</strong>
+                          <span className="mono">{`${String(detail.node.capabilities.agent_binary_blake3).slice(0, 20)}…`}</span>
+                        </div>
+                      )}
+                      <div><strong>{text(language, "远程自升级状态：", "Remote Upgrade Ready: ")}</strong>{detail.node.self_upgrade_writable ? text(language, "目录可写（支持面板一键升级）", "Writable (one-click supported)") : text(language, "受系统只读保护（终端可执行 sudo vps-sentinel upgrade）", "Read-only sandbox (run sudo vps-sentinel upgrade once)")}</div>
+                      <div><strong>{text(language, "已启用检测模块：", "Enabled Modules: ")}</strong>{detail.node.enabled_features.join(", ") || "-"}</div>
+                    </div>
+                  </div>
+
+                  {isAdmin && (
+                    <form className="lg-card" onSubmit={saveMeta}>
+                      <div className="lg-card-head">
+                        <h3>{text(language, "节点分组与显示名称", "Node Group & Label")}</h3>
+                        <button className="lg-btn sm" type="button" disabled={savingMeta} onClick={() => void toggleArchive()}>
+                          {detail.node.meta_status === "archived"
+                            ? text(language, "取消归档", "Unarchive")
+                            : text(language, "归档节点", "Archive Node")}
+                        </button>
+                      </div>
+                      <div className="lg-card-body">
+                        <input
+                          className="lg-input"
+                          value={displayName}
+                          onChange={(e) => setDisplayName(e.target.value)}
+                          placeholder={text(language, "显示名称", "Display name")}
+                        />
+                        <select className="lg-select" value={groupId} onChange={(e) => setGroupId(e.target.value)}>
+                          <option value="">{text(language, "默认未分组", "No group")}</option>
+                          {groups.map((g) => (
+                            <option key={g.id} value={g.id}>{g.name}</option>
+                          ))}
+                        </select>
+                        <button className="lg-btn primary" type="submit" disabled={savingMeta}>
+                          {translate(language, "saveBtn")}
+                        </button>
+                        <div style={{ borderTop: "1px solid var(--lg-line)", paddingTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          <button className="lg-btn sm" type="button" disabled={keyBusy} onClick={() => void handleRotateKey()}>
+                            {text(language, "轮换节点密钥", "Rotate Node Key")}
+                          </button>
+                          <button className="lg-btn sm danger" type="button" disabled={keyBusy} onClick={() => void handleRevokeNode()}>
+                            {text(language, "撤销节点认证", "Revoke Node")}
+                          </button>
+                        </div>
+                        {keyNotice && <div className="lg-notice">{keyNotice}</div>}
+                        {rotatedKey && (
+                          <div className="lg-notice warn" style={{ display: "grid", gap: 4 }}>
+                            <strong>{text(language, "新密钥仅显示一次，请妥善更新节点凭据：", "New secret (shown once):")}</strong>
+                            <div className="mono" style={{ fontSize: 12 }}>key_id: {rotatedKey.key_id}</div>
+                            <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>node_secret: {rotatedKey.node_secret}</div>
+                            <small>{text(language, "旧密钥过渡期截止：", "Previous key valid until: ")}<span className="mono">{formatTime(rotatedKey.previous_valid_until, language)}</span></small>
+                          </div>
+                        )}
+                      </div>
+                    </form>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {tab === "processes" && (
+            <NodeProcessesPanel
+              nodeId={nodeId}
+              nodeName={detail.node.node_name}
+              language={language}
+              currentUser={currentUser}
+              refreshTick={refreshTick}
+              processEvents={detail.process_events ?? detail.process_network_events ?? []}
+              onSelectEvent={onSelectEvent}
+              onMetricsRefreshed={() => load(true)}
+            />
           )}
 
           {tab === "live_network" && (
@@ -1065,7 +1383,7 @@ export function NodeDetailPanel({
             />
           )}
 
-          {(tab === "ssh" || tab === "accounts" || tab === "files" || tab === "persistence" || tab === "processes" || tab === "network") && (
+          {(tab === "ssh" || tab === "accounts" || tab === "files" || tab === "persistence" || tab === "network") && (
             <div className="lg-card">
               <div className="lg-card-head">
                 <h3>{tabs.find((t) => t.id === tab)?.label}</h3>
@@ -1084,9 +1402,7 @@ export function NodeDetailPanel({
                         ? [...detail.integrity_events, ...detail.baseline_drifts.filter((d) => d.category !== "persistence")]
                         : tab === "persistence"
                           ? [...detail.persistence_events, ...detail.baseline_drifts.filter((d) => d.category === "persistence")]
-                          : tab === "processes"
-                            ? (detail.process_events ?? detail.process_network_events)
-                            : (detail.network_events ?? detail.process_network_events);
+                          : (detail.network_events ?? detail.process_network_events);
                   if (!rows.length) {
                     return <div className="lg-empty">{translate(language, "noData")}</div>;
                   }

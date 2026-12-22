@@ -15,6 +15,7 @@ pub mod fleet;
 pub mod forensics;
 pub mod incident;
 pub mod live_forensics;
+pub mod live_processes;
 pub(crate) mod local_behavior;
 pub mod local_brain;
 pub mod maintenance;

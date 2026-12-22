@@ -76,6 +76,8 @@ pub(super) struct AgentHeartbeatRequest {
     scan: Option<Value>,
     #[serde(default)]
     live_network: Option<Vec<AgentLiveNetworkItem>>,
+    #[serde(default)]
+    live_processes: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1290,6 +1292,30 @@ pub(super) async fn agent_heartbeat(
             }
             if has_listening {
                 exposed_mesh_ports = Some(ports_set);
+            }
+        }
+        if let Some(proc_snap) = payload.live_processes {
+            if let Some(items_arr) = proc_snap.get("items").and_then(Value::as_array) {
+                let capped_items: Vec<Value> = items_arr.iter().take(200).cloned().collect();
+                let summary_val = proc_snap
+                    .get("summary")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "total_count": capped_items.len() }));
+                let summary_json = serde_json::to_string(&summary_val)
+                    .unwrap_or_else(|_| "{}".to_string());
+                let items_json = serde_json::to_string(&capped_items)
+                    .unwrap_or_else(|_| "[]".to_string());
+                if items_json.len() <= 300_000 {
+                    let _ = conn.execute(
+                        "INSERT INTO node_live_processes (node_id, summary_json, items_json, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(node_id) DO UPDATE SET
+                           summary_json = excluded.summary_json,
+                           items_json = excluded.items_json,
+                           updated_at = excluded.updated_at",
+                        params![node_id, summary_json, items_json, now_str],
+                    );
+                }
             }
         }
         let auto_recovered = crate::v2_repo::reconcile_posture_auto_recovery(

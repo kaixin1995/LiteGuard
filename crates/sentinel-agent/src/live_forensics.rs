@@ -32,6 +32,7 @@ pub fn execute_live_forensic_inspection(
         "network_docker" => inspect_network_docker(args),
         "service_auth" => inspect_service_auth(args),
         "tailscale_mesh" => inspect_tailscale_mesh(),
+        "live_processes" => crate::live_processes::inspect_live_processes_forensic(config, args),
         _ => Err(SentinelError::Config(format!(
             "unsupported forensic inspection mode: {mode}"
         ))),

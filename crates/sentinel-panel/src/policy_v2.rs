@@ -1502,7 +1502,7 @@ pub(super) async fn agent_command_result(
             ));
         }
         let detail_limit = if command_type == "inspect_forensics" {
-            24_000
+            262_144
         } else {
             240
         };

@@ -257,6 +257,8 @@ export interface OverviewV2 {
   range: string;
   cards: {
     pending_high: number;
+    pending_total?: number;
+    pending_groups?: number;
     online_nodes: number;
     stale_nodes: number;
     offline_nodes: number;
@@ -1373,4 +1375,49 @@ export interface V2KnowledgeOverview {
   rules: V2KnowledgeRule[];
   feeds: V2KnowledgeRemoteFeed[];
   recent_corrections: V2HumanCorrectionLog[];
+}
+
+export interface V2LiveProcessItem {
+  pid: number;
+  ppid: number;
+  user: string;
+  uid: number;
+  state: string;
+  name: string;
+  cpu_percent: number;
+  mem_percent: number;
+  rss_bytes: number;
+  vsz_bytes: number;
+  threads: number;
+  uptime_seconds: number;
+  start_ticks: number;
+  exe: string;
+  cmdline: string;
+  cwd: string;
+  container: string;
+  protected: boolean;
+  protected_reason?: string;
+}
+
+export interface V2LiveProcessSummary {
+  total_count: number;
+  running_count: number;
+  sleeping_count: number;
+  zombie_count: number;
+  total_cpu_percent: number;
+  total_rss_bytes: number;
+  sampled_at?: string;
+}
+
+export interface V2NodeProcessesResponse {
+  node_id: string;
+  node_name: string;
+  node_online: boolean;
+  remote_control_enabled: boolean;
+  updated_at: string;
+  source: "cached_heartbeat" | "live_probe" | string;
+  metrics?: NodeMetrics | null;
+  summary: V2LiveProcessSummary;
+  items: V2LiveProcessItem[];
+  total: number;
 }

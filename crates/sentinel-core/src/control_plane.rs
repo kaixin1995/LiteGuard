@@ -41,7 +41,73 @@ pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
     "vacuum_agent_db",
     "quarantine_file",
     "restore_quarantined_file",
+    "terminate_process",
 ];
+
+/// Anti-lockout critical process protection shared by Panel validation and Agent execution.
+/// Returns `Some(reason)` if terminating the process could brick the host or lock out SSH/Panel/Agent.
+pub fn is_protected_system_process(
+    pid: u32,
+    ppid: u32,
+    name: &str,
+    exe: &str,
+) -> Option<&'static str> {
+    if pid <= 2 {
+        return Some("系统内核/初始化核心进程（PID <= 2）受保护");
+    }
+    if ppid == 2 {
+        return Some("Linux 内核线程（kthreadd 子进程）不可终止");
+    }
+    let n = name.trim().to_ascii_lowercase();
+    let exe_base = exe
+        .trim()
+        .trim_end_matches(" (deleted)")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    for cand in [n.as_str(), exe_base.as_str()] {
+        if cand.is_empty() {
+            continue;
+        }
+        if matches!(
+            cand,
+            "systemd"
+                | "init"
+                | "kthreadd"
+                | "sshd"
+                | "tailscaled"
+                | "vps-sentinel"
+                | "vps-sentinel-panel"
+                | "liteguard-agent"
+                | "liteguard-panel"
+                | "systemd-journald"
+                | "systemd-udevd"
+                | "systemd-networkd"
+                | "systemd-resolved"
+                | "systemd-logind"
+                | "dbus-daemon"
+                | "dbus-broker"
+                | "networkmanager"
+                | "dhclient"
+                | "dhcpcd"
+                | "dockerd"
+                | "containerd"
+                | "rsyslogd"
+                | "cron"
+                | "crond"
+                | "nft"
+                | "iptables"
+        ) || cand.starts_with("sshd:")
+            || cand.starts_with("vps-sentinel")
+            || cand.starts_with("liteguard-")
+        {
+            return Some("防失联核心系统/SSH/组网/安全守护进程受保护，禁止远程结束");
+        }
+    }
+    None
+}
 
 /// Classify whether a remote command is L2 high-risk (requires recent password/TOTP reauth)
 /// vs L1 low-risk reversible hygiene (can be executed with one-click approval in active admin session).
@@ -822,6 +888,38 @@ pub fn validate_remote_command(
                     );
                 }
             }
+            if action == "terminate_process" {
+                let Some(pid) = args
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|p| *p >= 3 && *p <= 4_194_304)
+                else {
+                    return Err("terminate_process requires valid pid in 3..=4194304".to_string());
+                };
+                let signal = args
+                    .get("signal")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "TERM".to_string());
+                if !matches!(signal.as_str(), "TERM" | "KILL") {
+                    return Err("terminate_process signal must be TERM or KILL".to_string());
+                }
+                if let Some(exp_name) = args
+                    .get("expected_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if exp_name.len() > 96 {
+                        return Err("terminate_process expected_name too long".to_string());
+                    }
+                    if let Some(reason) = is_protected_system_process(pid, 1, exp_name, "") {
+                        return Err(format!("refused terminate_process on '{exp_name}': {reason}"));
+                    }
+                }
+            }
             Ok(())
         }
         "upgrade_agent" => validate_upgrade_agent_args(args),
@@ -1020,8 +1118,26 @@ fn validate_inspect_forensics_args(args: &Value) -> Result<(), String> {
             Ok(())
         }
         "tailscale_mesh" => Ok(()),
+        "live_processes" => {
+            if let Some(q) = obj.get("query").and_then(Value::as_str) {
+                if q.len() > 96 {
+                    return Err("inspect_forensics live_processes query too long".to_string());
+                }
+            }
+            if let Some(sort) = obj.get("sort").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if !matches!(sort.to_ascii_lowercase().as_str(), "cpu" | "mem" | "memory" | "rss" | "pid" | "name") {
+                    return Err("inspect_forensics live_processes sort invalid".to_string());
+                }
+            }
+            if let Some(limit) = obj.get("limit").and_then(Value::as_u64) {
+                if limit == 0 || limit > 200 {
+                    return Err("inspect_forensics live_processes limit must be 1..=200".to_string());
+                }
+            }
+            Ok(())
+        }
         _ => Err(format!(
-            "inspect_forensics mode '{mode}' must be one of web_logs|process_context|file_summary|network_docker|service_auth|tailscale_mesh"
+            "inspect_forensics mode '{mode}' must be one of web_logs|process_context|file_summary|network_docker|service_auth|tailscale_mesh|live_processes"
         )),
     }
 }

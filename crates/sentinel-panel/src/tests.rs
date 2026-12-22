@@ -6212,3 +6212,225 @@ async fn at_v090_self_evolving_knowledge_hub_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert!(op_ov["feeds"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn at_v092_event_badge_reconciliation_and_live_process_manager_e2e() {
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let app = build_router(
+        state.clone(),
+        Path::new(crate::DEFAULT_WEB_DIR),
+        64 * 1024,
+        1024 * 1024,
+    );
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let (st, init_headers, init_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "admin",
+            "password": "StrongPassword!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie = extract_session_cookie(&init_headers);
+    let csrf = init_body["csrf_token"].as_str().unwrap().to_string();
+
+    let now = Utc::now().to_rfc3339();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO nodes (node_id, node_name, host_id, hostname, agent_version, privacy_mode, enabled_features_json, storage_json, metrics_json, last_seen_at, updated_at)
+             VALUES ('node-proc-1', 'ProcNode', 'h-p1', 'h-p1', '0.9.2', 'normal', '[\"process\"]', '{}', '{\"cpu_percent\":12.5,\"memory_used_percent\":45.0,\"agent_rss_kb\":16384}', ?, ?)",
+            &[DbValue::Text(now.clone()), DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO node_meta (node_id, display_name, status, remote_control_enabled, updated_at)
+             VALUES ('node-proc-1', 'ProcNode', 'active', 1, ?)",
+            &[DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+
+    // Seed 1 critical + 1 high + 2 identical medium findings (total=4, groups=3, high=2)
+    for (id, rule, sev, subj) in [
+        ("f-p-1", "CHAIN-001", "critical", "host:ProcNode"),
+        ("f-p-2", "SSH-001", "high", "root@192.168.3.100"),
+        ("f-p-3", "CONFIG-001", "medium", "/etc/ssh/sshd_config.d/99.conf"),
+        ("f-p-4", "CONFIG-001", "medium", "/etc/ssh/sshd_config.d/99.conf"),
+    ] {
+        state
+            .repo
+            .execute_write(
+                "INSERT INTO findings (id, node_id, rule_id, title, severity, confidence, category, subject, timestamp, dedup_key, evidence_json, impact_json, recommendations_json, received_at)
+                 VALUES (?, 'node-proc-1', ?, ?, ?, 'high', 'ssh', ?, ?, ?, '[]', '[]', '[]', ?)",
+                &[
+                    DbValue::Text(id.to_string()),
+                    DbValue::Text(rule.to_string()),
+                    DbValue::Text(rule.to_string()),
+                    DbValue::Text(sev.to_string()),
+                    DbValue::Text(subj.to_string()),
+                    DbValue::Text(now.clone()),
+                    DbValue::Text(format!("dk-{id}")),
+                    DbValue::Text(now.clone()),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Overview pending_groups & pending_total reconcile 1:1 with /api/v2/events/groups
+    let (st, _, ov) = send_req(&app, "GET", "/api/v2/overview?range=24h", Some(&cookie), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov["cards"]["pending_high"], json!(2));
+    assert_eq!(ov["cards"]["pending_total"], json!(4));
+    assert_eq!(ov["cards"]["pending_groups"], json!(3));
+
+    let (st, _, grp) = send_req(&app, "GET", "/api/v2/events/groups", Some(&cookie), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(grp["summary"]["total_pending_events"], ov["cards"]["pending_total"]);
+    assert_eq!(grp["summary"]["total_groups"], ov["cards"]["pending_groups"]);
+
+    // 2. Seed live process snapshot & verify search/sort via GET /api/v2/nodes/:id/processes
+    let summary_json = json!({
+        "total_count": 2,
+        "running_count": 1,
+        "sleeping_count": 1,
+        "zombie_count": 0,
+        "total_cpu_percent": 22.5,
+        "total_rss_bytes": 41_943_040
+    })
+    .to_string();
+    let items_json = json!([
+        {
+            "pid": 800,
+            "ppid": 1,
+            "user": "root",
+            "uid": 0,
+            "state": "S",
+            "name": "sshd",
+            "cpu_percent": 0.5,
+            "mem_percent": 0.4,
+            "rss_bytes": 4_194_304,
+            "vsz_bytes": 16_777_216,
+            "threads": 1,
+            "uptime_seconds": 3600,
+            "start_ticks": 100,
+            "exe": "/usr/sbin/sshd",
+            "cmdline": "sshd: /usr/sbin/sshd -D",
+            "cwd": "/",
+            "container": "ssh.service",
+            "protected": true,
+            "protected_reason": "防失联核心进程受保护"
+        },
+        {
+            "pid": 4200,
+            "ppid": 1,
+            "user": "www-data",
+            "uid": 33,
+            "state": "R",
+            "name": "python3",
+            "cpu_percent": 22.0,
+            "mem_percent": 3.5,
+            "rss_bytes": 37_748_736,
+            "vsz_bytes": 90_000_000,
+            "threads": 4,
+            "uptime_seconds": 600,
+            "start_ticks": 500,
+            "exe": "/usr/bin/python3",
+            "cmdline": "python3 worker.py",
+            "cwd": "/srv/app",
+            "container": "docker:a1b2c3d4e5f6",
+            "protected": false
+        }
+    ])
+    .to_string();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO node_live_processes (node_id, summary_json, items_json, updated_at)
+             VALUES ('node-proc-1', ?, ?, ?)",
+            &[
+                DbValue::Text(summary_json),
+                DbValue::Text(items_json),
+                DbValue::Text(now.clone()),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let (st, _, procs) = send_req(
+        &app,
+        "GET",
+        "/api/v2/nodes/node-proc-1/processes?q=python&sort=cpu",
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(procs["items"].as_array().unwrap().len(), 1);
+    assert_eq!(procs["items"][0]["pid"], json!(4200));
+
+    // 3. Kill endpoint enforces TOTP gate (L2 high-risk) before accepting terminate_process
+    let (st, _, err_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/nodes/node-proc-1/processes/kill",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "pid": 4200, "signal": "TERM", "expected_name": "python3" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err_body["code"], json!("totp_required"));
+
+    // Enable TOTP (session is also fresh after enable -> reauth valid), verify protected sshd is hard-rejected (400)
+    let (_, _, setup) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/totp/setup",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "current_password": "StrongPassword!2026" })),
+    )
+    .await;
+    let secret_bytes = data_encoding::BASE32_NOPAD
+        .decode(setup["secret_base32"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let totp_code =
+        totp_code_at_step(&secret_bytes, Utc::now().timestamp().div_euclid(30)).unwrap();
+    let (st, h2, b2) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/totp/enable",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "code": totp_code })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie2 = extract_session_cookie(&h2);
+    let csrf2 = b2["csrf_token"].as_str().unwrap().to_string();
+
+    let (st, _, err_sshd) = send_req(
+        &app,
+        "POST",
+        "/api/v2/nodes/node-proc-1/processes/kill",
+        Some(&cookie2),
+        Some(&csrf2),
+        Some(json!({ "pid": 800, "signal": "KILL", "expected_name": "sshd" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err_sshd["code"], json!("command_validation_failed"));
+}

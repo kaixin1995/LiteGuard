@@ -2,6 +2,7 @@ import { API_BASE, API_V2_BASE, LEGACY_TOKEN_STORAGE_KEY, TOKEN_STORAGE_KEY } fr
 import { sanitizePanelValue } from "@/lib/security";
 import type {
   AuditLogEntryRecord,
+  V2NodeProcessesResponse,
   AuthSessionSummary,
   AuthStatus,
   AuthUser,
@@ -545,6 +546,50 @@ export async function fetchNodesV2(params: {
 
 export async function fetchNodeDetailV2(id: string): Promise<V2NodeDetail> {
   return fetchV2Json<V2NodeDetail>(`/nodes/${encodeURIComponent(id)}`);
+}
+
+export async function fetchNodeProcessesV2(
+  id: string,
+  params?: { q?: string; sort?: string; order?: string; limit?: number },
+): Promise<V2NodeProcessesResponse> {
+  const sp = new URLSearchParams();
+  if (params?.q) sp.set("q", params.q);
+  if (params?.sort) sp.set("sort", params.sort);
+  if (params?.order) sp.set("order", params.order);
+  if (params?.limit) sp.set("limit", String(params.limit));
+  const qs = sp.toString();
+  return fetchV2Json<V2NodeProcessesResponse>(
+    `/nodes/${encodeURIComponent(id)}/processes${qs ? `?${qs}` : ""}`,
+  );
+}
+
+export async function refreshNodeProcessesV2(
+  id: string,
+): Promise<V2NodeProcessesResponse> {
+  return fetchV2Json<V2NodeProcessesResponse>(
+    `/nodes/${encodeURIComponent(id)}/processes/refresh`,
+    { method: "POST", body: JSON.stringify({}) },
+  );
+}
+
+export async function killNodeProcessV2(
+  id: string,
+  body: {
+    pid: number;
+    signal?: "TERM" | "KILL";
+    expected_name?: string;
+    expected_start_ticks?: number;
+  },
+): Promise<{
+  ok: boolean;
+  command: Record<string, unknown>;
+  state: string;
+  detail: string;
+}> {
+  return fetchV2Json(`/nodes/${encodeURIComponent(id)}/processes/kill`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 }
 
 export async function updateNodeMetaV2(

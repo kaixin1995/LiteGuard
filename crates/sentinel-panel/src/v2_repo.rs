@@ -454,6 +454,8 @@ impl Repository {
             .collect();
 
         let mut pending_high = 0_i64;
+        let mut pending_total = 0_i64;
+        let mut pending_group_keys = BTreeSet::<String>::new();
         let mut window_attacks = 0_i64;
         let mut per_node_pending: BTreeMap<String, (i64, i64)> = BTreeMap::new();
         let mut bucket_map: BTreeMap<(i64, String), [i64; 5]> = BTreeMap::new();
@@ -496,6 +498,8 @@ impl Repository {
                 );
             }
             if unresolved {
+                pending_total += 1;
+                pending_group_keys.insert(format!("{node_id}||{rule_id}||{subject}"));
                 let entry = per_node_pending.entry(node_id.clone()).or_insert((0, 0));
                 entry.0 += 1;
                 if rank >= 3 {
@@ -565,6 +569,112 @@ impl Repository {
                     "timestamp": timestamp,
                     "status": state,
                 }));
+            }
+        }
+
+        // Include unresolved baseline_drifts & incidents in pending_total / pending_groups / pending_high
+        // so sidebar & overview counts match /api/v2/events/groups 1:1.
+        {
+            let mut d_stmt = connection.prepare(
+                "SELECT id, node_id, rule_id, severity, subject, timestamp FROM baseline_drifts",
+            )?;
+            for row in d_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })? {
+                let (id, node_id, rule_id, severity, subject, timestamp) = row?;
+                if !scoped_nodes.contains(&node_id) {
+                    continue;
+                }
+                let state = review_states
+                    .get(&("baseline_drift".to_string(), id.clone()))
+                    .map(String::as_str)
+                    .unwrap_or("needs_review");
+                if is_unresolved_state(state) {
+                    pending_total += 1;
+                    pending_group_keys.insert(format!("{node_id}||{rule_id}||{subject}"));
+                    let rank = sev_rank(&severity);
+                    let entry = per_node_pending.entry(node_id.clone()).or_insert((0, 0));
+                    entry.0 += 1;
+                    if rank >= 3 {
+                        entry.1 += 1;
+                        pending_high += 1;
+                        if urgent_items.len() < 12 {
+                            let node_name = node_label_map
+                                .get(&node_id)
+                                .cloned()
+                                .unwrap_or_else(|| node_id.clone());
+                            urgent_items.push(json!({
+                                "kind": "baseline_drift",
+                                "severity": severity.to_ascii_lowercase(),
+                                "node_id": node_id,
+                                "node_name": node_name,
+                                "title": format!("基线变更 ({rule_id})"),
+                                "rule_id": rule_id,
+                                "timestamp": timestamp,
+                                "target_type": "baseline_drift",
+                                "target_id": id,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut i_stmt = connection.prepare(
+                "SELECT id, node_id, severity, title, last_seen FROM incidents",
+            )?;
+            for row in i_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })? {
+                let (id, node_id, severity, title, timestamp) = row?;
+                if !scoped_nodes.contains(&node_id) {
+                    continue;
+                }
+                let state = review_states
+                    .get(&("incident".to_string(), id.clone()))
+                    .map(String::as_str)
+                    .unwrap_or("needs_review");
+                if is_unresolved_state(state) {
+                    pending_total += 1;
+                    pending_group_keys.insert(format!("{node_id}||INCIDENT||{title}"));
+                    let rank = sev_rank(&severity);
+                    let entry = per_node_pending.entry(node_id.clone()).or_insert((0, 0));
+                    entry.0 += 1;
+                    if rank >= 3 {
+                        entry.1 += 1;
+                        pending_high += 1;
+                        if urgent_items.len() < 12 {
+                            let node_name = node_label_map
+                                .get(&node_id)
+                                .cloned()
+                                .unwrap_or_else(|| node_id.clone());
+                            urgent_items.push(json!({
+                                "kind": "incident",
+                                "severity": severity.to_ascii_lowercase(),
+                                "node_id": node_id,
+                                "node_name": node_name,
+                                "title": title,
+                                "rule_id": "INCIDENT",
+                                "timestamp": timestamp,
+                                "target_type": "incident",
+                                "target_id": id,
+                            }));
+                        }
+                    }
+                }
             }
         }
 
@@ -738,12 +848,15 @@ impl Repository {
             &node_label_map,
         );
 
+        let pending_groups = pending_group_keys.len() as i64;
         let total_nodes = scoped_nodes.len() as i64;
         let mut resp = json!({
             "range": range,
             "display_timezone": display_timezone,
             "cards": {
                 "pending_high": pending_high,
+                "pending_total": pending_total,
+                "pending_groups": pending_groups,
                 "online_nodes": online_nodes,
                 "stale_nodes": stale_nodes,
                 "offline_nodes": offline_nodes,
@@ -789,21 +902,43 @@ impl Repository {
         let review_states = Self::latest_review_state_map(&connection)?;
 
         let mut pending_by_node: BTreeMap<String, i64> = BTreeMap::new();
-        let mut f_stmt = connection.prepare("SELECT id, node_id, severity FROM findings")?;
-        for row in f_stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })? {
-            let (id, node_id, _sev) = row?;
-            let state = review_states
-                .get(&("finding".to_string(), id))
-                .map(String::as_str)
-                .unwrap_or("needs_review");
-            if is_unresolved_state(state) {
-                *pending_by_node.entry(node_id).or_insert(0) += 1;
+        {
+            let mut f_stmt = connection.prepare("SELECT id, node_id FROM findings")?;
+            for row in f_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, node_id) = row?;
+                let state = review_states
+                    .get(&("finding".to_string(), id))
+                    .map(String::as_str)
+                    .unwrap_or("needs_review");
+                if is_unresolved_state(state) {
+                    *pending_by_node.entry(node_id).or_insert(0) += 1;
+                }
+            }
+        }
+        {
+            let mut d_stmt = connection.prepare("SELECT id, node_id FROM baseline_drifts")?;
+            for row in d_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, node_id) = row?;
+                let state = review_states
+                    .get(&("baseline_drift".to_string(), id))
+                    .map(String::as_str)
+                    .unwrap_or("needs_review");
+                if is_unresolved_state(state) {
+                    *pending_by_node.entry(node_id).or_insert(0) += 1;
+                }
+            }
+        }
+        {
+            let mut i_stmt = connection.prepare("SELECT id, node_id FROM incidents")?;
+            for row in i_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, node_id) = row?;
+                let state = review_states
+                    .get(&("incident".to_string(), id))
+                    .map(String::as_str)
+                    .unwrap_or("needs_review");
+                if is_unresolved_state(state) {
+                    *pending_by_node.entry(node_id).or_insert(0) += 1;
+                }
             }
         }
 

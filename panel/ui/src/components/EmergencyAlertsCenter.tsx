@@ -159,13 +159,17 @@ export function useEmergencyMonitor({
   enabled,
   language,
   refreshTick,
+  selectedNodeId,
 }: {
   enabled: boolean;
   language: Language;
   refreshTick: number;
+  selectedNodeId?: string;
 }) {
   const [alerts, setAlerts] = useState<ActiveEmergencyAlert[]>([]);
   const [urgentCount, setUrgentCount] = useState(0);
+  const [pendingTotalCount, setPendingTotalCount] = useState(0);
+  const [pendingGroupsCount, setPendingGroupsCount] = useState(0);
   const [offlineCount, setOfflineCount] = useState(0);
   const [readIds, setReadIds] = useState<Set<string>>(() => loadIdSet(READ_STORAGE_KEY));
   const [activePopup, setActivePopup] = useState<ActiveEmergencyAlert | null>(null);
@@ -199,10 +203,18 @@ export function useEmergencyMonitor({
   const poll = useCallback(async () => {
     if (!enabled) return;
     try {
-      const ov = await fetchOverviewV2({ range: "24h" });
+      const ov = await fetchOverviewV2({
+        range: "24h",
+        node_id: selectedNodeId || undefined,
+      });
       const nextAlerts = buildAlertsFromOverview(ov, language);
       setAlerts(nextAlerts);
-      setUrgentCount(ov.cards?.pending_high ?? 0);
+      const nextHigh = ov.cards?.pending_high ?? 0;
+      const nextTotal = ov.cards?.pending_total ?? nextHigh;
+      const nextGroups = ov.cards?.pending_groups ?? nextTotal;
+      setUrgentCount(nextHigh);
+      setPendingTotalCount(nextTotal);
+      setPendingGroupsCount(nextGroups);
       setOfflineCount(ov.cards?.offline_nodes ?? 0);
 
       if (!initializedRef.current) {
@@ -237,12 +249,14 @@ export function useEmergencyMonitor({
     } catch {
       // keep silent during background polling
     }
-  }, [enabled, language]);
+  }, [enabled, language, selectedNodeId]);
 
   useEffect(() => {
     if (!enabled) {
       setAlerts([]);
       setUrgentCount(0);
+      setPendingTotalCount(0);
+      setPendingGroupsCount(0);
       setOfflineCount(0);
       setActivePopup(null);
       return;
@@ -293,6 +307,8 @@ export function useEmergencyMonitor({
     unreadAlerts,
     criticalAlerts,
     urgentCount,
+    pendingTotalCount,
+    pendingGroupsCount,
     offlineCount,
     soundEnabled,
     toggleSound,
@@ -309,6 +325,8 @@ export function AlertBellMenu({
   language,
   alerts,
   unreadCount,
+  pendingGroupsCount = 0,
+  pendingTotalCount = 0,
   soundEnabled,
   onToggleSound,
   onMarkAllRead,
@@ -319,6 +337,8 @@ export function AlertBellMenu({
   language: Language;
   alerts: ActiveEmergencyAlert[];
   unreadCount: number;
+  pendingGroupsCount?: number;
+  pendingTotalCount?: number;
   soundEnabled: boolean;
   onToggleSound: () => void;
   onMarkAllRead: () => void;
@@ -365,17 +385,21 @@ export function AlertBellMenu({
         <div className="lg-bell-popover" role="dialog" aria-label={text(language, "紧急提醒中心", "Alert Center")}>
           <div className="lg-bell-head">
             <div>
-              <strong>{text(language, "实时告警提醒", "Live Security Alerts")}</strong>
+              <strong>{text(language, "高危与离线紧急提醒", "Urgent & Offline Alerts")}</strong>
               <small>
                 {alerts.length > 0
-                  ? unreadCount !== alerts.length
+                  ? text(
+                      language,
+                      `高危/离线 ${alerts.length} 条（未读 ${unreadCount}）${pendingGroupsCount > 0 ? ` · 全部待处理 ${pendingGroupsCount} 项 (${pendingTotalCount} 条)` : ""}`,
+                      `${alerts.length} urgent (${unreadCount} unread)${pendingGroupsCount > 0 ? ` · ${pendingGroupsCount} pending group(s)` : ""}`,
+                    )
+                  : pendingGroupsCount > 0
                     ? text(
                         language,
-                        `未读 ${unreadCount} / 待关注 ${alerts.length} 条`,
-                        `${unreadCount} unread / ${alerts.length} active`,
+                        `无紧急高危 · 另有中低危待处理 ${pendingGroupsCount} 项 (${pendingTotalCount} 条)`,
+                        `No urgent alerts · ${pendingGroupsCount} lower-priority item(s) pending`,
                       )
-                    : text(language, `当前待关注 ${alerts.length} 条`, `${alerts.length} active alert(s)`)
-                  : text(language, "当前全部主机状态平稳", "All hosts operating normally")}
+                    : text(language, "当前全部主机状态平稳", "All hosts operating normally")}
               </small>
             </div>
             <div style={{ display: "flex", gap: 6 }}>

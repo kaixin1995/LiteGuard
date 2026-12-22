@@ -267,6 +267,7 @@ export function PanelApp() {
     enabled: settingsLoaded && isAuthenticated,
     language,
     refreshTick,
+    selectedNodeId: globalNodeId,
   });
 
   const refreshBotBadge = useCallback(async () => {
@@ -615,9 +616,16 @@ export function PanelApp() {
                   >
                     {item.icon}
                     <span>{language === "zh" ? item.zh : item.en}</span>
-                    {item.id === "events" && emergency.urgentCount > 0 && (
-                      <span className="lg-nav-pill danger">
-                        {emergency.urgentCount > 99 ? "99+" : emergency.urgentCount}
+                    {item.id === "events" && emergency.pendingGroupsCount > 0 && (
+                      <span
+                        className={`lg-nav-pill ${emergency.urgentCount > 0 ? "danger" : "warn"}`}
+                        title={text(
+                          language,
+                          `待处理 ${emergency.pendingGroupsCount} 项（共 ${emergency.pendingTotalCount} 条原始事件，含 ${emergency.urgentCount} 条高危/严重）`,
+                          `${emergency.pendingGroupsCount} pending group(s) (${emergency.pendingTotalCount} events, ${emergency.urgentCount} high/critical)`,
+                        )}
+                      >
+                        {emergency.pendingGroupsCount > 99 ? "99+" : emergency.pendingGroupsCount}
                       </span>
                     )}
                     {item.id === "nodes" && emergency.offlineCount > 0 && (
@@ -773,6 +781,8 @@ export function PanelApp() {
               language={language}
               alerts={emergency.alerts}
               unreadCount={emergency.unreadAlerts.length}
+              pendingGroupsCount={emergency.pendingGroupsCount}
+              pendingTotalCount={emergency.pendingTotalCount}
               soundEnabled={emergency.soundEnabled}
               onToggleSound={emergency.toggleSound}
               onMarkAllRead={emergency.markAllRead}

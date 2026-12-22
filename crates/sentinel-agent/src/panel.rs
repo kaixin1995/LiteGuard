@@ -74,6 +74,8 @@ pub struct PanelEnvelope {
     pub checks: Vec<crate::sca::ScaCheckResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub live_network: Vec<LiveNetworkItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_processes: Option<crate::live_processes::LiveProcessSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -768,6 +770,9 @@ fn panel_envelope(
         probe_sources: parts.probe_sources,
         checks: crate::sca::load_latest_sca_checks(store).unwrap_or_default(),
         live_network: load_latest_live_network(store).unwrap_or_default(),
+        live_processes: crate::live_processes::load_latest_live_processes(store)
+            .ok()
+            .flatten(),
     })
 }
 
@@ -1079,6 +1084,7 @@ async fn send_v2_envelope(
         "storage": payload.node.storage,
         "scan": payload.scan,
         "live_network": payload.live_network,
+        "live_processes": payload.live_processes,
     });
     let hb_bytes =
         serde_json::to_vec(&heartbeat).map_err(|err| SentinelError::Notify(err.to_string()))?;

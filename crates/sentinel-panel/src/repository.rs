@@ -150,6 +150,7 @@ impl Repository {
         self.ensure_table_review_suppressions().await?;
         self.ensure_table_ai_bot_tables().await?;
         self.ensure_table_knowledge_engine_tables().await?;
+        self.ensure_table_node_live_processes().await?;
         self.ensure_column(
             "ai_bot_messages",
             "tool_trace_json",
@@ -169,6 +170,22 @@ impl Repository {
             "CREATE TABLE IF NOT EXISTS panel_settings (
                key TEXT PRIMARY KEY,
                value TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );",
+        )?;
+        Ok(())
+    }
+
+    async fn ensure_table_node_live_processes(&self) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|err| anyhow!("sqlite connection lock poisoned: {err}"))?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS node_live_processes (
+               node_id TEXT PRIMARY KEY,
+               summary_json TEXT NOT NULL DEFAULT '{}',
+               items_json TEXT NOT NULL DEFAULT '[]',
                updated_at TEXT NOT NULL
              );",
         )?;

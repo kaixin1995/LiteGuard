@@ -334,6 +334,9 @@ pub fn execute_remediation_action_full(
                 backup_files: Vec::new(),
             })
         }
+        "terminate_process" => {
+            crate::live_processes::execute_terminate_process_remediation(sys_root, args)
+        }
         _ => Err(SentinelError::Config(format!(
             "unsupported remediation action '{action}'"
         ))),

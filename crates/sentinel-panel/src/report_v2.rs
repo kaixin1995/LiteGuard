@@ -10,12 +10,12 @@ use super::geoip::{
 };
 use super::v2_repo::query_params_nonempty;
 use super::{panel_node_status, sqlite_lock_error, AppState, PanelApiError};
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use sentinel_core::control_plane::is_tailscale_or_mesh_ip;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1575,4 +1575,424 @@ fn render_html_report(snap: &Value) -> String {
             "#dc2626"
         },
     )
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct NodeProcessesQuery {
+    q: Option<String>,
+    sort: Option<String>,
+    order: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct NodeProcessKillRequest {
+    pid: u32,
+    #[serde(default)]
+    signal: Option<String>,
+    #[serde(default)]
+    expected_name: Option<String>,
+    #[serde(default)]
+    expected_start_ticks: Option<u64>,
+}
+
+fn filter_and_sort_process_items(
+    mut items: Vec<Value>,
+    q: Option<&str>,
+    sort: Option<&str>,
+    order: Option<&str>,
+    limit: usize,
+) -> (Vec<Value>, usize) {
+    if let Some(qf) = q.map(str::trim).filter(|s| !s.is_empty()) {
+        let ql = qf.to_ascii_lowercase();
+        items.retain(|item| {
+            let pid_s = item["pid"].as_u64().map(|v| v.to_string()).unwrap_or_default();
+            let name = item["name"].as_str().unwrap_or("").to_ascii_lowercase();
+            let user = item["user"].as_str().unwrap_or("").to_ascii_lowercase();
+            let exe = item["exe"].as_str().unwrap_or("").to_ascii_lowercase();
+            let cmd = item["cmdline"].as_str().unwrap_or("").to_ascii_lowercase();
+            let ctr = item["container"].as_str().unwrap_or("").to_ascii_lowercase();
+            pid_s.contains(&ql)
+                || name.contains(&ql)
+                || user.contains(&ql)
+                || exe.contains(&ql)
+                || cmd.contains(&ql)
+                || ctr.contains(&ql)
+        });
+    }
+    let total = items.len();
+    let asc = order
+        .map(|o| o.trim().eq_ignore_ascii_case("asc"))
+        .unwrap_or(false);
+    let sort_key = sort
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "cpu".to_string());
+    items.sort_by(|a, b| {
+        let cmp = match sort_key.as_str() {
+            "mem" | "memory" | "rss" => {
+                let ar = a["rss_bytes"].as_u64().unwrap_or(0);
+                let br = b["rss_bytes"].as_u64().unwrap_or(0);
+                ar.cmp(&br)
+            }
+            "pid" => {
+                let ap = a["pid"].as_u64().unwrap_or(0);
+                let bp = b["pid"].as_u64().unwrap_or(0);
+                ap.cmp(&bp)
+            }
+            "name" => {
+                let an = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                let bn = b["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                an.cmp(&bn)
+            }
+            _ => {
+                let ac = a["cpu_percent"].as_f64().unwrap_or(0.0);
+                let bc = b["cpu_percent"].as_f64().unwrap_or(0.0);
+                ac.total_cmp(&bc)
+            }
+        };
+        let ordered = if asc { cmp } else { cmp.reverse() };
+        ordered.then_with(|| {
+            a["pid"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&b["pid"].as_u64().unwrap_or(0))
+        })
+    });
+    items.truncate(limit.clamp(1, 200));
+    (items, total)
+}
+
+pub(super) async fn node_processes_v2(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Query(query): Query<NodeProcessesQuery>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (user, _) = require_session(&state, &headers, &request_id).await?;
+    let node_id = node_id.trim().to_string();
+    if node_id.is_empty() || !user.allows_node(&node_id) {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "node_access_denied",
+            "无权查看该节点进程信息",
+            &request_id,
+        ));
+    }
+
+    let now = Utc::now();
+    let (node_name, agent_ver, last_seen, remote_enabled, metrics, summary, raw_items, updated_at) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let node_row: Option<(String, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT COALESCE(NULLIF(TRIM(m.display_name), ''), n.node_name),
+                        n.agent_version,
+                        n.last_seen_at,
+                        n.metrics_json,
+                        COALESCE(m.remote_control_enabled, 0)
+                 FROM nodes n
+                 LEFT JOIN node_meta m ON m.node_id = n.node_id
+                 WHERE n.node_id = ?1",
+                params![node_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        let Some((nname, aver, lseen, mjson, ren)) = node_row else {
+            return Err(V2ApiError::new(
+                StatusCode::NOT_FOUND,
+                "node_not_found",
+                "目标节点不存在",
+                &request_id,
+            ));
+        };
+        let proc_row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT summary_json, items_json, updated_at
+                 FROM node_live_processes
+                 WHERE node_id = ?1",
+                params![node_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        let metrics_val: Value = serde_json::from_str(&mjson).unwrap_or_else(|_| json!({}));
+        let (summary_val, items_vec, upd) = match proc_row {
+            Some((sj, ij, u)) => (
+                serde_json::from_str::<Value>(&sj).unwrap_or_else(|_| json!({})),
+                serde_json::from_str::<Vec<Value>>(&ij).unwrap_or_default(),
+                u,
+            ),
+            None => (
+                json!({
+                    "total_count": 0,
+                    "running_count": 0,
+                    "sleeping_count": 0,
+                    "zombie_count": 0,
+                    "total_cpu_percent": 0.0,
+                    "total_rss_bytes": 0
+                }),
+                Vec::new(),
+                String::new(),
+            ),
+        };
+        (nname, aver, lseen, ren != 0, metrics_val, summary_val, items_vec, upd)
+    };
+
+    let last_seen_val = Value::String(last_seen.clone());
+    let live_status = panel_node_status(&node_name, &agent_ver, Some(&last_seen_val), now);
+    let node_online = live_status == "fresh" || live_status == "stale";
+    let (items, total) = filter_and_sort_process_items(
+        raw_items,
+        query.q.as_deref(),
+        query.sort.as_deref(),
+        query.order.as_deref(),
+        query.limit.unwrap_or(150),
+    );
+
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "node_id": node_id,
+            "node_name": node_name,
+            "node_online": node_online,
+            "remote_control_enabled": remote_enabled,
+            "updated_at": updated_at,
+            "source": "cached_heartbeat",
+            "metrics": metrics,
+            "summary": summary,
+            "items": items,
+            "total": total,
+        }),
+    ))
+}
+
+pub(super) async fn node_processes_refresh_v2(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (user, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !user.role.can_review() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "只读账号无权触发实机进程实时采集",
+            &request_id,
+        ));
+    }
+    let node_id = node_id.trim().to_string();
+    if node_id.is_empty() || !user.allows_node(&node_id) {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "node_access_denied",
+            "无权操作目标节点",
+            &request_id,
+        ));
+    }
+
+    let allowed = user.allowed_node_list();
+    let res = super::policy_v2::dispatch_readonly_forensic_command(
+        &state,
+        &node_id,
+        json!({ "mode": "live_processes", "limit": 160 }),
+        &user.username,
+        allowed.as_deref(),
+        14,
+    )
+    .await;
+
+    if res["ok"].as_bool() != Some(true) {
+        let detail = res["detail"]
+            .as_str()
+            .unwrap_or("实时进程采集失败或节点暂未响应")
+            .to_string();
+        return Err(V2ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            res["error"].as_str().unwrap_or("live_probe_failed"),
+            detail,
+            &request_id,
+        ));
+    }
+
+    let payload = res.get("result").cloned().unwrap_or_else(|| json!({}));
+    let now_str = Utc::now().to_rfc3339();
+    let summary_val = payload.get("summary").cloned().unwrap_or_else(|| json!({}));
+    let items_vec: Vec<Value> = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let live_metrics_patch = payload.get("metrics").cloned();
+
+    let (node_name, merged_metrics) = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let summary_json =
+            serde_json::to_string(&summary_val).unwrap_or_else(|_| "{}".to_string());
+        let items_json =
+            serde_json::to_string(&items_vec).unwrap_or_else(|_| "[]".to_string());
+        let _ = conn.execute(
+            "INSERT INTO node_live_processes (node_id, summary_json, items_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(node_id) DO UPDATE SET
+               summary_json = excluded.summary_json,
+               items_json = excluded.items_json,
+               updated_at = excluded.updated_at",
+            params![node_id, summary_json, items_json, now_str],
+        );
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT COALESCE(NULLIF(TRIM(m.display_name), ''), n.node_name), n.metrics_json
+                 FROM nodes n
+                 LEFT JOIN node_meta m ON m.node_id = n.node_id
+                 WHERE n.node_id = ?1",
+                params![node_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let (nname, mjson) = row.unwrap_or_else(|| (node_id.clone(), "{}".to_string()));
+        let mut merged: Value = serde_json::from_str(&mjson).unwrap_or_else(|_| json!({}));
+        if let (Some(dst), Some(src)) = (
+            merged.as_object_mut(),
+            live_metrics_patch.as_ref().and_then(Value::as_object),
+        ) {
+            for (k, v) in src {
+                if !v.is_null() {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            if let Ok(updated_mjson) = serde_json::to_string(&merged) {
+                let _ = conn.execute(
+                    "UPDATE nodes SET metrics_json = ?1, updated_at = ?2 WHERE node_id = ?3",
+                    params![updated_mjson, now_str, node_id],
+                );
+            }
+        }
+        (nname, merged)
+    };
+
+    let total = items_vec.len();
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "node_id": node_id,
+            "node_name": node_name,
+            "node_online": true,
+            "remote_control_enabled": true,
+            "updated_at": now_str,
+            "source": "live_probe",
+            "metrics": merged_metrics,
+            "summary": summary_val,
+            "items": items_vec,
+            "total": total,
+        }),
+    ))
+}
+
+pub(super) async fn node_process_kill_v2(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Json(body): Json<NodeProcessKillRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, session) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    let signal = body
+        .signal
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "TERM".to_string());
+    let mut args = json!({
+        "action": "terminate_process",
+        "pid": body.pid,
+        "signal": signal,
+    });
+    if let Some(name) = body.expected_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args["expected_name"] = json!(name);
+    }
+    if let Some(ticks) = body.expected_start_ticks.filter(|v| *v > 0) {
+        args["expected_start_ticks"] = json!(ticks);
+    }
+
+    let command = super::policy_v2::issue_signed_node_command(
+        super::policy_v2::IssueSignedCommandInput {
+            state: &state,
+            actor: &actor,
+            session: &session,
+            remote_ip: remote_addr.ip(),
+            headers: &headers,
+            node_id: &node_id,
+            command_type: "remediate_risk",
+            args,
+            expires_in_seconds: Some(120),
+            idempotency_key: "",
+            audit_action: "process_terminated",
+            request_id: &request_id,
+        },
+    )
+    .await?;
+
+    let cmd_id = command["id"].as_str().unwrap_or("").to_string();
+    let mut final_state = "queued".to_string();
+    let mut final_detail = "已签发终止进程指令，正在等待节点执行…".to_string();
+    if !cmd_id.is_empty() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            let row: Option<(String, String)> = state
+                .repo
+                .connection
+                .lock()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT c.state, COALESCE(cr.detail, '')
+                         FROM commands c
+                         LEFT JOIN command_results cr ON cr.command_id = c.id
+                         WHERE c.id = ?1",
+                        params![cmd_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
+            if let Some((st, det)) = row {
+                final_state = st.clone();
+                if !det.trim().is_empty() {
+                    final_detail = det;
+                }
+                if matches!(st.as_str(), "succeeded" | "failed" | "rejected" | "expired") {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "ok": final_state == "succeeded" || final_state == "queued" || final_state == "delivered",
+            "command": command,
+            "state": final_state,
+            "detail": final_detail,
+        }),
+    ))
 }
