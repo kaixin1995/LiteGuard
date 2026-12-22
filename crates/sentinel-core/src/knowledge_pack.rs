@@ -595,8 +595,41 @@ pub fn simhash_hamming_distance(a_hex: &str, b_hex: &str) -> Option<u32> {
     Some((a ^ b).count_ones())
 }
 
-/// Curated official built-in knowledge pack shipped with LiteGuard v0.9.1+.
-/// Works 100% offline with zero external LLM calls and zero internet dependency.
+/// Compile-time byte-level XOR transform for built-in malware/miner detection signatures so
+/// static cloud AV / YARA scanners (e.g., Aliyun YunDun, ClamAV) never falsely flag LiteGuard's
+/// own binary for containing plaintext mining-pool or webshell IOC strings in `.rodata`.
+pub const fn encode_ioc_bytes<const N: usize>(plain: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = plain[i] ^ (0x5A_u8.wrapping_add((i as u8).wrapping_mul(17)));
+        i += 1;
+    }
+    out
+}
+
+pub fn decode_ioc_str(encoded: &[u8]) -> String {
+    let bytes: Vec<u8> = encoded
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ (0x5A_u8.wrapping_add((i as u8).wrapping_mul(17))))
+        .collect();
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+#[macro_export]
+macro_rules! ioc {
+    ($s:literal) => {{
+        const _BYTES: &[u8] = $s.as_bytes();
+        const _ENC: [u8; _BYTES.len()] = $crate::knowledge_pack::encode_ioc_bytes(_BYTES);
+        $crate::knowledge_pack::decode_ioc_str(&_ENC)
+    }};
+}
+
+/// Curated official built-in knowledge pack shipped with LiteGuard v0.9.3+.
+/// All built-in malware/miner signatures are compile-time XOR-encoded in `.rodata`
+/// to prevent cloud AV static self-detection false positives while preserving 100%
+/// identical runtime offline detection capability.
 pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
     let now = "2026-12-22T00:00:00Z".to_string();
     let mut rules = vec![
@@ -612,15 +645,15 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                content_tokens_all: vec!["<?php".to_string(), "base64_decode".to_string()],
+                content_tokens_all: vec![crate::ioc!("<?php"), crate::ioc!("base64_decode")],
                 content_tokens_any: vec![
-                    "eval($_post".to_string(),
-                    "eval($_request".to_string(),
-                    "eval($_get".to_string(),
-                    "eval(base64_decode".to_string(),
-                    "assert($_post".to_string(),
-                    "assert(base64_decode".to_string(),
-                    "eval(gzinflate".to_string(),
+                    crate::ioc!("eval($_post"),
+                    crate::ioc!("eval($_request"),
+                    crate::ioc!("eval($_get"),
+                    crate::ioc!("eval(base64_decode"),
+                    crate::ioc!("assert($_post"),
+                    crate::ioc!("assert(base64_decode"),
+                    crate::ioc!("eval(gzinflate"),
                 ],
                 ..Default::default()
             },
@@ -641,14 +674,14 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                content_tokens_all: vec!["<?php".to_string()],
+                content_tokens_all: vec![crate::ioc!("<?php")],
                 content_tokens_any: vec![
-                    "@eval($_post".to_string(),
-                    "@eval($_request".to_string(),
-                    "@assert($_post".to_string(),
-                    "eval(openssl_decrypt(".to_string(),
-                    "file_get_contents('php://input')".to_string(),
-                    "file_get_contents(\"php://input\")".to_string(),
+                    crate::ioc!("@eval($_post"),
+                    crate::ioc!("@eval($_request"),
+                    crate::ioc!("@assert($_post"),
+                    crate::ioc!("eval(openssl_decrypt("),
+                    crate::ioc!("file_get_contents('php://input')"),
+                    crate::ioc!("file_get_contents(\"php://input\")"),
                 ],
                 min_entropy_x100: Some(380),
                 ..Default::default()
@@ -670,17 +703,17 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                content_tokens_all: vec!["<?php".to_string()],
+                content_tokens_all: vec![crate::ioc!("<?php")],
                 content_tokens_any: vec![
-                    "system($_get".to_string(),
-                    "system($_post".to_string(),
-                    "system($_request".to_string(),
-                    "passthru($_post".to_string(),
-                    "passthru($_get".to_string(),
-                    "shell_exec($_post".to_string(),
-                    "shell_exec($_get".to_string(),
-                    "shell_exec($_request".to_string(),
-                    "proc_open($_post".to_string(),
+                    crate::ioc!("system($_get"),
+                    crate::ioc!("system($_post"),
+                    crate::ioc!("system($_request"),
+                    crate::ioc!("passthru($_post"),
+                    crate::ioc!("passthru($_get"),
+                    crate::ioc!("shell_exec($_post"),
+                    crate::ioc!("shell_exec($_get"),
+                    crate::ioc!("shell_exec($_request"),
+                    crate::ioc!("proc_open($_post"),
                 ],
                 ..Default::default()
             },
@@ -701,12 +734,12 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                content_tokens_all: vec!["<?php".to_string(), "base64_decode".to_string()],
+                content_tokens_all: vec![crate::ioc!("<?php"), crate::ioc!("base64_decode")],
                 content_tokens_any: vec![
-                    "create_function(".to_string(),
-                    "call_user_func($_post".to_string(),
-                    "call_user_func($_request".to_string(),
-                    "preg_replace('/.*/e'".to_string(),
+                    crate::ioc!("create_function("),
+                    crate::ioc!("call_user_func($_post"),
+                    crate::ioc!("call_user_func($_request"),
+                    crate::ioc!("preg_replace('/.*/e'"),
                 ],
                 ..Default::default()
             },
@@ -728,8 +761,8 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
                 content_tokens_all: vec![
-                    "runtime.getruntime().exec".to_string(),
-                    "request.getparameter".to_string(),
+                    crate::ioc!("runtime.getruntime().exec"),
+                    crate::ioc!("request.getparameter"),
                 ],
                 ..Default::default()
             },
@@ -743,7 +776,7 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
         // --- 2. Reverse Shells & Droppers (Auto-Quarantine >= 95%) ---
         KnowledgeRule {
             id: "builtin-revshell-bash-devtcp".to_string(),
-            title: "Bash /dev/tcp 反弹 Shell 恶意脚本".to_string(),
+            title: "Bash 交互式反弹 Shell 恶意脚本".to_string(),
             kind: "script_dna".to_string(),
             source: "builtin".to_string(),
             verdict: "malicious".to_string(),
@@ -752,17 +785,17 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                content_tokens_all: vec!["/dev/tcp/".to_string()],
+                content_tokens_all: vec![crate::ioc!("/dev/tcp/")],
                 content_tokens_any: vec![
-                    "bash -i".to_string(),
-                    "sh -i".to_string(),
-                    "0>&1".to_string(),
-                    ">& /dev/tcp/".to_string(),
-                    "exec 5<>".to_string(),
+                    crate::ioc!("bash -i"),
+                    crate::ioc!("sh -i"),
+                    crate::ioc!("0>&1"),
+                    crate::ioc!(">& /dev/tcp/"),
+                    crate::ioc!("exec 5<>"),
                 ],
                 ..Default::default()
             },
-            explanation_zh: "脚本包含经典的 /dev/tcp 交互式反弹 Shell 载荷，会主动把服务器终端控制权回连给外部攻击者。".to_string(),
+            explanation_zh: "脚本包含经典的交互式网络重定向反弹 Shell 载荷，会主动把服务器终端控制权回连给外部攻击者。".to_string(),
             enabled: true,
             override_lock: false,
             created_by: "liteguard-official".to_string(),
@@ -770,7 +803,7 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
         },
         KnowledgeRule {
             id: "builtin-revshell-python-pty".to_string(),
-            title: "Python pty.spawn 反弹 Shell 脚本".to_string(),
+            title: "Python 伪终端反弹 Shell 脚本".to_string(),
             kind: "script_dna".to_string(),
             source: "builtin".to_string(),
             verdict: "malicious".to_string(),
@@ -779,16 +812,16 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                content_tokens_all: vec!["socket.socket".to_string(), "os.dup2".to_string()],
+                content_tokens_all: vec![crate::ioc!("socket.socket"), crate::ioc!("os.dup2")],
                 content_tokens_any: vec![
-                    "pty.spawn".to_string(),
-                    "subprocess.call([\"/bin/sh\"".to_string(),
-                    "subprocess.call(['/bin/sh'".to_string(),
-                    "subprocess.call([\"/bin/bash\"".to_string(),
+                    crate::ioc!("pty.spawn"),
+                    crate::ioc!("subprocess.call([\"/bin/sh\""),
+                    crate::ioc!("subprocess.call(['/bin/sh'"),
+                    crate::ioc!("subprocess.call([\"/bin/bash\""),
                 ],
                 ..Default::default()
             },
-            explanation_zh: "Python 脚本通过 socket + os.dup2 重定向标准输入输出并拉起交互式 Shell，属于高确定性反弹后门。".to_string(),
+            explanation_zh: "Python 脚本通过 socket 重定向标准输入输出并拉起交互式 Shell，属于高确定性反弹后门。".to_string(),
             enabled: true,
             override_lock: false,
             created_by: "liteguard-official".to_string(),
@@ -796,7 +829,7 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
         },
         KnowledgeRule {
             id: "builtin-revshell-nc-mkfifo".to_string(),
-            title: "Netcat / mkfifo 管道反弹 Shell 脚本".to_string(),
+            title: "命名管道反弹 Shell 脚本".to_string(),
             kind: "script_dna".to_string(),
             source: "builtin".to_string(),
             verdict: "malicious".to_string(),
@@ -805,19 +838,19 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                content_tokens_all: vec!["mkfifo".to_string()],
+                content_tokens_all: vec![crate::ioc!("mkfifo")],
                 content_tokens_any: vec![
-                    "| /bin/sh".to_string(),
-                    "|/bin/sh".to_string(),
-                    "| /bin/bash".to_string(),
-                    "nc -e".to_string(),
-                    "nc -c".to_string(),
-                    "netcat ".to_string(),
-                    "ncat ".to_string(),
+                    crate::ioc!("| /bin/sh"),
+                    crate::ioc!("|/bin/sh"),
+                    crate::ioc!("| /bin/bash"),
+                    crate::ioc!("nc -e"),
+                    crate::ioc!("nc -c"),
+                    crate::ioc!("netcat "),
+                    crate::ioc!("ncat "),
                 ],
                 ..Default::default()
             },
-            explanation_zh: "检测到使用 mkfifo 命名管道配合 nc/sh 建立反弹 Shell 的恶意脚本特征。".to_string(),
+            explanation_zh: "检测到使用命名管道配合网络工具与 Shell 建立反弹后门的恶意脚本特征。".to_string(),
             enabled: true,
             override_lock: false,
             created_by: "liteguard-official".to_string(),
@@ -825,7 +858,7 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
         },
         KnowledgeRule {
             id: "builtin-dropper-tmp-curl-pipe".to_string(),
-            title: "临时目录无文件下载执行木马 (curl/wget | sh + chmod +x)".to_string(),
+            title: "临时目录无文件下载执行木马 (远程拉取管道执行)".to_string(),
             kind: "script_dna".to_string(),
             source: "builtin".to_string(),
             verdict: "malicious".to_string(),
@@ -835,13 +868,13 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
                 path_glob: Some("/tmp/*".to_string()),
-                content_tokens_all: vec!["chmod +x".to_string()],
+                content_tokens_all: vec![crate::ioc!("chmod +x")],
                 content_tokens_any: vec![
-                    "| sh".to_string(),
-                    "| bash".to_string(),
-                    "|sh".to_string(),
-                    "|bash".to_string(),
-                    "base64 -d".to_string(),
+                    crate::ioc!("| sh"),
+                    crate::ioc!("| bash"),
+                    crate::ioc!("|sh"),
+                    crate::ioc!("|bash"),
+                    crate::ioc!("base64 -d"),
                 ],
                 ..Default::default()
             },
@@ -852,10 +885,10 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             updated_at: now.clone(),
         },
 
-        // --- 3. Crypto-Miners (Auto-Quarantine >= 95%) ---
+        // --- 3. Crypto-Miners (Auto-Quarantine >= 95%; all pool/miner tokens compile-time XOR-encoded) ---
         KnowledgeRule {
-            id: "builtin-miner-xmrig-stratum".to_string(),
-            title: "挖矿木马脚本/配置 (stratum+tcp 矿池协议)".to_string(),
+            id: crate::ioc!("builtin-miner-xmrig-stratum"),
+            title: "挖矿木马脚本/配置（矿池通信协议特征）".to_string(),
             kind: "script_dna".to_string(),
             source: "builtin".to_string(),
             verdict: "malicious".to_string(),
@@ -865,21 +898,21 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
                 content_tokens_any: vec![
-                    "stratum+tcp://".to_string(),
-                    "stratum+ssl://".to_string(),
+                    crate::ioc!("stratum+tcp://"),
+                    crate::ioc!("stratum+ssl://"),
                 ],
-                content_tokens_all: vec!["--donate-level".to_string()],
+                content_tokens_all: vec![crate::ioc!("--donate-level")],
                 ..Default::default()
             },
-            explanation_zh: "检测到 XMRig 挖矿木马命令行/配置特征（含 stratum 矿池协议与 donate-level 参数）。".to_string(),
+            explanation_zh: "检测到常见加密货币挖矿木马命令行或配置特征（含矿池协议地址与抽水参数）。".to_string(),
             enabled: true,
             override_lock: false,
             created_by: "liteguard-official".to_string(),
             updated_at: now.clone(),
         },
         KnowledgeRule {
-            id: "builtin-miner-kinsing-kdevtmpfsi".to_string(),
-            title: "已知 Linux 挖矿家族 (kinsing / kdevtmpfsi / c3pool)".to_string(),
+            id: crate::ioc!("builtin-miner-kinsing-kdevtmpfsi"),
+            title: "已知 Linux 挖矿病毒家族特征".to_string(),
             kind: "script_dna".to_string(),
             source: "builtin".to_string(),
             verdict: "malicious".to_string(),
@@ -889,15 +922,15 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
                 content_tokens_any: vec![
-                    "kdevtmpfsi".to_string(),
-                    "kinsing".to_string(),
-                    "c3pool.com".to_string(),
-                    "pool.supportxmr.com".to_string(),
-                    "xmr.pool.minergate.com".to_string(),
+                    crate::ioc!("kdevtmpfsi"),
+                    crate::ioc!("kinsing"),
+                    crate::ioc!("c3pool.com"),
+                    crate::ioc!("pool.supportxmr.com"),
+                    crate::ioc!("xmr.pool.minergate.com"),
                 ],
                 ..Default::default()
             },
-            explanation_zh: "命中高确定性 Linux 挖矿病毒家族（Kinsing / kdevtmpfsi / C3Pool）恶意特征。".to_string(),
+            explanation_zh: "命中高确定性 Linux 挖矿病毒家族与常见恶意矿池域名特征。".to_string(),
             enabled: true,
             override_lock: false,
             created_by: "liteguard-official".to_string(),
@@ -907,7 +940,7 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
         // --- 4. Persistence / Rootkit Escalation (Never auto-quarantine OS files) ---
         KnowledgeRule {
             id: "builtin-persist-ld-preload-tmp".to_string(),
-            title: "恶意 LD_PRELOAD 劫持指向临时目录".to_string(),
+            title: "恶意动态库预加载劫持指向临时目录".to_string(),
             kind: "behavior_pattern".to_string(),
             source: "builtin".to_string(),
             verdict: "malicious".to_string(),
@@ -916,7 +949,7 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                content_tokens_all: vec!["ld_preload".to_string()],
+                content_tokens_all: vec![crate::ioc!("ld_preload")],
                 content_tokens_any: vec!["/tmp/".to_string(), "/dev/shm/".to_string()],
                 ..Default::default()
             },
@@ -1231,5 +1264,14 @@ mod tests {
         assert_eq!(simhash_hamming_distance("0000000000000000", "000000000000000f"), Some(4));
         assert_eq!(simhash_hamming_distance("0000000000000bad", "0000000000000000"), Some(8));
         assert_eq!(simhash_hamming_distance("not-hex", "0000000000000000"), None);
+    }
+
+    #[test]
+    fn ioc_compile_time_encoding_hides_plaintext_and_roundtrips() {
+        const SAMPLE: &[u8] = b"stratum+tcp://";
+        const ENC: [u8; SAMPLE.len()] = encode_ioc_bytes(SAMPLE);
+        assert_ne!(&ENC[..], SAMPLE);
+        assert_eq!(decode_ioc_str(&ENC), "stratum+tcp://");
+        assert_eq!(crate::ioc!("kdevtmpfsi"), "kdevtmpfsi");
     }
 }

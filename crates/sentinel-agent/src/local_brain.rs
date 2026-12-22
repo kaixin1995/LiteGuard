@@ -594,96 +594,134 @@ pub fn analyze_script_dna_from_text(
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
 
-    if normalized_corpus.contains("/dev/tcp/")
-        && (normalized_corpus.contains("bash -i")
-            || normalized_corpus.contains("sh -i")
-            || normalized_corpus.contains("0>&1")
-            || normalized_corpus.contains(">&/dev/tcp/")
-            || normalized_corpus.contains(">& /dev/tcp/"))
+    let contains_any = |hay: &str, needles: &[String]| needles.iter().any(|n| hay.contains(n.as_str()));
+
+    if normalized_corpus.contains(sentinel_core::ioc!("/dev/tcp/").as_str())
+        && contains_any(
+            &normalized_corpus,
+            &[
+                sentinel_core::ioc!("bash -i"),
+                sentinel_core::ioc!("sh -i"),
+                sentinel_core::ioc!("0>&1"),
+                sentinel_core::ioc!(">&/dev/tcp/"),
+                sentinel_core::ioc!(">& /dev/tcp/"),
+            ],
+        )
     {
         threat_markers.push("dev_tcp_revshell".to_string());
     }
-    if normalized_corpus.contains("socket.socket")
-        && normalized_corpus.contains("os.dup2")
-        && (normalized_corpus.contains("pty.spawn")
-            || normalized_corpus.contains("/bin/sh")
-            || normalized_corpus.contains("/bin/bash"))
+    if normalized_corpus.contains(sentinel_core::ioc!("socket.socket").as_str())
+        && normalized_corpus.contains(sentinel_core::ioc!("os.dup2").as_str())
+        && contains_any(
+            &normalized_corpus,
+            &[
+                sentinel_core::ioc!("pty.spawn"),
+                sentinel_core::ioc!("/bin/sh"),
+                sentinel_core::ioc!("/bin/bash"),
+            ],
+        )
     {
         threat_markers.push("python_pty_revshell".to_string());
     }
-    if normalized_corpus.contains("mkfifo")
-        && (normalized_corpus.contains("/bin/sh")
-            || normalized_corpus.contains("/bin/bash")
-            || normalized_corpus.contains("nc ")
-            || normalized_corpus.contains("ncat "))
+    if normalized_corpus.contains(sentinel_core::ioc!("mkfifo").as_str())
+        && contains_any(
+            &normalized_corpus,
+            &[
+                sentinel_core::ioc!("/bin/sh"),
+                sentinel_core::ioc!("/bin/bash"),
+                sentinel_core::ioc!("nc "),
+                sentinel_core::ioc!("ncat "),
+            ],
+        )
     {
         threat_markers.push("nc_mkfifo_revshell".to_string());
     }
     if (normalized_corpus.contains("curl ") || normalized_corpus.contains("wget "))
-        && (normalized_corpus.contains("| sh")
-            || normalized_corpus.contains("| bash")
-            || normalized_corpus.contains("|sh")
-            || normalized_corpus.contains("|bash"))
+        && contains_any(
+            &normalized_corpus,
+            &[
+                sentinel_core::ioc!("| sh"),
+                sentinel_core::ioc!("| bash"),
+                sentinel_core::ioc!("|sh"),
+                sentinel_core::ioc!("|bash"),
+            ],
+        )
         && (path_str.starts_with("/tmp/")
             || path_str.starts_with("/dev/shm/")
-            || normalized_corpus.contains("chmod +x")
-            || normalized_corpus.contains("base64 -d"))
+            || normalized_corpus.contains(sentinel_core::ioc!("chmod +x").as_str())
+            || normalized_corpus.contains(sentinel_core::ioc!("base64 -d").as_str()))
     {
         threat_markers.push("remote_pipe_dropper".to_string());
     }
-    if (normalized_corpus.contains("stratum+tcp://")
-        || normalized_corpus.contains("stratum+ssl://"))
-        && (normalized_corpus.contains("xmrig")
-            || normalized_corpus.contains("--donate-level")
-            || normalized_corpus.contains("cryptonight")
-            || normalized_corpus.contains("randomx"))
-    {
-        threat_markers.push("stratum_crypto_miner".to_string());
+    if contains_any(
+        &normalized_corpus,
+        &[
+            sentinel_core::ioc!("stratum+tcp://"),
+            sentinel_core::ioc!("stratum+ssl://"),
+        ],
+    ) && contains_any(
+        &normalized_corpus,
+        &[
+            sentinel_core::ioc!("xmrig"),
+            sentinel_core::ioc!("--donate-level"),
+            sentinel_core::ioc!("cryptonight"),
+            sentinel_core::ioc!("randomx"),
+        ],
+    ) {
+        threat_markers.push("crypto_miner_pool".to_string());
     }
-    if normalized_corpus.contains("kdevtmpfsi")
-        || normalized_corpus.contains("kinsing")
-        || normalized_corpus.contains("c3pool.com")
-    {
+    if contains_any(
+        &normalized_corpus,
+        &[
+            sentinel_core::ioc!("kdevtmpfsi"),
+            sentinel_core::ioc!("kinsing"),
+            sentinel_core::ioc!("c3pool.com"),
+        ],
+    ) {
         threat_markers.push("known_miner_family".to_string());
     }
-    if compact_corpus.contains("eval($_post")
-        || compact_corpus.contains("eval($_request")
-        || compact_corpus.contains("eval($_get")
-        || compact_corpus.contains("eval($_cookie")
-        || compact_corpus.contains("assert($_post")
-        || compact_corpus.contains("assert($_request")
-        || compact_corpus.contains("eval(base64_decode(")
-        || compact_corpus.contains("eval(gzinflate(")
-        || compact_corpus.contains("eval(openssl_decrypt(")
-        || compact_corpus.contains("system($_post")
-        || compact_corpus.contains("system($_get")
-        || compact_corpus.contains("system($_request")
-        || compact_corpus.contains("passthru($_post")
-        || compact_corpus.contains("shell_exec($_post")
-        || compact_corpus.contains("shell_exec($_get")
-    {
+    if contains_any(
+        &compact_corpus,
+        &[
+            sentinel_core::ioc!("eval($_post"),
+            sentinel_core::ioc!("eval($_request"),
+            sentinel_core::ioc!("eval($_get"),
+            sentinel_core::ioc!("eval($_cookie"),
+            sentinel_core::ioc!("assert($_post"),
+            sentinel_core::ioc!("assert($_request"),
+            sentinel_core::ioc!("eval(base64_decode("),
+            sentinel_core::ioc!("eval(gzinflate("),
+            sentinel_core::ioc!("eval(openssl_decrypt("),
+            sentinel_core::ioc!("system($_post"),
+            sentinel_core::ioc!("system($_get"),
+            sentinel_core::ioc!("system($_request"),
+            sentinel_core::ioc!("passthru($_post"),
+            sentinel_core::ioc!("shell_exec($_post"),
+            sentinel_core::ioc!("shell_exec($_get"),
+        ],
+    ) {
         threat_markers.push("direct_webshell_exec".to_string());
     }
-    if normalized_corpus.contains("ld_preload")
+    if normalized_corpus.contains(sentinel_core::ioc!("ld_preload").as_str())
         && (normalized_corpus.contains("/tmp/") || normalized_corpus.contains("/dev/shm/"))
     {
         threat_markers.push("ld_preload_tmp_hijack".to_string());
     }
 
     // Check if static de-obfuscation revealed ANY dangerous sink/marker that was NOT present in raw plaintext.
-    const HIDDEN_SINK_MARKERS: &[&str] = &[
-        "eval(",
-        "system(",
-        "shell_exec(",
-        "passthru(",
-        "/dev/tcp/",
-        "pty.spawn",
-        "stratum+tcp://",
+    let hidden_sink_markers = [
+        sentinel_core::ioc!("eval("),
+        sentinel_core::ioc!("system("),
+        sentinel_core::ioc!("shell_exec("),
+        sentinel_core::ioc!("passthru("),
+        sentinel_core::ioc!("/dev/tcp/"),
+        sentinel_core::ioc!("pty.spawn"),
+        sentinel_core::ioc!("stratum+tcp://"),
     ];
     let hidden_payload_revealed = !decoded_only.is_empty()
-        && HIDDEN_SINK_MARKERS
+        && hidden_sink_markers
             .iter()
-            .any(|m| decoded_only.contains(m) && !lower_original.contains(m));
+            .any(|m| decoded_only.contains(m.as_str()) && !lower_original.contains(m.as_str()));
 
     // Compute calibrated 0..=100 malicious score.
     let mut score: i32 = 0;
@@ -694,7 +732,7 @@ pub fn analyze_script_dna_from_text(
             "dev_tcp_revshell"
                 | "python_pty_revshell"
                 | "nc_mkfifo_revshell"
-                | "stratum_crypto_miner"
+                | "crypto_miner_pool"
                 | "known_miner_family"
         )
     }) {

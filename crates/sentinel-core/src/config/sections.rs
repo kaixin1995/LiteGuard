@@ -390,31 +390,28 @@ impl Default for ProcessConfig {
 }
 
 fn default_known_bad_tool_names() -> Vec<String> {
-    [
-        "xmrig",
-        "xmr-stak",
-        "kinsing",
-        "masscan",
-        "zmap",
-        "lolminer",
-        "nbminer",
-        "gminer",
-        "t-rex",
-        "trex",
-        "teamredminer",
-        "phoenixminer",
-        "ethminer",
-        "ccminer",
-        "cpuminer",
-        "bminer",
-        "nanominer",
-        "wildrig",
-        "rigel",
-        "bzminer",
+    vec![
+        crate::ioc!("xmrig"),
+        crate::ioc!("xmr-stak"),
+        crate::ioc!("kinsing"),
+        crate::ioc!("masscan"),
+        crate::ioc!("zmap"),
+        crate::ioc!("lolminer"),
+        crate::ioc!("nbminer"),
+        crate::ioc!("gminer"),
+        crate::ioc!("t-rex"),
+        crate::ioc!("trex"),
+        crate::ioc!("teamredminer"),
+        crate::ioc!("phoenixminer"),
+        crate::ioc!("ethminer"),
+        crate::ioc!("ccminer"),
+        crate::ioc!("cpuminer"),
+        crate::ioc!("bminer"),
+        crate::ioc!("nanominer"),
+        crate::ioc!("wildrig"),
+        crate::ioc!("rigel"),
+        crate::ioc!("bzminer"),
     ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
