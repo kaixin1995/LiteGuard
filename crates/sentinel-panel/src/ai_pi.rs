@@ -6625,6 +6625,22 @@ pub(super) fn guardrail_filter_copilot_actions(
                     }));
                     continue;
                 }
+                if let Some(kp) = u16::try_from(port)
+                    .ok()
+                    .and_then(sentinel_core::known_ports::lookup_known_port)
+                {
+                    if kp.class == sentinel_core::known_ports::PortClass::StandardPublicService {
+                        blocked.push(json!({
+                            "node_id": nid,
+                            "command_type": act,
+                            "reason": format!(
+                                "触发业务防中断护栏：端口 {port} 属于标准对外业务端口（{}），禁止 AI 建议公网封锁，避免误断邮箱/网站等正常业务",
+                                kp.label_zh
+                            ),
+                        }));
+                        continue;
+                    }
+                }
             }
 
             if act == "harden_ssh_password_auth"
@@ -7140,7 +7156,6 @@ fn build_offline_copilot_plan(
                 }
             }
 
-            let common_web_ports: BTreeSet<u64> = [80, 443, 8080, 8443].into_iter().collect();
             let high_risk_db_ports: BTreeSet<u64> =
                 [3306, 5432, 6379, 27017, 9200, 11211, 2375].into_iter().collect();
 
@@ -7168,6 +7183,7 @@ fn build_offline_copilot_plan(
                     .unwrap_or_default();
 
                 let mut pub_ports: Vec<String> = Vec::new();
+                let mut biz_ports: Vec<String> = Vec::new();
                 if let Some(list) = listeners_by_node.get(nid) {
                     let mut seen_p: BTreeSet<u64> = BTreeSet::new();
                     for (port, proto, proc_name) in list {
@@ -7182,12 +7198,27 @@ fn build_offline_copilot_plan(
                         } else {
                             proc_name.trim()
                         };
-                        pub_ports.push(format!("{port}/{proto}({pname})"));
+                        let known = u16::try_from(*port)
+                            .ok()
+                            .and_then(sentinel_core::known_ports::lookup_known_port);
+                        let port_desc = match known {
+                            Some(kp) => format!("{port}/{proto}({pname} · {})", kp.label_zh),
+                            None => format!("{port}/{proto}({pname})"),
+                        };
+                        if matches!(
+                            known.map(|k| k.class),
+                            Some(sentinel_core::known_ports::PortClass::StandardPublicService)
+                        ) {
+                            biz_ports.push(port_desc);
+                            continue;
+                        }
+                        pub_ports.push(port_desc);
                         if high_risk_db_ports.contains(port) {
+                            let svc_name = known.map(|k| k.label_zh).unwrap_or("高危数据/管理服务");
                             risky_count += 1;
                             recs.push(json!({
                                 "priority": "P0",
-                                "title": format!("{} 公网暴露高危数据/管理端口 {}/{}", name, port, proto),
+                                "title": format!("{} 公网暴露高危端口 {}/{}（{}）", name, port, proto, svc_name),
                                 "detail": format!("进程 {} 正在 0.0.0.0:{} 监听，建议仅限内网或本机访问。", pname, port),
                                 "safe_action": "确认无需公网直连后，可点击下方一键通过防火墙收口。"
                             }));
@@ -7197,10 +7228,8 @@ fn build_offline_copilot_plan(
                                 "node_id": nid,
                                 "command_type": "remediate_risk",
                                 "args": { "action": "firewall_block_public_port", "port": port, "protocol": proto },
-                                "reason": format!("高危服务端口 {}/{} 监听在公网地址，收口可防止外部直接扫描利用。", port, proto),
+                                "reason": format!("高危服务端口 {}/{}（{}）监听在公网地址，收口可防止外部直接扫描利用。", port, proto, svc_name),
                             }));
-                        } else if !common_web_ports.contains(port) && pub_ports.len() <= 6 {
-                            // Report non-standard ports transparently without aggressively blocking business ports
                         }
                     }
                 }
@@ -7236,13 +7265,22 @@ fn build_offline_copilot_plan(
                     })
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "22".to_string());
+                let biz_suffix = if biz_ports.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "，标准业务端口：{}",
+                        biz_ports.into_iter().take(10).collect::<Vec<_>>().join("、")
+                    )
+                };
                 evidence.push(json!(format!(
-                    "{}：SSH 端口 {}（密码认证:{}），非受保护公网监听：{}",
+                    "{}：SSH 端口 {}（密码认证:{}）{}，其他公网监听：{}",
                     name,
                     ssh_ports_label,
                     if pw_on { "开启" } else { "已关闭" },
+                    biz_suffix,
                     if pub_ports.is_empty() {
-                        "无额外非保护端口".to_string()
+                        "无".to_string()
                     } else {
                         pub_ports.into_iter().take(6).collect::<Vec<_>>().join("、")
                     }

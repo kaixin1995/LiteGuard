@@ -174,6 +174,7 @@ const BOT_SYSTEM_PROMPT: &str = r#"你是「LiteGuard AI 安全运维专家管�
      * **威胁情报**：发现明确恶意公网攻击源时，调用 `upsert_threat_intel_kb` 自动更新危险知识库。
    - **`proposals` 提案栏只放真正需要用户拍板的 L2 实体变更**（可能断网、停业务或改 SSH 登录方式的操作）：
      * 如：防火墙封禁某个明确无用的公网端口（`firewall_block_public_port`）、关闭 SSH 密码/root 登录（`harden_ssh_password_auth` / `harden_ssh_root_login`，且仅在确认已有非 root 公钥时才提！）、封禁恶意公网 IP（`temp_ban_ip` / `contain_ip`）、或在**已明确确认不需要路由转发**的前提下隔离 Mesh 端口（`isolate_mesh_ports`）。
+     * **标准对外业务端口防中断红线**：Web（80/443）、标准邮件服务器套件（SMTP 25、POP3 110、IMAP 143、SMTPS 465、Submission 587、IMAPS 993、POP3S 995、ManageSieve 4190）、DNS（53）、NTP（123）及组网/VPN（41641/51820）均属于常见正常业务端口，**严禁**对其发起 `firewall_block_public_port` 封锁提案，切勿误断邮箱或网站服务！
      * **严禁滥用 `proposals`！** 绝对不要把「评估某某用途」「核实某某变更」「复核某条告警」这种还没定性的问题包装成 `isolate_mesh_ports` 或 `triage_events` 提案让用户点「同意执行」！如果当前没有必须用户拍板的高危变更，`proposals` 必须为空数组 `[]`！
 6. 请严格返回单个 JSON 对象（不要用代码块包裹额外废话），格式如下：
 {
@@ -491,8 +492,13 @@ fn build_proposal_execution_details(
                 "firewall_block_public_port" => {
                     let port = args["port"].as_u64().unwrap_or(0);
                     let proto = args["protocol"].as_str().unwrap_or("tcp");
+                    let svc_tag = u16::try_from(port)
+                        .ok()
+                        .and_then(sentinel_core::known_ports::lookup_known_port)
+                        .map(|kp| format!("（{}）", kp.label_zh))
+                        .unwrap_or_default();
                     (
-                        format!("限制公网访问 {target_label} 的 {port}/{proto} 端口，收敛公网暴露面。"),
+                        format!("限制公网访问 {target_label} 的 {port}/{proto}{svc_tag} 端口，收敛公网暴露面。"),
                         "将阻断公网入站访问该端口（自动保留局域网/Tailscale/SSH 管理通道），如为对外业务请勿同意。".to_string(),
                         vec![format!("在节点防火墙添加公网入站拦截规则：DROP {port}/{proto}（保留局域网/内网通道）")],
                         cli_preview,

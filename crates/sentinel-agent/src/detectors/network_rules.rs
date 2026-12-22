@@ -804,6 +804,8 @@ impl PortPolicy {
 
     fn is_expected_public(&self, port: u16) -> bool {
         self.expected_public.contains(&port)
+            || (!self.is_high_risk(port)
+                && sentinel_core::known_ports::is_standard_public_service_port(port))
     }
 
     fn is_high_risk(&self, port: u16) -> bool {
@@ -817,27 +819,7 @@ impl PortPolicy {
 }
 
 fn known_port_profile(port: u16) -> Option<&'static str> {
-    match port {
-        11211 => Some("Memcached"),
-        2375 | 2376 => Some("Docker API"),
-        2379 | 2380 => Some("etcd"),
-        3000 => Some("development dashboard"),
-        3306 => Some("MySQL or MariaDB"),
-        3389 => Some("RDP"),
-        5432 => Some("PostgreSQL"),
-        5601 => Some("Kibana"),
-        5672 | 15672 => Some("RabbitMQ"),
-        5900 | 5901 => Some("VNC"),
-        5984 => Some("CouchDB"),
-        5985 | 5986 => Some("WinRM"),
-        6379 => Some("Redis"),
-        6443 => Some("Kubernetes API"),
-        9090 => Some("Prometheus or admin dashboard"),
-        9200 | 9300 => Some("Elasticsearch"),
-        10250 | 10255 => Some("Kubelet API"),
-        27017..=27019 => Some("MongoDB"),
-        _ => None,
-    }
+    sentinel_core::known_ports::lookup_known_port(port).map(|info| info.label_en)
 }
 
 struct ListenerRiskProfile {

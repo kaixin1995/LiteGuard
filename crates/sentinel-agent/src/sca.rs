@@ -768,7 +768,13 @@ fn eval_sca_008_public_listeners(
                 .and_then(|p| p.parse::<u16>().ok())
             {
                 public_ports.insert(port);
-                if !config.allowlist.listening_ports.contains(&port) {
+                let is_known_standard = !config.network.high_risk_public_ports.contains(&port)
+                    && sentinel_core::known_ports::is_standard_public_service_port(port);
+                let is_expected = config.allowlist.listening_ports.contains(&port)
+                    || config.network.expected_public_ports.contains(&port)
+                    || config.network.public_listen_allowlist.contains(&port)
+                    || is_known_standard;
+                if !is_expected {
                     unexpected_ports.insert(port);
                 }
             }
@@ -781,20 +787,43 @@ fn eval_sca_008_public_listeners(
             "本次扫描未采集到监听套接字快照（非 Linux 宿主机或采集降级）".to_string(),
         )
     } else if !unexpected_ports.is_empty() {
-        let list: Vec<String> = unexpected_ports.iter().map(u16::to_string).collect();
+        let list: Vec<String> = unexpected_ports
+            .iter()
+            .map(|p| {
+                if let Some(info) = sentinel_core::known_ports::lookup_known_port(*p) {
+                    format!("{p}({})", info.service)
+                } else {
+                    p.to_string()
+                }
+            })
+            .collect();
         (
             ScaStatus::Fail,
             format!(
-                "发现未在 allowlist.listening_ports 中的公网绑定端口: {}（不主动关闭任何业务端口）",
+                "发现未在业务预期清单中的公网绑定端口: {}（已自动识别标准网站/邮箱/DNS/组网端口，不主动关闭业务端口）",
                 list.join(", ")
             ),
         )
     } else {
+        let recognized_summary: Vec<String> = public_ports
+            .iter()
+            .filter_map(|p| {
+                sentinel_core::known_ports::lookup_known_port(*p)
+                    .map(|info| format!("{p} {}", info.service))
+            })
+            .take(12)
+            .collect();
+        let suffix = if recognized_summary.is_empty() {
+            String::new()
+        } else {
+            format!("，已智能识别：{}", recognized_summary.join(", "))
+        };
         (
             ScaStatus::Pass,
             format!(
-                "所有公网监听端口均在业务预期清单中（共 {} 个）",
-                public_ports.len()
+                "所有公网监听端口均在标准业务或预期清单中（共 {} 个{}）",
+                public_ports.len(),
+                suffix
             ),
         )
     };

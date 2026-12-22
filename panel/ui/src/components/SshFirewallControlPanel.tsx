@@ -22,6 +22,7 @@ import {
   fetchNodesV2,
   reauthSession,
 } from "@/lib/api";
+import { lookupKnownPort } from "@/lib/knownPorts";
 import type {
   AuthUser,
   Language,
@@ -221,6 +222,21 @@ export function SshFirewallControlPanel({
     }
   }
 
+  function confirmPublicPortBlock(port: number, protocol: string): boolean {
+    const known = lookupKnownPort(port);
+    if (known?.portClass === "standard_public") {
+      const svcLabel = language === "en" ? known.labelEn : known.labelZh;
+      return window.confirm(
+        text(
+          language,
+          `⚠️ 业务防中断提醒：端口 ${port}/${protocol} 属于标准对外业务端口（${svcLabel}）。\n\n禁止公网访问会立刻导致外部邮箱收发、网站或基础服务中断！是否确认仍要阻断？`,
+          `Warning: Port ${port}/${protocol} is a standard public business service (${svcLabel}). Blocking public access will disrupt external mail/web traffic. Proceed anyway?`,
+        ),
+      );
+    }
+    return true;
+  }
+
   async function handleManualBlock(e: React.FormEvent) {
     e.preventDefault();
     const port = Number(manualPort.trim());
@@ -236,6 +252,9 @@ export function SshFirewallControlPanel({
           `Port ${port} is anti-lockout protected.`,
         ),
       );
+      return;
+    }
+    if (!confirmPublicPortBlock(port, manualProto)) {
       return;
     }
     await dispatchRemediation(`禁止公网 ${port}/${manualProto}`, {
@@ -722,11 +741,12 @@ export function SshFirewallControlPanel({
               <table className="lg-table">
                 <thead>
                   <tr>
-                    <th>{text(language, "端口 / 协议", "Port")}</th>
-                    <th>{text(language, "绑定地址", "Bind Addr")}</th>
+                    <th className="lg-nowrap">{text(language, "端口 / 协议", "Port")}</th>
+                    <th className="lg-nowrap">{text(language, "识别服务", "Service")}</th>
+                    <th className="lg-nowrap">{text(language, "绑定地址", "Bind Addr")}</th>
                     <th>{text(language, "进程", "Process")}</th>
-                    <th>{text(language, "公网状态", "Public Status")}</th>
-                    {canOperate && <th>{text(language, "操作", "Action")}</th>}
+                    <th className="lg-nowrap">{text(language, "公网状态", "Public Status")}</th>
+                    {canOperate && <th className="lg-nowrap">{text(language, "操作", "Action")}</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -738,24 +758,45 @@ export function SshFirewallControlPanel({
                       item.local_addr === "::1" ||
                       item.scope === "loopback";
                     const isBlocked = blockedSet.has(key);
+                    const known = lookupKnownPort(item.local_port);
+                    const svcText =
+                      (language === "en" ? known?.labelEn : known?.labelZh) ||
+                      item.known_service ||
+                      item.service_hint ||
+                      "";
                     return (
                       <tr key={key}>
-                        <td className="mono"><strong>{key}</strong></td>
-                        <td className="mono">{item.local_addr}</td>
+                        <td className="mono lg-nowrap"><strong>{key}</strong></td>
+                        <td className="lg-nowrap">
+                          {known?.portClass === "standard_public" ? (
+                            <span className="lg-badge info" title={text(language, "标准对外业务端口，AI 不会自动封禁", "Standard public service protected from AI auto-block")}>
+                              {svcText}
+                            </span>
+                          ) : known?.portClass === "high_risk_internal" || item.service_hint ? (
+                            <span className="lg-badge high">{svcText}</span>
+                          ) : svcText ? (
+                            <span className="lg-badge unknown">{svcText}</span>
+                          ) : (
+                            <span style={{ fontSize: 12, color: "var(--lg-muted)" }}>-</span>
+                          )}
+                        </td>
+                        <td className="mono lg-nowrap">{item.local_addr}</td>
                         <td className="mono">{item.process_name || "-"}</td>
-                        <td>
+                        <td className="lg-nowrap">
                           {isProtected ? (
                             <span className="lg-badge pass">{text(language, "防失联锁定", "Protected")}</span>
                           ) : isLoopback ? (
                             <span className="lg-badge unknown">{text(language, "仅本机回环", "Loopback Only")}</span>
                           ) : isBlocked ? (
                             <span className="lg-badge high">{text(language, "已禁公网", "Public Blocked")}</span>
+                          ) : known?.portClass === "standard_public" ? (
+                            <span className="lg-badge pass">{text(language, "标准业务放行", "Standard Open")}</span>
                           ) : (
                             <span className="lg-badge warn">{text(language, "公网/网卡放行", "Open")}</span>
                           )}
                         </td>
                         {canOperate && (
-                          <td>
+                          <td className="lg-nowrap">
                             {isProtected || isLoopback ? (
                               <span style={{ fontSize: 12, color: "var(--lg-muted)" }}>-</span>
                             ) : isBlocked ? (
@@ -778,13 +819,14 @@ export function SshFirewallControlPanel({
                                 type="button"
                                 className="lg-btn sm danger"
                                 disabled={Boolean(busyKey)}
-                                onClick={() =>
+                                onClick={() => {
+                                  if (!confirmPublicPortBlock(item.local_port, item.protocol)) return;
                                   void dispatchRemediation(`禁止公网 ${key}`, {
                                     action: "firewall_block_public_port",
                                     port: item.local_port,
                                     protocol: item.protocol,
-                                  })
-                                }
+                                  });
+                                }}
                               >
                                 {text(language, "禁止公网", "Block Public")}
                               </button>

@@ -499,7 +499,7 @@ impl Default for NetworkConfig {
 }
 
 fn default_expected_public_ports() -> Vec<u16> {
-    vec![22, 80, 443]
+    vec![22, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995, 4190]
 }
 
 fn default_high_risk_public_ports() -> Vec<u16> {
@@ -510,7 +510,7 @@ fn default_high_risk_public_ports() -> Vec<u16> {
 }
 
 fn default_public_listen_allowlist() -> Vec<u16> {
-    vec![22, 80, 443]
+    vec![22, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995, 4190]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

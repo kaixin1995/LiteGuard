@@ -973,6 +973,8 @@ export interface V2LiveNetworkItem {
   pid: string;
   scope: "public" | "mesh" | "internal" | "loopback" | string;
   service_hint?: string;
+  known_service?: string;
+  known_service_category?: string;
   is_mesh_target?: boolean;
   intel_hit?: boolean;
   intel_feed?: string;

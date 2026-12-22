@@ -30,6 +30,7 @@ import {
   syncNetworkGeoMmdbV2,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
+import { lookupKnownPort } from "@/lib/knownPorts";
 import type {
   AuthUser,
   Language,
@@ -629,35 +630,56 @@ export function LiveNetworkPanel({
               <table className="lg-table">
                 <thead>
                   <tr>
-                    <th>{text(language, "节点", "Node")}</th>
-                    <th>{text(language, "方向 / 状态", "Direction")}</th>
-                    <th>{text(language, "本地端点", "Local")}</th>
+                    <th className="lg-nowrap">{text(language, "节点", "Node")}</th>
+                    <th className="lg-nowrap">{text(language, "方向 / 状态", "Direction")}</th>
+                    <th className="lg-nowrap">{text(language, "本地端点", "Local")}</th>
                     <th>{text(language, "对端端点", "Remote")}</th>
                     <th>{text(language, "进程", "Process")}</th>
-                    <th>{text(language, "风险 / 情报", "Intel / Status")}</th>
-                    <th>{text(language, "操作", "Action")}</th>
+                    <th className="lg-nowrap">{text(language, "风险 / 情报", "Intel / Status")}</th>
+                    <th className="lg-nowrap">{text(language, "操作", "Action")}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {data.items.map((item) => {
                     const hasRemoteTarget = item.direction === "outbound" && Boolean(item.remote_addr) && item.scope !== "loopback";
+                    const targetPort = item.direction === "listening" ? item.local_port : item.remote_port;
+                    const known = lookupKnownPort(targetPort);
+                    const knownLabel =
+                      (language === "en" ? known?.labelEn : known?.labelZh) ||
+                      item.known_service ||
+                      "";
                     return (
                       <tr key={item.id}>
-                        <td className="mono">{item.node_name}</td>
-                        <td>
+                        <td className="mono lg-nowrap">{item.node_name}</td>
+                        <td className="lg-nowrap">
                           <span className={`lg-badge ${item.socket_state === "syn_sent" ? "high" : item.direction === "outbound" ? "medium" : "info"}`}>
                             {item.direction === "listening" ? text(language, "监听", "LISTEN") : text(language, `出站 ${item.socket_state}`, `OUT ${item.socket_state}`)}
                           </span>{" "}
                           <small className="mono">{item.protocol}/{item.scope}</small>
                         </td>
-                        <td className="mono">
+                        <td className="mono lg-nowrap">
                           {item.local_addr || "*"}:{item.local_port}
-                          {item.service_hint && <div style={{ fontSize: 11, color: "var(--lg-warning)" }}>{item.service_hint}</div>}
+                          {item.service_hint ? (
+                            <div style={{ fontSize: 11, fontFamily: "var(--font-sans, system-ui)", color: "var(--lg-warning)" }}>
+                              {item.service_hint}
+                            </div>
+                          ) : item.direction === "listening" && knownLabel ? (
+                            <div style={{ fontSize: 11, fontFamily: "var(--font-sans, system-ui)", color: "var(--lg-accent, #2563eb)" }}>
+                              {knownLabel}
+                            </div>
+                          ) : null}
                         </td>
                         <td className="mono">
                           {item.remote_addr ? (
                             <>
-                              <div>{item.remote_addr}:{item.remote_port}</div>
+                              <div>
+                                {item.remote_addr}:{item.remote_port}
+                                {item.direction === "outbound" && knownLabel && !item.service_hint && (
+                                  <span style={{ fontSize: 11, marginLeft: 6, fontFamily: "var(--font-sans, system-ui)", color: "var(--lg-muted)" }}>
+                                    · {knownLabel}
+                                  </span>
+                                )}
+                              </div>
                               {item.remote_geo_label && (
                                 <div
                                   style={{
@@ -887,21 +909,21 @@ export function SecurityReportModal({
                     <table className="lg-table">
                       <thead>
                         <tr>
-                          <th>ID</th>
-                          <th>{text(language, "基线项目", "Check")}</th>
-                          <th>{text(language, "级别", "Severity")}</th>
-                          <th>{text(language, "状态", "Status")}</th>
-                          <th>{text(language, "依据", "Evidence")}</th>
+                          <th className="lg-nowrap">ID</th>
+                          <th className="lg-col-title">{text(language, "基线项目", "Check")}</th>
+                          <th className="lg-nowrap">{text(language, "级别", "Severity")}</th>
+                          <th className="lg-nowrap">{text(language, "状态", "Status")}</th>
+                          <th className="lg-col-evidence">{text(language, "依据", "Evidence")}</th>
                         </tr>
                       </thead>
                       <tbody>
                         {report.sca_checks.slice(0, 20).map((chk) => (
                           <tr key={`${chk.node_id}-${chk.check_id}`}>
-                            <td className="mono">{chk.check_id}</td>
-                            <td>{chk.title}</td>
-                            <td><SeverityBadge severity={chk.severity} language={language} /></td>
-                            <td><CheckStatusBadge status={chk.status} language={language} /></td>
-                            <td className="mono" style={{ fontSize: 12 }}>{chk.evidence_summary}</td>
+                            <td className="mono lg-nowrap">{chk.check_id}</td>
+                            <td className="lg-col-title">{chk.title}</td>
+                            <td className="lg-nowrap"><SeverityBadge severity={chk.severity} language={language} /></td>
+                            <td className="lg-nowrap"><CheckStatusBadge status={chk.status} language={language} /></td>
+                            <td className="mono lg-col-evidence" style={{ fontSize: 12 }}>{chk.evidence_summary}</td>
                           </tr>
                         ))}
                       </tbody>

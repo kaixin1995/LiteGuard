@@ -7,6 +7,7 @@ pub mod event;
 pub mod evidence_schema;
 pub mod finding;
 pub mod knowledge_pack;
+pub mod known_ports;
 pub mod panel_auth;
 pub mod severity;
 pub mod time_window;

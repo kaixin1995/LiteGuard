@@ -4583,14 +4583,22 @@ async fn ai_offline_advisor_generates_fleet_and_policy_reports_without_external_
             json!({ "command_type": "exec_shell", "args": { "cmd": "rm -rf /" }, "node_id": "node-guard-test" }),
             json!({ "command_type": "temp_ban_ip", "args": { "ip": "127.0.0.1", "ttl_seconds": 600 }, "node_id": "node-guard-test" }),
             json!({ "command_type": "remediate_risk", "args": { "action": "firewall_block_public_port", "port": 27413, "protocol": "tcp" }, "node_id": "node-guard-test" }),
+            json!({ "command_type": "remediate_risk", "args": { "action": "firewall_block_public_port", "port": 25, "protocol": "tcp" }, "node_id": "node-guard-test" }),
+            json!({ "command_type": "remediate_risk", "args": { "action": "firewall_block_public_port", "port": 465, "protocol": "tcp" }, "node_id": "node-guard-test" }),
+            json!({ "command_type": "remediate_risk", "args": { "action": "firewall_block_public_port", "port": 587, "protocol": "tcp" }, "node_id": "node-guard-test" }),
+            json!({ "command_type": "remediate_risk", "args": { "action": "firewall_block_public_port", "port": 993, "protocol": "tcp" }, "node_id": "node-guard-test" }),
+            json!({ "command_type": "remediate_risk", "args": { "action": "firewall_block_public_port", "port": 4190, "protocol": "tcp" }, "node_id": "node-guard-test" }),
+            json!({ "command_type": "remediate_risk", "args": { "action": "firewall_block_public_port", "port": 443, "protocol": "tcp" }, "node_id": "node-guard-test" }),
             json!({ "command_type": "remediate_risk", "args": { "action": "harden_ssh_password_auth" }, "node_id": "node-guard-test" }),
+            json!({ "command_type": "remediate_risk", "args": { "action": "firewall_block_public_port", "port": 6379, "protocol": "tcp" }, "node_id": "node-guard-test", "title": "收口公网 Redis 端口" }),
             json!({ "command_type": "remediate_risk", "args": { "action": "enable_dangerous_cmd_guard" }, "node_id": "node-guard-test", "title": "安全开启拦截" }),
         ];
         let (allowed, blocked) =
             crate::ai_pi::guardrail_filter_copilot_actions(&conn, &hostile, "node-guard-test");
-        assert_eq!(allowed.len(), 1, "only safe allowlisted action should survive");
-        assert_eq!(allowed[0]["args"]["action"], "enable_dangerous_cmd_guard");
-        assert_eq!(blocked.len(), 4, "all 4 unsafe actions must be vetoed by guardrail");
+        assert_eq!(allowed.len(), 2, "only safe allowlisted + high-risk DB port block should survive");
+        assert_eq!(allowed[0]["args"]["port"], json!(6379));
+        assert_eq!(allowed[1]["args"]["action"], "enable_dangerous_cmd_guard");
+        assert_eq!(blocked.len(), 10, "all 10 unsafe or standard business-port actions must be vetoed by guardrail");
     }
 
     // Batch review endpoint enforces <=100 cap and records accepted reviews cleanly

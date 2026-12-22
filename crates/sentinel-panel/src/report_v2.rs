@@ -408,6 +408,11 @@ pub(crate) fn query_live_network_items(
             remote_port
         };
         let service_hint = risky_service_label(target_port).unwrap_or("");
+        let known_info = u16::try_from(target_port)
+            .ok()
+            .and_then(sentinel_core::known_ports::lookup_known_port);
+        let known_service = known_info.map(|k| k.label_zh).unwrap_or("");
+        let known_service_category = known_info.map(|k| k.category).unwrap_or("");
         let risk_priority = if intel_hit.is_some() {
             0_u8
         } else if direction == "outbound" && socket_state == "syn_sent" {
@@ -444,6 +449,8 @@ pub(crate) fn query_live_network_items(
                 "pid": pid,
                 "scope": scope,
                 "service_hint": service_hint,
+                "known_service": known_service,
+                "known_service_category": known_service_category,
                 "is_mesh_target": is_mesh_target,
                 "intel_hit": intel_hit.is_some(),
                 "intel_feed": intel_hit.map(|h| h.feed_name.as_str()).unwrap_or(""),
