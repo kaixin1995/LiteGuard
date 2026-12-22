@@ -1408,7 +1408,7 @@ export function AiButlerWorkspace({
                     ? text(language, "长期安全记忆库", "Security Memory Bank")
                     : !compact && activeSession?.title
                       ? activeSession.title
-                      : text(language, "AI 安全运维管家", "AI Security Butler")}
+                      : text(language, "灵盾 · 安全管家", "Aegis · Security Butler")}
               </strong>
               {hideScopeSelect && activeNodeName && (
                 <span className="lg-badge info mono" style={{ fontSize: 10.5, padding: "1px 7px" }}>
@@ -1768,7 +1768,7 @@ export function AiButlerWorkspace({
                       <div className="lg-bot-avatar lg">
                         <Bot size={24} />
                       </div>
-                      <h2>{text(language, "LiteGuard AI 安全运维管家", "LiteGuard AI Security Butler")}</h2>
+                      <h2>{text(language, "灵盾 · 安全管家", "Aegis · Security Butler")}</h2>
                       <p>
                         {text(
                           language,
@@ -1822,10 +1822,39 @@ export function AiButlerWorkspace({
                             <div className="lg-bot-msg-col">
                               <div className="lg-bot-ai-meta">
                                 <div className="lg-bot-ai-meta-left">
-                                  <strong>{msg.provider_name || text(language, "AI 安全管家", "AI Butler")}</strong>
-                                  {msg.model_name && (
-                                    <span className="lg-bot-model-chip mono">{msg.model_name}</span>
-                                  )}
+                                  <strong
+                                    title={
+                                      msg.provider_name || msg.model_name
+                                        ? text(
+                                            language,
+                                            `驱动引擎：${[msg.provider_name, msg.model_name].filter(Boolean).join(" / ")}`,
+                                            `Engine: ${[msg.provider_name, msg.model_name].filter(Boolean).join(" / ")}`,
+                                          )
+                                        : undefined
+                                    }
+                                  >
+                                    {text(language, "灵盾", "Aegis")}
+                                  </strong>
+                                  <span
+                                    className="lg-bot-model-chip"
+                                    title={
+                                      msg.provider_name || msg.model_name
+                                        ? text(
+                                            language,
+                                            `底层引擎：${[msg.provider_name, msg.model_name].filter(Boolean).join(" · ")}`,
+                                            `Powered by ${[msg.provider_name, msg.model_name].filter(Boolean).join(" · ")}`,
+                                          )
+                                        : undefined
+                                    }
+                                  >
+                                    {!msg.model_name &&
+                                    (!msg.provider_name ||
+                                      msg.provider_name.includes("离线") ||
+                                      msg.provider_name.includes("本地") ||
+                                      msg.provider_name.toLowerCase().includes("local"))
+                                      ? text(language, "本地安全引擎", "Local Engine")
+                                      : text(language, "安全管家", "Security Butler")}
+                                  </span>
                                   {msg.tool_calls_count > 0 && (
                                     <span className="lg-bot-trace-chip">
                                       <Sparkles size={11} />
@@ -2416,7 +2445,7 @@ export function AiButlerInboxCard({
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Bot size={17} style={{ color: "var(--lg-accent)" }} />
           <h3 style={{ margin: 0 }}>
-            {text(language, "AI 安全管家 · 待您拍板", "AI Security Butler · Approvals")}
+            {text(language, "灵盾管家 · 待您拍板", "Aegis · Approvals")}
           </h3>
           <span className={`lg-badge ${proposals.length > 0 ? "warn" : "pass"}`}>
             {proposals.length > 0
@@ -2669,7 +2698,7 @@ export function AiButlerFloatingLauncher({
         type="button"
         className="lg-bot-fab-dock"
         style={{ bottom: 26 }}
-        title={text(language, "展开 AI 安全管家", "Expand AI Security Bot")}
+        title={text(language, "展开灵盾安全管家", "Expand Aegis Security Butler")}
         onClick={() => {
           toggleDocked(false);
           onOpen();
@@ -2704,7 +2733,7 @@ export function AiButlerFloatingLauncher({
       <button
         type="button"
         className="lg-bot-fab-main"
-        title={text(language, "点击打开 AI 管家 · 按住可拖动位置", "Click to open · Drag to reposition")}
+        title={text(language, "点击打开灵盾管家 · 按住可拖动位置", "Click to open Aegis · Drag to reposition")}
         onPointerDown={handlePointerDown}
         onClick={() => {
           if (justDraggedRef.current) {
@@ -2715,7 +2744,7 @@ export function AiButlerFloatingLauncher({
         }}
       >
         <Bot size={17} />
-        <span>{text(language, "AI 管家", "AI Bot")}</span>
+        <span>{text(language, "灵盾管家", "Aegis")}</span>
         {pendingCount > 0 && (
           <span
             style={{
@@ -2864,7 +2893,7 @@ export function AiButlerFloatingDrawer({
           <GripHorizontal size={15} style={{ opacity: 0.72, flexShrink: 0 }} />
           <Bot size={16} style={{ flexShrink: 0 }} />
           <span style={{ fontWeight: 600, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {text(language, "AI 安全管家", "AI Security Bot")}
+            {text(language, "灵盾 · 安全管家", "Aegis · Security Butler")}
           </span>
           {pendingCount > 0 && (
             <span

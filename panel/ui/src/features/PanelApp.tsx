@@ -148,9 +148,9 @@ const CONSOLE_MENUS: MenuItem[] = [
     group: "system",
     path: "/ai",
     zh: "AI 安全管家",
-    en: "AI Butler",
-    descZh: "自主巡检排障、离线查杀隔离、威胁情报与组网防失联",
-    descEn: "Autonomous patrol, local AV engine, threat intel, and mesh defense",
+    en: "Aegis AI",
+    descZh: "灵盾守护 · 自主巡检排障、离线查杀、威胁情报与组网防失联",
+    descEn: "Aegis Guard · Autonomous patrol, local AV engine, threat intel, and mesh defense",
     icon: <Bot size={17} />,
   },
   {
@@ -782,11 +782,11 @@ export function PanelApp() {
                 className="lg-btn sm primary"
                 type="button"
                 onClick={() => setBotDrawerOpen((v) => !v)}
-                title={text(language, "随时呼出 AI 安全运维管家 Bot", "Open AI Security Bot")}
+                title={text(language, "随时呼出灵盾安全管家", "Open Aegis Security Butler")}
                 style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
               >
                 <Bot size={14} />
-                <span>{text(language, "AI 管家", "AI Bot")}</span>
+                <span>{text(language, "灵盾管家", "Aegis")}</span>
                 {botPendingCount > 0 && (
                   <span
                     style={{
