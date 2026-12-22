@@ -2652,7 +2652,7 @@ fn pi_autonomous_l1_tool_schemas() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["suppress_noise", "auto_quarantine", "escalate_alert", "observe_only"] },
                     "confidence": { "type": "integer", "description": "50..=99 (use >=95 for auto_quarantine only on high-certainty malware)" },
                     "scope_node_id": { "type": "string", "description": "Optional node UUID; empty string means fleet-wide" },
-                    "rule_id": { "type": "string", "description": "Optional LiteGuard rule_id such as WEB-001, PERSIST-001, SERVICE-002" },
+                    "rule_id": { "type": "string", "description": "Optional LiteGuard rule_id such as FILE-002, PERSIST-001, SERVICE-001, PROC-001" },
                     "sha256": { "type": "string", "description": "Optional exact 64-hex file SHA-256" },
                     "simhash": { "type": "string", "description": "Optional 16-hex 64-bit structural SimHash" },
                     "path_glob": { "type": "string", "description": "Optional specific path or glob (never broad wildcard for benign)" },
@@ -3684,6 +3684,21 @@ pub(super) async fn execute_readonly_security_tool(
                 created_by: tool_ctx.actor_name.clone(),
                 updated_at: Utc::now().to_rfc3339(),
             };
+            // Anti-prompt-injection guardrail: AI-distilled auto_quarantine rules must bind to an exact sha256/simhash or >= 2 concrete tokens.
+            if kb_rule.action == "auto_quarantine" {
+                let has_exact_hash = kb_rule.match_spec.sha256.is_some()
+                    || kb_rule.match_spec.simhash.is_some();
+                let token_specificity = kb_rule.match_spec.content_tokens_all.len()
+                    + usize::from(!kb_rule.match_spec.content_tokens_any.is_empty());
+                if !has_exact_hash && token_specificity < 2 {
+                    return json!({
+                        "ok": false,
+                        "error": "ai_auto_quarantine_too_broad",
+                        "detail": "防提示词注入护栏：AI 蒸馏的自动隔离规则必须绑定精确 sha256/simhash 或至少 2 组高特异性恶意脚本特征词，否则请改用 escalate_alert。"
+                    })
+                    .to_string();
+                }
+            }
             let db_res = {
                 let Ok(conn) = state.repo.connection.lock() else {
                     return json!({ "ok": false, "error": "db_lock" }).to_string();

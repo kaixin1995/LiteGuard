@@ -283,14 +283,18 @@ pub async fn run_scan(config: SentinelConfig, options: ScanOptions) -> SentinelR
         &options.scan_root,
         options.persist && options.active_response,
     );
-    if local_brain_report.benign_suppressed_count > 0
-        || local_brain_report.auto_quarantined_count > 0
-    {
+    if local_brain_report.auto_quarantined_count > 0 {
         warn!(
             benign_suppressed = local_brain_report.benign_suppressed_count,
             auto_quarantined = local_brain_report.auto_quarantined_count,
             dna_analyzed = local_brain_report.dna_analyzed_count,
-            "local security engine evaluated findings offline"
+            "local security engine auto-quarantined high-confidence malicious scripts offline"
+        );
+    } else if local_brain_report.benign_suppressed_count > 0 {
+        debug!(
+            benign_suppressed = local_brain_report.benign_suppressed_count,
+            dna_analyzed = local_brain_report.dna_analyzed_count,
+            "local security engine suppressed verified benign findings offline"
         );
     }
     if local_brain_report.evaluated_count > 0 {

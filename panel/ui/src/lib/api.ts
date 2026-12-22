@@ -1534,7 +1534,9 @@ export async function humanCorrectKnowledgeV2(body: {
   rule_skipped_reason: string;
   superseded_rule_ids: string[];
   pack_version: number;
+  scope_all_nodes?: boolean;
   restore_command?: Record<string, unknown> | null;
+  restore_error?: string;
 }> {
   return fetchV2Json("/knowledge/correct", {
     method: "POST",

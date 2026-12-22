@@ -85,6 +85,8 @@ export function SecurityBrainView({
 }) {
   const isAdmin = currentUser?.role === "admin";
   const canOperate = currentUser?.role === "admin" || currentUser?.role === "operator";
+  const canManageGlobalRules = isAdmin || Boolean(currentUser?.all_nodes);
+  const canCreateInCurrentScope = canOperate && (canManageGlobalRules || Boolean(selectedNodeId));
 
   const [data, setData] = useState<V2KnowledgeOverview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -120,13 +122,16 @@ export function SecurityBrainView({
     try {
       const res = await fetchKnowledgeOverviewV2();
       setData(res);
-      onQuarantineCountChange?.(res.counts?.active_quarantined ?? 0);
+      const scopedActive = (res.quarantine_entries ?? []).filter(
+        (e) => e.status === "quarantined" && (!selectedNodeId || e.node_id === selectedNodeId),
+      ).length;
+      onQuarantineCountChange?.(scopedActive);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [onQuarantineCountChange]);
+  }, [onQuarantineCountChange, selectedNodeId]);
 
   useEffect(() => {
     void loadOverview();
@@ -154,8 +159,14 @@ export function SecurityBrainView({
     return list.filter((e) => e.node_id === selectedNodeId);
   }, [data?.quarantine_entries, selectedNodeId]);
 
+  const visibleCorrections = useMemo(() => {
+    const list = data?.recent_corrections ?? [];
+    if (!selectedNodeId) return list;
+    return list.filter((c) => !c.node_id || c.node_id === selectedNodeId);
+  }, [data?.recent_corrections, selectedNodeId]);
+
   async function handleToggleAutoQuarantine(enabled: boolean, threshold: number) {
-    if (!canOperate) return;
+    if (!isAdmin) return;
     setBusyMsg(text(language, "正在更新自动隔离策略并签发新版本知识包...", "Updating auto-quarantine settings..."));
     setError("");
     setNotice("");
@@ -240,6 +251,10 @@ export function SecurityBrainView({
 
   async function handleToggleRule(rule: V2KnowledgeRule) {
     if (!canOperate) return;
+    if (!canManageGlobalRules && !rule.scope_node_id) {
+      setError(text(language, "全局规则仅限管理员或全节点运维调整。", "Only admins or all-node operators can modify global rules."));
+      return;
+    }
     setError("");
     try {
       await patchKnowledgeRuleV2(rule.id, { enabled: !rule.enabled });
@@ -251,6 +266,18 @@ export function SecurityBrainView({
 
   async function handleDeleteRule(rule: V2KnowledgeRule) {
     if (!canOperate) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(
+        text(
+          language,
+          `确定删除规则「${rule.title}」？删除后将立即签发新版本知识包下发至节点。`,
+          `Delete rule "${rule.title}"? A new knowledge pack version will be pushed to nodes.`,
+        ),
+      )
+    ) {
+      return;
+    }
     setError("");
     try {
       const res = await deleteKnowledgeRuleV2(rule.id);
@@ -263,7 +290,7 @@ export function SecurityBrainView({
 
   async function handleCreateRule(e: React.FormEvent) {
     e.preventDefault();
-    if (!canOperate || !ruleTitle.trim()) return;
+    if (!canCreateInCurrentScope || !ruleTitle.trim()) return;
     setBusyMsg(text(language, "正在校验防投毒护栏并签发新版本知识包...", "Validating & saving knowledge rule..."));
     setError("");
     setNotice("");
@@ -361,8 +388,20 @@ export function SecurityBrainView({
     }
   }
 
-  async function handleDeleteFeed(id: string) {
+  async function handleDeleteFeed(id: string, name: string) {
     if (!isAdmin) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(
+        text(
+          language,
+          `确定移除远程特征库订阅「${name}」？已导入的规则不会自动删除。`,
+          `Remove remote feed "${name}"? Already imported rules remain until deleted.`,
+        ),
+      )
+    ) {
+      return;
+    }
     setError("");
     try {
       await deleteKnowledgeFeedV2(id);
@@ -488,11 +527,18 @@ export function SecurityBrainView({
       <div className="lg-card">
         <div className="lg-card-body lg-brain-control-bar">
           <div className="lg-brain-control-left">
-            <label className="lg-brain-switch-label">
+            <label
+              className="lg-brain-switch-label"
+              title={
+                isAdmin
+                  ? undefined
+                  : text(language, "全局自动隔离开关仅限管理员修改", "Admin only")
+              }
+            >
               <input
                 type="checkbox"
                 checked={data?.auto_quarantine_enabled ?? true}
-                disabled={!canOperate || Boolean(busyMsg)}
+                disabled={!isAdmin || Boolean(busyMsg)}
                 onChange={(e) =>
                   void handleToggleAutoQuarantine(
                     e.target.checked,
@@ -514,7 +560,8 @@ export function SecurityBrainView({
             <select
               className="lg-select"
               style={{ width: "auto", minWidth: 138 }}
-              disabled={!canOperate || Boolean(busyMsg)}
+              disabled={!isAdmin || Boolean(busyMsg)}
+              title={isAdmin ? undefined : text(language, "全局阈值仅限管理员修改", "Admin only")}
               value={data?.auto_quarantine_threshold ?? 95}
               onChange={(e) =>
                 void handleToggleAutoQuarantine(
@@ -568,6 +615,15 @@ export function SecurityBrainView({
                     DNA {n.stats?.dna_analyzed_files}
                   </span>
                 )}
+                {n.last_error && (
+                  <span
+                    className="lg-badge critical"
+                    style={{ fontSize: 10.5 }}
+                    title={n.last_error}
+                  >
+                    {text(language, "同步异常", "Sync Error")}
+                  </span>
+                )}
               </div>
             ))}
           </div>
@@ -606,10 +662,20 @@ export function SecurityBrainView({
                   <div style={{ display: "grid", gap: 4, minWidth: 0, flex: 1 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       <span className="lg-badge info">{item.node_name}</span>
-                      <span className={`lg-badge ${item.status === "quarantined" ? "critical" : "pass"}`}>
+                      <span
+                        className={`lg-badge ${
+                          item.status === "quarantined"
+                            ? "critical"
+                            : item.status === "purged"
+                              ? "unknown"
+                              : "pass"
+                        }`}
+                      >
                         {item.status === "quarantined"
                           ? text(language, "已无损隔离", "Quarantined")
-                          : text(language, "已原位还原", "Restored")}
+                          : item.status === "purged"
+                            ? text(language, "已永久清除", "Purged")
+                            : text(language, "已原位还原", "Restored")}
                       </span>
                       <span className="mono" style={{ fontSize: 12.5, fontWeight: 600, wordBreak: "break-all" }}>
                         {item.original_path}
@@ -681,6 +747,12 @@ export function SecurityBrainView({
               <button
                 type="button"
                 className="lg-btn sm primary"
+                disabled={!canCreateInCurrentScope}
+                title={
+                  canCreateInCurrentScope
+                    ? undefined
+                    : text(language, "请先在右上角选择您有权限管理的服务器节点", "Select an authorized server first")
+                }
                 onClick={() => setShowAddRule((v) => !v)}
               >
                 <Plus size={13} />
@@ -777,7 +849,7 @@ export function SecurityBrainView({
                     className="lg-input mono"
                     value={ruleSha256}
                     onChange={(e) => setRuleSha256(e.target.value)}
-                    placeholder="64 位十六进制哈希"
+                    placeholder={text(language, "64 位十六进制哈希", "64-char hex SHA-256")}
                   />
                 </label>
                 <label>
@@ -812,9 +884,11 @@ export function SecurityBrainView({
                 <button type="button" className="lg-btn sm" onClick={() => setShowAddRule(false)}>
                   {text(language, "取消", "Cancel")}
                 </button>
-                <button type="submit" className="lg-btn sm primary" disabled={Boolean(busyMsg)}>
+                <button type="submit" className="lg-btn sm primary" disabled={Boolean(busyMsg) || !canCreateInCurrentScope}>
                   <Lock size={13} />
-                  {text(language, "保存并下发全网（P100 锁定）", "Save & Push Fleet-Wide (P100)")}
+                  {selectedNodeId
+                    ? text(language, "保存并下发当前节点（P100 锁定）", "Save for Selected Node (P100)")
+                    : text(language, "保存并下发全网（P100 锁定）", "Save & Push Fleet-Wide (P100)")}
                 </button>
               </div>
             </form>
@@ -845,7 +919,7 @@ export function SecurityBrainView({
                       <span className={`lg-badge ${vMeta.cls}`} style={{ fontSize: 11 }}>{vMeta.label}</span>
                       <strong style={{ fontSize: 13.5 }}>{rule.title}</strong>
                       <span className="mono" style={{ fontSize: 11, color: "var(--lg-muted)" }}>
-                        {rule.confidence}% · 命中 {rule.hit_count}
+                        {rule.confidence}% · {text(language, `命中 ${rule.hit_count}`, `Hits ${rule.hit_count}`)}
                       </span>
                     </div>
                     {rule.explanation_zh && (
@@ -859,7 +933,7 @@ export function SecurityBrainView({
                       </div>
                     )}
                   </div>
-                  {canOperate && (
+                  {canOperate && (canManageGlobalRules || Boolean(rule.scope_node_id)) && (
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                       <button
                         type="button"
@@ -977,7 +1051,7 @@ export function SecurityBrainView({
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <strong style={{ fontSize: 13 }}>{f.name}</strong>
-                        <span className={`lg-badge ${f.last_status === "ok" ? "pass" : f.last_status === "error" ? "danger" : "unknown"}`}>
+                        <span className={`lg-badge ${f.last_status === "ok" ? "pass" : f.last_status === "error" ? "critical" : "unknown"}`}>
                           {f.last_status === "ok"
                             ? text(language, `已同步 (${f.rules_imported} 条)`, `Synced (${f.rules_imported})`)
                             : f.last_status === "error"
@@ -1009,7 +1083,7 @@ export function SecurityBrainView({
                         <button
                           type="button"
                           className="lg-bot-icon-btn"
-                          onClick={() => void handleDeleteFeed(f.id)}
+                          onClick={() => void handleDeleteFeed(f.id, f.name)}
                           aria-label="delete feed"
                         >
                           <Trash2 size={13} />
@@ -1029,10 +1103,10 @@ export function SecurityBrainView({
               <Lock size={15} style={{ color: "var(--lg-ok, #16a34a)" }} />
               <h3>{text(language, "人工纠偏与权威覆盖记录", "Human Correction & Override Audit")}</h3>
             </div>
-            <span className="lg-badge unknown">{data?.recent_corrections?.length ?? 0}</span>
+            <span className="lg-badge unknown">{visibleCorrections.length}</span>
           </div>
           <div className="lg-card-body">
-            {(data?.recent_corrections?.length ?? 0) === 0 ? (
+            {visibleCorrections.length === 0 ? (
               <div className="lg-notice" style={{ fontSize: 12.5 }}>
                 {text(
                   language,
@@ -1042,7 +1116,7 @@ export function SecurityBrainView({
               </div>
             ) : (
               <div className="lg-stack" style={{ gap: 8 }}>
-                {data!.recent_corrections.map((c) => (
+                {visibleCorrections.map((c) => (
                   <div key={c.id} className="lg-brain-feed-row">
                     <div style={{ display: "grid", gap: 3, minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>

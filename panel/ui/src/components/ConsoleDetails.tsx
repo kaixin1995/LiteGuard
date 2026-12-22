@@ -119,6 +119,8 @@ export function EventDetailDrawer({
   const [reason, setReason] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [restoreDispatched, setRestoreDispatched] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState("");
   const [aiResult, setAiResult] = useState<V2AiAnalysis | null>(null);
@@ -147,6 +149,8 @@ export function EventDetailDrawer({
   useEffect(() => {
     if (target) {
       setSaveMessage("");
+      setActionError("");
+      setRestoreDispatched(false);
       setReason("");
       setAiResult(null);
       setAiError("");
@@ -180,6 +184,7 @@ export function EventDetailDrawer({
     if (!target || !canReview) return;
     setSaving(true);
     setSaveMessage("");
+    setActionError("");
     setError("");
     try {
       await submitEventReviewV2(target.id, {
@@ -192,7 +197,7 @@ export function EventDetailDrawer({
       await load();
       await onReviewed();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -228,12 +233,17 @@ export function EventDetailDrawer({
   const isKillChain = detail?.rule_id === "CHAIN-001" || Boolean(killchainStages);
   const quickSummary = detail ? getPlainRuleQuickSummary(detail.rule_id, language) : null;
 
+  const isAllNodesActor = currentUser?.role === "admin" || Boolean(currentUser?.all_nodes);
+
   async function submitHumanCorrection(verdict: "benign" | "malicious") {
     if (!target || !detail || !canReview) return;
     setSaving(true);
     setSaveMessage("");
+    setActionError("");
     setError("");
     try {
+      // Malicious confirmation from an admin/all-nodes operator locks fleet-wide; benign defaults to current node.
+      const wantFleetWide = verdict === "malicious" && isAllNodesActor;
       const res = await humanCorrectKnowledgeV2({
         event_id: target.id,
         target_type: detail.target_type || target.target_type,
@@ -243,23 +253,36 @@ export function EventDetailDrawer({
         sha256: dnaSha256 || undefined,
         simhash: dnaSimhash || undefined,
         verdict,
-        scope_all_nodes: false,
+        scope_all_nodes: wantFleetWide,
         note: reason.trim() || undefined,
         restore_quarantine_entry_id: verdict === "benign" && quarantineEntryId ? quarantineEntryId : undefined,
       });
       setReason("");
+      if (res.restore_command) setRestoreDispatched(true);
+      const scopeLabel = res.scope_all_nodes
+        ? text(language, "全网节点", "all fleet nodes")
+        : text(language, `节点 ${detail.node_name}`, `node ${detail.node_name}`);
       const msg = res.created_kb_rule_id
         ? text(
             language,
-            `已人工纠偏并写入最高优先级知识库规则 ${res.created_kb_rule_id}（知识库 v${res.pack_version}），全网节点将自动学习${res.restore_command ? "，并已下发隔离文件无损还原" : ""}。`,
-            `Human correction locked (${res.created_kb_rule_id}, KB v${res.pack_version}).`,
+            `已人工纠偏并写入最高优先级规则 ${res.created_kb_rule_id}（知识库 v${res.pack_version}），将同步至${scopeLabel}${res.restore_command ? "，并已下发隔离文件无损还原" : ""}。`,
+            `Human correction locked (${res.created_kb_rule_id}, KB v${res.pack_version}) for ${scopeLabel}.`,
           )
         : res.rule_skipped_reason || text(language, "已记录人工纠偏结论。", "Correction saved.");
       setSaveMessage(msg);
+      if (res.restore_error) {
+        setActionError(
+          text(
+            language,
+            `信任规则已生效，但自动下发还原指令失败：${res.restore_error}`,
+            `Trust rule saved, but automatic file restore dispatch failed: ${res.restore_error}`,
+          ),
+        );
+      }
       await load();
       await onReviewed();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -269,6 +292,7 @@ export function EventDetailDrawer({
     if (!detail || !quarantineEntryId || !canReview) return;
     setSaving(true);
     setSaveMessage("");
+    setActionError("");
     setError("");
     try {
       const res = await restoreQuarantineFileV2({
@@ -279,6 +303,7 @@ export function EventDetailDrawer({
         trust_as_benign: true,
         overwrite: false,
       });
+      setRestoreDispatched(true);
       setSaveMessage(
         text(
           language,
@@ -289,7 +314,7 @@ export function EventDetailDrawer({
       await load();
       await onReviewed();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -373,10 +398,10 @@ export function EventDetailDrawer({
                   <div className="lg-card-body" style={{ display: "grid", gap: 6, fontSize: 12.5 }}>
                     {localBrainReason && <div>{localBrainReason}</div>}
                     <div className="mono" style={{ fontSize: 11.5, color: "var(--lg-muted)", display: "flex", gap: 10, flexWrap: "wrap" }}>
-                      {localBrainRuleId && <span>规则: {localBrainRuleId}</span>}
-                      {localBrainAction && <span>动作: {localBrainAction}</span>}
-                      {dnaScore && <span>DNA 风险分: {dnaScore}/100</span>}
-                      {dnaEntropy && <span>熵值: {dnaEntropy}</span>}
+                      {localBrainRuleId && <span>{text(language, "规则", "Rule")}: {localBrainRuleId}</span>}
+                      {localBrainAction && <span>{text(language, "动作", "Action")}: {localBrainAction}</span>}
+                      {dnaScore && <span>{text(language, "DNA 风险分", "DNA Score")}: {dnaScore}/100</span>}
+                      {dnaEntropy && <span>{text(language, "熵值", "Entropy")}: {dnaEntropy}</span>}
                       {dnaSimhash && <span>SimHash: {dnaSimhash}</span>}
                     </div>
                     {dnaSha256 && (
@@ -386,20 +411,25 @@ export function EventDetailDrawer({
                     )}
                     {quarantineEntryId && canReview && (
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
-                        <span className="lg-badge critical">
-                          {text(language, `已无损隔离 · ${quarantineEntryId}`, `Quarantined · ${quarantineEntryId}`)}
+                        <span className={`lg-badge ${restoreDispatched ? "pass" : "critical"}`}>
+                          {restoreDispatched
+                            ? text(language, `已下发还原 · ${quarantineEntryId}`, `Restore Sent · ${quarantineEntryId}`)
+                            : text(language, `已无损隔离 · ${quarantineEntryId}`, `Quarantined · ${quarantineEntryId}`)}
                         </span>
                         <button
                           type="button"
                           className="lg-btn sm primary"
-                          disabled={saving}
+                          disabled={saving || restoreDispatched}
                           onClick={() => void handleQuickRestoreQuarantine()}
                         >
                           <ArchiveRestore size={13} />
-                          {text(language, "一键无损还原并教引擎信任", "Restore & Trust File")}
+                          {restoreDispatched
+                            ? text(language, "已下发还原", "Restore Dispatched")
+                            : text(language, "一键无损还原并教引擎信任", "Restore & Trust File")}
                         </button>
                       </div>
                     )}
+                    {actionError && <div className="lg-notice danger" style={{ marginTop: 4 }}>{actionError}</div>}
                   </div>
                 </div>
               )}
@@ -635,6 +665,7 @@ export function EventDetailDrawer({
                           onChange={(e) => setReason(e.target.value)}
                         />
                       </label>
+                      {actionError && <div className="lg-notice danger">{actionError}</div>}
                       {saveMessage && <div className="status-banner-ok">{saveMessage}</div>}
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                         <button className="lg-btn primary" type="submit" disabled={saving}>
@@ -645,20 +676,26 @@ export function EventDetailDrawer({
                           className="lg-btn"
                           disabled={saving}
                           onClick={() => void submitHumanCorrection("benign")}
-                          title={text(language, "写入 P100 人工锁定信任规则，并覆盖冲突的 AI 判定", "Lock P100 human benign rule")}
+                          title={text(language, "写入当前节点 P100 人工锁定信任规则，并覆盖冲突的 AI 判定", "Lock P100 human benign rule for this node")}
                         >
                           <ShieldCheck size={14} />
-                          {text(language, "纠偏为误报 · 教引擎记住", "Correct Benign & Teach")}
+                          {text(language, "纠偏为误报 · 教本节点记住", "Correct Benign & Teach Node")}
                         </button>
                         <button
                           type="button"
                           className="lg-btn"
                           disabled={saving}
                           onClick={() => void submitHumanCorrection("malicious")}
-                          title={text(language, "写入 P100 人工锁定恶意特征，全网节点自动学习", "Lock P100 human malicious rule")}
+                          title={
+                            isAllNodesActor
+                              ? text(language, "写入 P100 人工锁定恶意特征，全网节点自动学习", "Lock P100 human malicious rule fleet-wide")
+                              : text(language, "写入当前节点 P100 人工锁定恶意特征", "Lock P100 human malicious rule for this node")
+                          }
                         >
                           <Lock size={14} />
-                          {text(language, "确认恶意 · 锁定全网特征", "Confirm Malicious & Lock")}
+                          {isAllNodesActor
+                            ? text(language, "确认恶意 · 锁定全网特征", "Confirm Malicious · Fleet Lock")
+                            : text(language, "确认恶意 · 锁定本节点特征", "Confirm Malicious · Node Lock")}
                         </button>
                       </div>
                     </form>

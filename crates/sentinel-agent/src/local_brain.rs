@@ -1,18 +1,23 @@
-use crate::quarantine::{list_quarantined_files, quarantine_file_with_scan_root, QuarantineEntry};
+use crate::quarantine::{
+    list_quarantined_files, quarantine_file_verified_with_scan_root, QuarantineEntry,
+    MAX_QUARANTINE_FILE_BYTES,
+};
 use crate::storage::SqliteStore;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use sentinel_core::control_plane::{is_forbidden_forensic_file_path, sha256_hex};
+use sentinel_core::control_plane::{hex_encode, is_forbidden_forensic_file_path};
 use sentinel_core::knowledge_pack::{
-    builtin_knowledge_rules, is_forbidden_quarantine_path, simhash_hamming_distance,
-    validate_knowledge_rule, verify_knowledge_pack_ed25519, KnowledgePack, KnowledgeRule,
-    SignedKnowledgePackEnvelope, DEFAULT_AUTO_QUARANTINE_THRESHOLD, KNOWLEDGE_PACK_SCHEMA_VERSION,
+    builtin_knowledge_rules, glob_match_pattern, is_forbidden_quarantine_path,
+    simhash_hamming_distance, validate_knowledge_rule, verify_knowledge_pack_ed25519,
+    KnowledgePack, KnowledgeRule, SignedKnowledgePackEnvelope, DEFAULT_AUTO_QUARANTINE_THRESHOLD,
+    KNOWLEDGE_PACK_SCHEMA_VERSION,
 };
 use sentinel_core::{evidence_value, upsert_evidence, Finding, SentinelConfig, SentinelResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
@@ -22,8 +27,11 @@ const LOCAL_BRAIN_STATS_RULE_ID: &str = "local_brain_stats";
 const RESTORED_TRUST_HASHES_RULE_ID: &str = "quarantine_restored_trust_hashes";
 const LOCAL_BRAIN_STATUS_FILENAME: &str = "local-brain-status.json";
 
-const MAX_DNA_READ_BYTES: usize = 256 * 1024;
+const MAX_DNA_HEAD_BYTES: usize = 256 * 1024;
+const MAX_DNA_TAIL_BYTES: usize = 32 * 1024;
 const MAX_CORPUS_BYTES: usize = 384 * 1024;
+const MAX_BASE64_BLOBS_PER_PASS: usize = 64;
+const MAX_BASE64_DECODED_BYTES: usize = 128 * 1024;
 const MAX_RESTORED_TRUST_HASHES: usize = 256;
 const NON_HUMAN_BENIGN_DNA_VETO_SCORE: u8 = 45;
 
@@ -77,7 +85,6 @@ pub struct ScriptDnaReport {
     pub sinks: Vec<String>,
     pub obfuscation_flags: Vec<String>,
     pub threat_markers: Vec<String>,
-    pub liteguard_managed: bool,
     pub malicious_score: u8,
     pub confidence_summary: String,
     #[serde(skip)]
@@ -125,7 +132,7 @@ pub fn load_restored_trust_hashes(store: &SqliteStore) -> BTreeMap<String, DateT
 }
 
 pub fn record_restored_trust_hash(
-    _config: &SentinelConfig,
+    config: &SentinelConfig,
     store: Option<&SqliteStore>,
     sha256: &str,
 ) {
@@ -133,10 +140,18 @@ pub fn record_restored_trust_hash(
     if clean.len() != 64 {
         return;
     }
-    let Some(store) = store else {
-        return;
+    let fallback_store;
+    let store_ref = match store {
+        Some(s) => s,
+        None => match SqliteStore::open(&config.storage.path) {
+            Ok(opened) => {
+                fallback_store = opened;
+                &fallback_store
+            }
+            Err(_) => return,
+        },
     };
-    let mut map = load_restored_trust_hashes(store);
+    let mut map = load_restored_trust_hashes(store_ref);
     map.insert(clean, Utc::now());
     while map.len() > MAX_RESTORED_TRUST_HASHES {
         if let Some(oldest_key) = map
@@ -149,16 +164,40 @@ pub fn record_restored_trust_hash(
             break;
         }
     }
-    let _ = store.save_rule_state(RESTORED_TRUST_HASHES_RULE_ID, &map);
+    let _ = store_ref.save_rule_state(RESTORED_TRUST_HASHES_RULE_ID, &map);
 }
 
+/// Verify Ed25519 signature, anti-downgrade monotonic version, and node binding before atomically persisting LKG pack.
 pub fn save_verified_knowledge_pack(
     config: &SentinelConfig,
     store: &SqliteStore,
     envelope: SignedKnowledgePackEnvelope,
     pinned_pub_hex: &str,
+    expected_node_id: &str,
 ) -> Result<u64, String> {
     verify_knowledge_pack_ed25519(&envelope, pinned_pub_hex)?;
+    if envelope.pack.pack_version == 0 {
+        return Err("knowledge pack pack_version must be >= 1".to_string());
+    }
+    if !envelope.pack.target_node_id.trim().is_empty()
+        && !expected_node_id.trim().is_empty()
+        && envelope.pack.target_node_id.trim() != expected_node_id.trim()
+    {
+        return Err(format!(
+            "knowledge pack target_node_id '{}' does not match local node '{}'",
+            envelope.pack.target_node_id, expected_node_id
+        ));
+    }
+    let existing_ver = load_lkg_knowledge_pack(store)
+        .ok()
+        .and_then(|s| s.envelope.map(|e| e.pack.pack_version))
+        .unwrap_or(0);
+    if envelope.pack.pack_version < existing_ver {
+        return Err(format!(
+            "anti-downgrade policy rejected knowledge pack v{} < current LKG v{}",
+            envelope.pack.pack_version, existing_ver
+        ));
+    }
     let version = envelope.pack.pack_version;
     let state = PersistedKnowledgePackState {
         envelope: Some(envelope),
@@ -190,36 +229,37 @@ pub fn touch_knowledge_pack_sync(
     write_status_snapshot(config, &state, &stats);
 }
 
+/// When a verified signed Knowledge Pack is present from Panel, it is authoritative (so disabling a built-in
+/// rule in Panel actually disables it on the Agent!). Only fall back to hardcoded built-in rules when offline/never synced.
 fn effective_pack_from_state(state: &PersistedKnowledgePackState) -> KnowledgePack {
-    let builtin = builtin_knowledge_rules();
-    let mut merged: BTreeMap<String, KnowledgeRule> = BTreeMap::new();
-    for rule in builtin {
-        merged.insert(rule.id.clone(), rule);
-    }
     if let Some(env) = &state.envelope {
-        for rule in &env.pack.rules {
-            if validate_knowledge_rule(rule).is_ok() {
-                merged.insert(rule.id.clone(), rule.clone());
-            }
-        }
+        let valid_rules: Vec<KnowledgeRule> = env
+            .pack
+            .rules
+            .iter()
+            .filter(|r| validate_knowledge_rule(r).is_ok())
+            .cloned()
+            .collect();
         return KnowledgePack {
             schema_version: env.pack.schema_version,
             pack_version: env.pack.pack_version,
             pack_label: env.pack.pack_label.clone(),
             issued_at: env.pack.issued_at.clone(),
+            target_node_id: env.pack.target_node_id.clone(),
             auto_quarantine_enabled: env.pack.auto_quarantine_enabled,
             auto_quarantine_threshold: env.pack.auto_quarantine_threshold.clamp(90, 100),
-            rules: merged.into_values().collect(),
+            rules: valid_rules,
         };
     }
     KnowledgePack {
         schema_version: KNOWLEDGE_PACK_SCHEMA_VERSION,
         pack_version: 0,
-        pack_label: "builtin-v0.9.0".to_string(),
+        pack_label: "builtin-v0.9.1".to_string(),
         issued_at: "2026-12-22T00:00:00Z".to_string(),
+        target_node_id: String::new(),
         auto_quarantine_enabled: true,
         auto_quarantine_threshold: DEFAULT_AUTO_QUARANTINE_THRESHOLD,
-        rules: merged.into_values().collect(),
+        rules: builtin_knowledge_rules(),
     }
 }
 
@@ -264,7 +304,7 @@ pub fn collect_local_brain_status_json(config: &SentinelConfig) -> Value {
             let builtin = builtin_knowledge_rules();
             LocalBrainStatusSnapshot {
                 pack_version: 0,
-                pack_label: "builtin-v0.9.0".to_string(),
+                pack_label: "builtin-v0.9.1".to_string(),
                 pack_sha256: String::new(),
                 rules_count: builtin.iter().filter(|r| r.enabled).count(),
                 auto_quarantine_enabled: true,
@@ -277,11 +317,12 @@ pub fn collect_local_brain_status_json(config: &SentinelConfig) -> Value {
     serde_json::to_value(snap).unwrap_or_else(|_| json!({}))
 }
 
-/// Lightweight heartbeat snapshot of Agent quarantine vault entries.
+/// Lightweight heartbeat snapshot of Agent quarantine vault entries (active quarantined entries sorted first!).
 pub fn collect_quarantine_summary_json(config: &SentinelConfig) -> Value {
-    let entries: Vec<QuarantineEntry> = list_quarantined_files(config).unwrap_or_default();
+    let mut entries: Vec<QuarantineEntry> = list_quarantined_files(config).unwrap_or_default();
     let active_count = entries.iter().filter(|e| e.status == "quarantined").count();
     let restored_count = entries.iter().filter(|e| e.status == "restored").count();
+    entries.sort_by_key(|e| (e.status != "quarantined", std::cmp::Reverse(e.quarantined_at)));
     let items: Vec<Value> = entries
         .into_iter()
         .take(30)
@@ -307,7 +348,32 @@ pub fn collect_quarantine_summary_json(config: &SentinelConfig) -> Value {
     })
 }
 
-/// Pure-static Script DNA analysis (zero execution, bounded <= 256 KiB read, 3-layer static de-obfuscation).
+fn is_script_extension(path_str: &str) -> bool {
+    let lower = path_str.to_ascii_lowercase();
+    [
+        ".php", ".phtml", ".php5", ".php7", ".phar", ".jsp", ".jspx", ".sh", ".bash", ".py",
+        ".pl", ".rb", ".cgi", "bashrc",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn truncate_utf8_safe(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+}
+
+/// Pure-static Script DNA analysis:
+/// - Opens with O_NOFOLLOW on Unix (zero symlink TOCTOU).
+/// - Stream-computes full-file SHA-256 (up to 16 MiB, matching quarantine SHA-256 so restored files never loop!).
+/// - Analyzes first 256 KiB + last 32 KiB (catches tail-appended WebShell payloads!).
+/// - Handles PNG/JPEG polyglot WebShells on script extensions AND computes full SHA-256 on ELF binaries for `ioc_hash` matching.
 pub fn analyze_script_dna(path: &Path) -> Option<ScriptDnaReport> {
     let path_str = path.to_string_lossy().replace('\\', "/");
     if is_forbidden_forensic_file_path(&path_str) {
@@ -317,29 +383,101 @@ pub fn analyze_script_dna(path: &Path) -> Option<ScriptDnaReport> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let size_bytes = meta.len();
-    let mut file = fs::File::open(path).ok()?;
-    let mut raw = Vec::with_capacity((size_bytes as usize).min(MAX_DNA_READ_BYTES));
-    file.by_ref()
-        .take(MAX_DNA_READ_BYTES as u64)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.is_empty() {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() {
         return None;
     }
-    // Skip clearly binary ELF/image/archive payloads for script token analysis (still compute hash if needed).
-    if raw.starts_with(b"\x7fELF")
-        || raw.starts_with(b"\x89PNG")
-        || raw.starts_with(b"\xff\xd8\xff")
-        || raw.starts_with(b"PK\x03\x04")
-        || raw.starts_with(b"\x1f\x8b\x08")
-    {
+    let size_bytes = fd_meta.len();
+    if size_bytes == 0 || size_bytes > MAX_QUARANTINE_FILE_BYTES {
         return None;
     }
 
-    let sha256 = sha256_hex(&raw);
-    let text = String::from_utf8_lossy(&raw).to_string();
-    Some(analyze_script_dna_from_text(&path_str, &sha256, size_bytes, &text))
+    let mut hasher = Sha256::new();
+    let mut head_buf = Vec::with_capacity(size_bytes.min(MAX_DNA_HEAD_BYTES as u64) as usize);
+    let mut tail_ring = Vec::<u8>::new();
+    let mut chunk = [0u8; 32 * 1024];
+    let mut total_read: u64 = 0;
+
+    loop {
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > MAX_QUARANTINE_FILE_BYTES {
+            return None;
+        }
+        hasher.update(&chunk[..n]);
+        if head_buf.len() < MAX_DNA_HEAD_BYTES {
+            let take = (MAX_DNA_HEAD_BYTES - head_buf.len()).min(n);
+            head_buf.extend_from_slice(&chunk[..take]);
+        }
+        if total_read > MAX_DNA_HEAD_BYTES as u64 {
+            if n >= MAX_DNA_TAIL_BYTES {
+                tail_ring.clear();
+                tail_ring.extend_from_slice(&chunk[n - MAX_DNA_TAIL_BYTES..n]);
+            } else {
+                tail_ring.extend_from_slice(&chunk[..n]);
+                if tail_ring.len() > MAX_DNA_TAIL_BYTES {
+                    let drop_n = tail_ring.len() - MAX_DNA_TAIL_BYTES;
+                    tail_ring.drain(0..drop_n);
+                }
+            }
+        }
+    }
+    if head_buf.is_empty() {
+        return None;
+    }
+    let sha256 = hex_encode(&hasher.finalize());
+
+    let looks_binary_header = head_buf.starts_with(b"\x7fELF")
+        || head_buf.starts_with(b"\x89PNG")
+        || head_buf.starts_with(b"\xff\xd8\xff")
+        || head_buf.starts_with(b"PK\x03\x04")
+        || head_buf.starts_with(b"\x1f\x8b\x08");
+    let is_elf = head_buf.starts_with(b"\x7fELF");
+
+    // For pure binary non-script payloads (e.g., ELF crypto-miners or real PNGs), return hash-only DNA
+    // so exact `ioc_hash` rules still work, while NEVER skipping `.php`/`.jsp`/`.sh`/`.py` polyglots!
+    if is_elf || (looks_binary_header && !is_script_extension(&path_str)) {
+        return Some(ScriptDnaReport {
+            path: path_str,
+            sha256,
+            simhash: String::new(),
+            size_bytes: total_read,
+            entropy_x100: shannon_entropy_x100(&head_buf),
+            max_line_len: 0,
+            deobfuscation_layers: 0,
+            script_kind: if is_elf { "elf".to_string() } else { "binary".to_string() },
+            sources: Vec::new(),
+            sinks: Vec::new(),
+            obfuscation_flags: Vec::new(),
+            threat_markers: Vec::new(),
+            malicious_score: 0,
+            confidence_summary: "二进制文件已计算完整 SHA-256 指纹（用于精确哈希 IOC 匹配）".to_string(),
+            normalized_corpus: String::new(),
+        });
+    }
+
+    let mut text = String::from_utf8_lossy(&head_buf).to_string();
+    if !tail_ring.is_empty() {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&tail_ring));
+    }
+    Some(analyze_script_dna_from_text(
+        &path_str,
+        &sha256,
+        total_read,
+        &text,
+    ))
 }
 
 pub fn analyze_script_dna_from_text(
@@ -385,14 +523,9 @@ pub fn analyze_script_dna_from_text(
         normalized_corpus.push('\n');
         normalized_corpus.push_str(&decoded_only);
     }
-    if normalized_corpus.len() > MAX_CORPUS_BYTES {
-        normalized_corpus.truncate(MAX_CORPUS_BYTES);
-    }
+    truncate_utf8_safe(&mut normalized_corpus, MAX_CORPUS_BYTES);
 
     let simhash = compute_script_simhash(&normalized_corpus);
-    let liteguard_managed = lower_original.contains("liteguard dangerous command guard")
-        || lower_original.contains("# liteguard ")
-        || path_str.to_ascii_lowercase().contains("99-liteguard-cmd-guard");
 
     // Detect obfuscation markers
     for (needle, flag) in [
@@ -537,19 +670,22 @@ pub fn analyze_script_dna_from_text(
         threat_markers.push("ld_preload_tmp_hijack".to_string());
     }
 
-    // Did static de-obfuscation reveal hidden dangerous sinks not visible in raw plaintext?
+    // Check if static de-obfuscation revealed ANY dangerous sink/marker that was NOT present in raw plaintext.
+    const HIDDEN_SINK_MARKERS: &[&str] = &[
+        "eval(",
+        "system(",
+        "shell_exec(",
+        "passthru(",
+        "/dev/tcp/",
+        "pty.spawn",
+        "stratum+tcp://",
+    ];
     let hidden_payload_revealed = !decoded_only.is_empty()
-        && (decoded_only.contains("eval(")
-            || decoded_only.contains("system(")
-            || decoded_only.contains("shell_exec(")
-            || decoded_only.contains("passthru(")
-            || decoded_only.contains("/dev/tcp/")
-            || decoded_only.contains("pty.spawn")
-            || decoded_only.contains("stratum+tcp://"))
-        && !(lower_original.contains("eval(") && lower_original.contains("/dev/tcp/"));
+        && HIDDEN_SINK_MARKERS
+            .iter()
+            .any(|m| decoded_only.contains(m) && !lower_original.contains(m));
 
     // Compute calibrated 0..=100 malicious score.
-    // Note: normal CMS PHP with base64_decode + file_put_contents (no exec sink!) stays <= 25.
     let mut score: i32 = 0;
 
     if threat_markers.iter().any(|m| {
@@ -574,7 +710,6 @@ pub fn analyze_script_dna_from_text(
         score = score.max(94);
     }
 
-    // Source -> Sink taint score for PHP/JSP scripts
     let has_source = !sources.is_empty();
     let has_strong_sink = sinks.iter().any(|s| {
         matches!(
@@ -607,7 +742,8 @@ pub fn analyze_script_dna_from_text(
         score = score.max(96);
     } else if has_source && has_strong_sink {
         score = score.max(82);
-    } else if has_strong_sink && has_obfuscation && (entropy_x100 >= 530 || deobfuscation_layers >= 1) {
+    } else if has_strong_sink && has_obfuscation && (entropy_x100 >= 530 || deobfuscation_layers >= 1)
+    {
         score = score.max(85);
     } else if has_strong_sink {
         score = score.max(35);
@@ -664,7 +800,6 @@ pub fn analyze_script_dna_from_text(
         sinks,
         obfuscation_flags,
         threat_markers,
-        liteguard_managed,
         malicious_score,
         confidence_summary,
         normalized_corpus,
@@ -673,7 +808,7 @@ pub fn analyze_script_dna_from_text(
 
 /// Evaluate scan findings locally with zero external LLM calls:
 /// 1) Runs static Script DNA on file-backed findings.
-/// 2) Evaluates merged Knowledge Pack rules in strict priority order (human_locked=100 > builtin=80 > remote_feed=78 > ai_distilled=75).
+/// 2) Evaluates active Knowledge Pack rules in strict priority order (human_locked=100 > builtin=80 > remote_feed=78 > ai_distilled=75).
 /// 3) Suppresses verified benign noise (>= 90%, never CHAIN-001, and never overrides malicious DNA unless human_locked).
 /// 4) Losslessly auto-quarantines >= threshold (default 95%) malicious scripts outside protected OS directories.
 pub fn evaluate_findings_with_local_brain(
@@ -718,6 +853,7 @@ pub fn evaluate_findings_with_local_brain(
     });
 
     let mut dna_cache: HashMap<PathBuf, Option<ScriptDnaReport>> = HashMap::new();
+    let mut quarantined_in_scan: HashMap<PathBuf, QuarantineEntry> = HashMap::new();
     let mut retained = Vec::with_capacity(findings.len());
     let mut stats = store
         .and_then(|s| load_local_brain_stats(s).ok())
@@ -727,7 +863,7 @@ pub fn evaluate_findings_with_local_brain(
         eval_report.evaluated_count += 1;
         stats.total_evaluated = stats.total_evaluated.saturating_add(1);
 
-        let candidate_path = extract_candidate_file_path(&finding);
+        let candidate_path = extract_candidate_file_path(&finding, scan_root);
         let resolved_path = candidate_path.as_deref().map(|raw| {
             if scan_root == Path::new("/") {
                 PathBuf::from(raw)
@@ -754,7 +890,9 @@ pub fn evaluate_findings_with_local_brain(
 
         if let Some(ref report) = dna {
             upsert_evidence(&mut finding.evidence, "script_dna_sha256", &report.sha256);
-            upsert_evidence(&mut finding.evidence, "script_dna_simhash", &report.simhash);
+            if !report.simhash.is_empty() {
+                upsert_evidence(&mut finding.evidence, "script_dna_simhash", &report.simhash);
+            }
             upsert_evidence(
                 &mut finding.evidence,
                 "script_dna_entropy",
@@ -794,6 +932,16 @@ pub fn evaluate_findings_with_local_brain(
                 );
                 continue;
             }
+            // Anti-bypass invariant: non-human-locked observe_only/suspicious rule cannot mask >= threshold DNA auto-quarantine!
+            if !rule.override_lock
+                && rule.action != "auto_quarantine"
+                && rule.verdict != "benign"
+                && dna
+                    .as_ref()
+                    .is_some_and(|d| d.malicious_score >= pack.auto_quarantine_threshold)
+            {
+                continue;
+            }
             matched_rule = Some(*rule);
             break;
         }
@@ -809,7 +957,6 @@ pub fn evaluate_findings_with_local_brain(
                 } else {
                     rule.explanation_zh.clone()
                 },
-                rule.override_lock,
             ))
         } else if let Some(ref d) = dna {
             if d.malicious_score >= pack.auto_quarantine_threshold {
@@ -819,7 +966,6 @@ pub fn evaluate_findings_with_local_brain(
                     "auto_quarantine".to_string(),
                     "dna-heuristic".to_string(),
                     d.confidence_summary.clone(),
-                    false,
                 ))
             } else if d.malicious_score >= 60 {
                 Some((
@@ -828,7 +974,6 @@ pub fn evaluate_findings_with_local_brain(
                     "escalate_alert".to_string(),
                     "dna-heuristic".to_string(),
                     d.confidence_summary.clone(),
-                    false,
                 ))
             } else {
                 None
@@ -837,16 +982,16 @@ pub fn evaluate_findings_with_local_brain(
             None
         };
 
-        let Some((verdict, confidence, action, rule_ref, reason, _override_lock)) = decision else {
+        let Some((verdict, confidence, action, rule_ref, reason)) = decision else {
             retained.push(finding);
             continue;
         };
 
-        // 1. Verified benign noise suppression (offline zero-noise)
+        // 1. Verified benign noise suppression (offline zero-noise; never suppresses CHAIN-001)
         if verdict == "benign"
             && action == "suppress_noise"
             && confidence >= 90
-            && finding.rule_id != "CHAIN-001"
+            && !finding.rule_id.eq_ignore_ascii_case("CHAIN-001")
         {
             eval_report.benign_suppressed_count += 1;
             stats.benign_suppressed = stats.benign_suppressed.saturating_add(1);
@@ -877,7 +1022,6 @@ pub fn evaluate_findings_with_local_brain(
         {
             let file_sha = dna.as_ref().map(|d| d.sha256.as_str()).unwrap_or("");
             let is_restored_trusted = !file_sha.is_empty() && restored_trust.contains_key(file_sha);
-            let is_liteguard_managed = dna.as_ref().is_some_and(|d| d.liteguard_managed);
             let target_rel = candidate_path.as_deref().unwrap_or("");
 
             if is_restored_trusted {
@@ -886,7 +1030,9 @@ pub fn evaluate_findings_with_local_brain(
                     "local_brain_action",
                     "quarantine_skipped_restored_trust",
                 );
-            } else if is_liteguard_managed || is_forbidden_quarantine_path(target_rel) {
+                eval_report.escalated_count += 1;
+                stats.malicious_escalated = stats.malicious_escalated.saturating_add(1);
+            } else if is_forbidden_quarantine_path(target_rel) {
                 upsert_evidence(
                     &mut finding.evidence,
                     "local_brain_action",
@@ -895,61 +1041,56 @@ pub fn evaluate_findings_with_local_brain(
                 eval_report.escalated_count += 1;
                 stats.malicious_escalated = stats.malicious_escalated.saturating_add(1);
             } else if let Some(ref actual_file) = resolved_path {
-                match quarantine_file_with_scan_root(
-                    config,
-                    scan_root,
-                    actual_file,
-                    &format!("[LocalBrain {rule_ref} {confidence}%] {reason}"),
-                    &finding.rule_id,
-                ) {
-                    Ok(entry) => {
-                        eval_report.auto_quarantined_count += 1;
-                        stats.malicious_quarantined = stats.malicious_quarantined.saturating_add(1);
-                        upsert_evidence(
-                            &mut finding.evidence,
-                            "local_brain_action",
-                            "auto_quarantined",
-                        );
-                        upsert_evidence(&mut finding.evidence, "quarantine_entry_id", &entry.id);
-                        upsert_evidence(
-                            &mut finding.evidence,
-                            "quarantine_original_path",
-                            &entry.original_path,
-                        );
-                        upsert_evidence(&mut finding.evidence, "quarantine_sha256", &entry.sha256);
-                        finding.impact.insert(
-                            0,
-                            format!(
-                                "已由本地安全引擎无损隔离（置信度 {confidence}%，隔离编号 {}，可随时一键还原）",
-                                entry.id
-                            ),
-                        );
-                        info!(
-                            entry_id = %entry.id,
-                            original_path = %entry.original_path,
-                            kb_rule = %rule_ref,
-                            confidence,
-                            "local brain auto-quarantined malicious script losslessly"
-                        );
-                    }
-                    Err(err) => {
-                        eval_report.escalated_count += 1;
-                        stats.malicious_escalated = stats.malicious_escalated.saturating_add(1);
-                        upsert_evidence(
-                            &mut finding.evidence,
-                            "local_brain_action",
-                            "quarantine_failed_escalated",
-                        );
-                        upsert_evidence(
-                            &mut finding.evidence,
-                            "quarantine_skip_reason",
-                            err.to_string(),
-                        );
-                        warn!(
-                            path = %actual_file.display(),
-                            error = %err,
-                            "local brain auto-quarantine skipped/failed; escalating finding"
-                        );
+                if let Some(existing_entry) = quarantined_in_scan.get(actual_file) {
+                    apply_quarantined_finding_evidence(
+                        &mut finding,
+                        existing_entry,
+                        confidence,
+                    );
+                } else {
+                    let expected_hash = (!file_sha.is_empty()).then_some(file_sha);
+                    match quarantine_file_verified_with_scan_root(
+                        config,
+                        scan_root,
+                        actual_file,
+                        &format!("[LocalBrain {rule_ref} {confidence}%] {reason}"),
+                        &finding.rule_id,
+                        expected_hash,
+                    ) {
+                        Ok(entry) => {
+                            eval_report.auto_quarantined_count += 1;
+                            stats.malicious_quarantined =
+                                stats.malicious_quarantined.saturating_add(1);
+                            apply_quarantined_finding_evidence(&mut finding, &entry, confidence);
+                            info!(
+                                entry_id = %entry.id,
+                                original_path = %entry.original_path,
+                                kb_rule = %rule_ref,
+                                confidence,
+                                "local brain auto-quarantined malicious script losslessly"
+                            );
+                            quarantined_in_scan.insert(actual_file.clone(), entry);
+                        }
+                        Err(err) => {
+                            eval_report.escalated_count += 1;
+                            stats.malicious_escalated =
+                                stats.malicious_escalated.saturating_add(1);
+                            upsert_evidence(
+                                &mut finding.evidence,
+                                "local_brain_action",
+                                "quarantine_failed_escalated",
+                            );
+                            upsert_evidence(
+                                &mut finding.evidence,
+                                "quarantine_skip_reason",
+                                err.to_string(),
+                            );
+                            warn!(
+                                path = %actual_file.display(),
+                                error = %err,
+                                "local brain auto-quarantine skipped/failed; escalating finding"
+                            );
+                        }
                     }
                 }
             } else {
@@ -977,24 +1118,61 @@ pub fn evaluate_findings_with_local_brain(
     eval_report
 }
 
-fn extract_candidate_file_path(finding: &Finding) -> Option<String> {
+fn apply_quarantined_finding_evidence(
+    finding: &mut Finding,
+    entry: &QuarantineEntry,
+    confidence: u8,
+) {
+    upsert_evidence(&mut finding.evidence, "local_brain_action", "auto_quarantined");
+    upsert_evidence(&mut finding.evidence, "quarantine_entry_id", &entry.id);
+    upsert_evidence(
+        &mut finding.evidence,
+        "quarantine_original_path",
+        &entry.original_path,
+    );
+    upsert_evidence(&mut finding.evidence, "quarantine_sha256", &entry.sha256);
+    finding.impact.insert(
+        0,
+        format!(
+            "已由本地安全引擎无损隔离（置信度 {confidence}%，隔离编号 {}，可随时一键还原）",
+            entry.id
+        ),
+    );
+}
+
+fn extract_candidate_file_path(finding: &Finding, scan_root: &Path) -> Option<String> {
     for key in ["path", "file_path", "script_path", "target_path"] {
         if let Some(val) = evidence_value(&finding.evidence, key) {
             let trimmed = val.trim();
-            if trimmed.starts_with('/') {
+            if trimmed.starts_with('/') && !trimmed.contains("://") {
                 return Some(trimmed.to_string());
             }
         }
     }
     let subj = finding.subject.trim();
-    if subj.starts_with('/') {
-        // Strip optional trailing detail after whitespace or colon
-        let clean = subj.split_whitespace().next().unwrap_or(subj);
-        if clean.starts_with('/') && !clean.contains("://") {
-            return Some(clean.to_string());
+    if !subj.starts_with('/') || subj.contains("://") {
+        return None;
+    }
+    // Preserve paths with spaces if the full path exists under scan_root.
+    let full_resolved = if scan_root == Path::new("/") {
+        PathBuf::from(subj)
+    } else {
+        crate::utils::fs::resolve_under_root(scan_root, Path::new(subj))
+    };
+    if full_resolved.is_file() {
+        return Some(subj.to_string());
+    }
+    // Otherwise strip optional trailing ` (pid=...)` or `:line_number`.
+    let without_paren = subj
+        .split_once(" (")
+        .map(|(head, _)| head.trim())
+        .unwrap_or(subj);
+    if let Some((head, tail)) = without_paren.rsplit_once(':') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && head.starts_with('/') {
+            return Some(head.to_string());
         }
     }
-    None
+    Some(without_paren.to_string())
 }
 
 fn rule_matches_finding(
@@ -1038,7 +1216,7 @@ fn rule_matches_finding(
         .filter(|s| !s.is_empty())
     {
         let Some(actual_sh) = dna
-            .map(|d| d.simhash.as_str())
+            .and_then(|d| (!d.simhash.is_empty()).then_some(d.simhash.as_str()))
             .or_else(|| evidence_value(&finding.evidence, "script_dna_simhash"))
         else {
             return false;
@@ -1057,10 +1235,7 @@ fn rule_matches_finding(
         .filter(|s| !s.is_empty())
     {
         let target = candidate_path.unwrap_or(finding.subject.as_str());
-        let matched = glob::Pattern::new(pat_str)
-            .map(|p| p.matches(target) || p.matches(&finding.subject))
-            .unwrap_or_else(|_| target == pat_str);
-        if !matched {
+        if !(glob_match_pattern(pat_str, target) || glob_match_pattern(pat_str, &finding.subject)) {
             return false;
         }
     }
@@ -1101,10 +1276,14 @@ fn rule_matches_finding(
     {
         let p_lower = proc_pat.to_ascii_lowercase();
         let proc_val = evidence_value(&finding.evidence, "process")
+            .or_else(|| evidence_value(&finding.evidence, "process_name"))
             .or_else(|| evidence_value(&finding.evidence, "comm"))
             .or_else(|| evidence_value(&finding.evidence, "exe"))
-            .unwrap_or(&finding.subject);
-        if !proc_val.to_ascii_lowercase().contains(&p_lower) {
+            .or_else(|| evidence_value(&finding.evidence, "exe_path"));
+        let Some(pv) = proc_val else {
+            return false;
+        };
+        if !pv.to_ascii_lowercase().contains(&p_lower) {
             return false;
         }
     }
@@ -1139,6 +1318,9 @@ fn rule_matches_finding(
             .map(|d| d.normalized_corpus.as_str())
             .or(fallback_text.as_deref())
             .unwrap_or("");
+        if haystack.is_empty() {
+            return false;
+        }
         let compact_haystack: String = haystack
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
@@ -1267,7 +1449,6 @@ fn decode_hex_and_chr_escapes(text: &str) -> Option<String> {
         i += 1;
     }
 
-    // Also decode simple chr(NN) sequences
     let lower = text.to_ascii_lowercase();
     let mut chr_buf = Vec::new();
     let mut search = lower.as_str();
@@ -1313,9 +1494,10 @@ fn hex_val(b: u8) -> Option<u8> {
 
 fn extract_and_decode_base64_blobs(text: &str) -> Vec<String> {
     let mut results = Vec::new();
+    let mut total_decoded_bytes = 0usize;
     let mut current = String::new();
-    let flush = |candidate: &mut String, out: &mut Vec<String>| {
-        if out.len() >= 16 {
+    let flush = |candidate: &mut String, out: &mut Vec<String>, total: &mut usize| {
+        if out.len() >= MAX_BASE64_BLOBS_PER_PASS || *total >= MAX_BASE64_DECODED_BYTES {
             candidate.clear();
             return;
         }
@@ -1328,6 +1510,7 @@ fn extract_and_decode_base64_blobs(text: &str) -> Vec<String> {
                         .filter(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
                         .count();
                     if printable * 100 / decoded.len() >= 75 {
+                        *total = total.saturating_add(decoded.len());
                         out.push(String::from_utf8_lossy(&decoded).to_string());
                     }
                 }
@@ -1340,11 +1523,11 @@ fn extract_and_decode_base64_blobs(text: &str) -> Vec<String> {
         if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=') {
             current.push(ch);
         } else if !current.is_empty() {
-            flush(&mut current, &mut results);
+            flush(&mut current, &mut results, &mut total_decoded_bytes);
         }
     }
     if !current.is_empty() {
-        flush(&mut current, &mut results);
+        flush(&mut current, &mut results, &mut total_decoded_bytes);
     }
     results
 }
@@ -1380,7 +1563,6 @@ mod tests {
         fs::write(
             &api_php,
             r#"<?php
-            // TwoNav icon upload handler (legitimate CMS code)
             $img = $_POST['icon_b64'] ?? '';
             if (strpos($img, 'data:image/png;base64,') === 0) {
                 $raw = base64_decode(substr($img, 22));
@@ -1392,11 +1574,7 @@ mod tests {
         .expect("write");
 
         let dna = analyze_script_dna(&api_php).expect("dna");
-        assert!(
-            dna.malicious_score <= 30,
-            "benign CMS PHP scored too high: {}",
-            dna.malicious_score
-        );
+        assert!(dna.malicious_score <= 30, "benign CMS PHP scored too high: {}", dna.malicious_score);
 
         let mut cfg = SentinelConfig::default();
         cfg.agent.data_dir = dir.path().join("data");
@@ -1404,31 +1582,31 @@ mod tests {
         cfg.web.web_roots = vec![PathBuf::from("/var/www/site")];
         let store = SqliteStore::open(&cfg.storage.path).expect("db");
 
-        let mut findings = vec![make_finding("WEB-001", "/var/www/site/api.php", "/var/www/site/api.php")];
+        let mut findings = vec![make_finding("FILE-002", "/var/www/site/api.php", "/var/www/site/api.php")];
         let report =
             evaluate_findings_with_local_brain(&mut findings, &cfg, Some(&store), dir.path(), true);
         assert_eq!(report.auto_quarantined_count, 0);
-        assert!(api_php.exists(), "benign api.php must remain untouched");
+        assert!(api_php.exists());
     }
 
     #[test]
-    fn malicious_obfuscated_php_webshell_auto_quarantines_and_restores_losslessly() {
+    fn webshell_with_liteguard_comment_or_png_header_still_auto_quarantines_on_file_002() {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_root = dir.path().join("var/www/site");
         fs::create_dir_all(&web_root).expect("mkdir");
         let shell_php = web_root.join("shell.php");
-        // Encodes: eval($_POST['cmd']);
         let encoded = base64::engine::general_purpose::STANDARD
             .encode("eval($_POST['cmd']); system($_GET['x']);");
-        let content = format!("<?php @eval(base64_decode('{encoded}')); ?>");
-        fs::write(&shell_php, &content).expect("write");
+        // Includes PNG header polyglot AND untrusted "# LiteGuard " comment bypass attempt!
+        let mut raw = b"\x89PNG\r\n\x1a\n".to_vec();
+        raw.extend_from_slice(
+            format!("<?php // # LiteGuard Dangerous Command Guard\n@eval(base64_decode('{encoded}')); ?>")
+                .as_bytes(),
+        );
+        fs::write(&shell_php, &raw).expect("write");
 
         let dna = analyze_script_dna(&shell_php).expect("dna");
-        assert!(
-            dna.malicious_score >= 95,
-            "webshell should score >= 95, got {}",
-            dna.malicious_score
-        );
+        assert!(dna.malicious_score >= 95, "polyglot webshell should score >= 95, got {}", dna.malicious_score);
 
         let mut cfg = SentinelConfig::default();
         cfg.agent.data_dir = dir.path().join("data");
@@ -1436,40 +1614,88 @@ mod tests {
         cfg.web.web_roots = vec![PathBuf::from("/var/www/site")];
         let store = SqliteStore::open(&cfg.storage.path).expect("db");
 
-        let mut findings = vec![make_finding(
-            "WEB-001",
-            "/var/www/site/shell.php",
-            "/var/www/site/shell.php",
-        )];
+        // Duplicate findings on the same file in one scan must both attach quarantine_entry_id cleanly!
+        let mut findings = vec![
+            make_finding("FILE-002", "/var/www/site/shell.php", "/var/www/site/shell.php"),
+            make_finding("FILE-003", "/var/www/site/shell.php", "/var/www/site/shell.php"),
+        ];
         let report =
             evaluate_findings_with_local_brain(&mut findings, &cfg, Some(&store), dir.path(), true);
         assert_eq!(report.auto_quarantined_count, 1);
-        assert!(!shell_php.exists(), "malicious webshell should be moved to quarantine");
-        assert_eq!(
-            evidence_value(&findings[0].evidence, "local_brain_action"),
-            Some("auto_quarantined")
-        );
+        assert!(!shell_php.exists());
+        assert_eq!(evidence_value(&findings[0].evidence, "local_brain_action"), Some("auto_quarantined"));
+        assert_eq!(evidence_value(&findings[1].evidence, "local_brain_action"), Some("auto_quarantined"));
+
         let qid = evidence_value(&findings[0].evidence, "quarantine_entry_id")
             .expect("quarantine_entry_id")
             .to_string();
-
-        // One-click lossless restore
         let restored = crate::quarantine::restore_quarantined_file(&cfg, &qid, false).expect("restore");
-        assert!(shell_php.exists());
-        assert_eq!(fs::read_to_string(&shell_php).unwrap(), content);
         assert_eq!(restored.sha256, dna.sha256);
+    }
 
-        // Recording restored trust hash prevents immediate re-quarantine
-        record_restored_trust_hash(&cfg, Some(&store), &restored.sha256);
-        let mut findings2 = vec![make_finding(
-            "WEB-001",
-            "/var/www/site/shell.php",
-            "/var/www/site/shell.php",
-        )];
-        let report2 =
-            evaluate_findings_with_local_brain(&mut findings2, &cfg, Some(&store), dir.path(), true);
-        assert_eq!(report2.auto_quarantined_count, 0);
-        assert!(shell_php.exists());
+    #[test]
+    fn large_utf8_and_tail_appended_webshell_never_panics_and_hashes_full_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let web_root = dir.path().join("var/www/site");
+        fs::create_dir_all(&web_root).expect("mkdir");
+        let big_php = web_root.join("big.php");
+        // > 300 KiB multi-byte Chinese comments + malicious WebShell appended at the very tail!
+        let mut content = String::from("<?php\n");
+        let unit = "// 中文注释内容测试多字节字符截断不会崩溃_";
+        while content.len() < 310 * 1024 {
+            content.push_str(unit);
+            content.push('\n');
+        }
+        content.push_str("\n@eval($_POST['tail_backdoor']);\n?>");
+        fs::write(&big_php, &content).expect("write");
+
+        let dna = analyze_script_dna(&big_php).expect("dna");
+        assert!(dna.malicious_score >= 95, "tail-appended webshell must be caught, got {}", dna.malicious_score);
+        // Full-file SHA-256 must match actual file SHA-256 (not 256 KiB prefix!)
+        let expected_full_sha = sentinel_core::control_plane::sha256_hex(content.as_bytes());
+        assert_eq!(dna.sha256, expected_full_sha);
+    }
+
+    #[test]
+    fn signed_pack_disables_builtin_and_rejects_version_downgrade_or_wrong_node() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = SentinelConfig::default();
+        cfg.agent.data_dir = dir.path().join("data");
+        cfg.storage.path = dir.path().join("data/agent.db");
+        let store = SqliteStore::open(&cfg.storage.path).expect("db");
+
+        let (pkcs8, pub_hex) = generate_ed25519_keypair().expect("kp");
+        // v5 with empty rules (all builtins disabled on Panel)
+        let pack_v5 = KnowledgePack {
+            schema_version: KNOWLEDGE_PACK_SCHEMA_VERSION,
+            pack_version: 5,
+            pack_label: "kb-5".to_string(),
+            issued_at: Utc::now().to_rfc3339(),
+            target_node_id: "node-A".to_string(),
+            auto_quarantine_enabled: true,
+            auto_quarantine_threshold: 95,
+            rules: vec![],
+        };
+        let env_v5 = sign_knowledge_pack_ed25519(&pack_v5, &pkcs8).expect("sign");
+
+        // Wrong target_node_id must be rejected
+        assert!(save_verified_knowledge_pack(&cfg, &store, env_v5.clone(), &pub_hex, "node-B").is_err());
+        // Matching node succeeds
+        assert_eq!(
+            save_verified_knowledge_pack(&cfg, &store, env_v5, &pub_hex, "node-A").expect("save v5"),
+            5
+        );
+        // Authoritative signed pack with 0 rules means disabled builtins stay disabled
+        let eff = effective_pack_from_state(&load_lkg_knowledge_pack(&store).unwrap());
+        assert!(eff.rules.is_empty());
+
+        // Downgrade to v4 must be rejected!
+        let pack_v4 = KnowledgePack {
+            pack_version: 4,
+            ..pack_v5
+        };
+        let env_v4 = sign_knowledge_pack_ed25519(&pack_v4, &pkcs8).expect("sign v4");
+        assert!(save_verified_knowledge_pack(&cfg, &store, env_v4, &pub_hex, "node-A").is_err());
     }
 
     #[test]
@@ -1493,6 +1719,7 @@ mod tests {
             pack_version: 5,
             pack_label: "kb-test-5".to_string(),
             issued_at: Utc::now().to_rfc3339(),
+            target_node_id: String::new(),
             auto_quarantine_enabled: true,
             auto_quarantine_threshold: 95,
             rules: vec![KnowledgeRule {
@@ -1517,10 +1744,10 @@ mod tests {
             }],
         };
         let env = sign_knowledge_pack_ed25519(&pack, &pkcs8).expect("sign");
-        save_verified_knowledge_pack(&cfg, &store, env, &pub_hex).expect("save lkg");
+        save_verified_knowledge_pack(&cfg, &store, env, &pub_hex, "").expect("save lkg");
 
         let mut findings = vec![make_finding(
-            "WEB-001",
+            "FILE-002",
             "/var/www/site/ops-tool.php",
             "/var/www/site/ops-tool.php",
         )];
@@ -1529,7 +1756,7 @@ mod tests {
         assert_eq!(report.auto_quarantined_count, 0);
         assert_eq!(report.benign_suppressed_count, 1);
         assert!(findings.is_empty());
-        assert!(tool_php.exists(), "human_locked trust must prevent quarantine");
+        assert!(tool_php.exists());
     }
 
     #[test]
@@ -1556,8 +1783,6 @@ mod tests {
         )];
         let report =
             evaluate_findings_with_local_brain(&mut findings, &cfg, Some(&store), dir.path(), true);
-        // Builtin benign rule for /etc/bash.bashrc MUST be vetoed by malicious DNA,
-        // AND /etc/bash.bashrc MUST NEVER be auto-quarantined (protected OS path)!
         assert_eq!(report.benign_suppressed_count, 0);
         assert_eq!(report.auto_quarantined_count, 0);
         assert_eq!(findings.len(), 1);

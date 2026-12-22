@@ -37,6 +37,7 @@ import {
   fetchBotProposalsV2,
   fetchIntelFeedsV2,
   fetchIntelSummaryV2,
+  fetchKnowledgeOverviewV2,
   fetchMeshSummaryV2,
   fetchNodesV2,
   lookupIntelIpV2,
@@ -143,6 +144,7 @@ export function AiIntelView({
   const [notice, setNotice] = useState("");
   const [livePendingCount, setLivePendingCount] = useState(pendingProposalsCount);
   const [activeQuarantineCount, setActiveQuarantineCount] = useState(0);
+  const [quarantineByNode, setQuarantineByNode] = useState<Array<{ node_id: string; status: string }>>([]);
   const [localRefreshTick, setLocalRefreshTick] = useState(0);
 
   const [nodes, setNodes] = useState<V2NodeRow[]>([]);
@@ -193,14 +195,22 @@ export function AiIntelView({
     setLoading(true);
     setError("");
     try {
-      const [nodeRes, analysisRes, intelSum, feedRes, meshRes, provRes] = await Promise.all([
+      const [nodeRes, analysisRes, intelSum, feedRes, meshRes, provRes, kbOverview] = await Promise.all([
         fetchNodesV2().catch(() => ({ items: [] as V2NodeRow[] })),
         fetchAiAnalysesV2({ limit: 15 }).catch(() => ({ items: [] as V2AiAnalysis[] })),
         fetchIntelSummaryV2().catch(() => null),
         fetchIntelFeedsV2().catch(() => ({ items: [] as V2IntelFeed[] })),
         fetchMeshSummaryV2().catch(() => null),
         isAdmin ? fetchAiProvidersV2().catch(() => ({ items: [] as V2AiProvider[] })) : Promise.resolve({ items: [] as V2AiProvider[] }),
+        fetchKnowledgeOverviewV2().catch(() => null),
       ]);
+      if (kbOverview) {
+        const entries = (kbOverview.quarantine_entries || []).map((e) => ({
+          node_id: e.node_id,
+          status: e.status,
+        }));
+        setQuarantineByNode(entries);
+      }
       setNodes(nodeRes.items || []);
       const nextAnalyses = analysisRes.items || [];
       setAnalyses(nextAnalyses);
@@ -240,6 +250,13 @@ export function AiIntelView({
   useEffect(() => {
     void loadAll();
   }, [loadAll, refreshTick]);
+
+  useEffect(() => {
+    const active = quarantineByNode.filter(
+      (e) => e.status === "quarantined" && (!selectedNode || e.node_id === selectedNode),
+    ).length;
+    setActiveQuarantineCount(active);
+  }, [quarantineByNode, selectedNode]);
 
   async function runCopilotAsk(presetQuestion?: string) {
     const q = (presetQuestion ?? copilotQuestion).trim();

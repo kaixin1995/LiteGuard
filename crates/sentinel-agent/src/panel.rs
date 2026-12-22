@@ -53,7 +53,7 @@ pub(crate) fn build_panel_http_client(
         .build()
         .map_err(|err| SentinelError::Notify(err.to_string()))
 }
-const MAX_PANEL_EVIDENCE_ITEMS: usize = 24;
+const MAX_PANEL_EVIDENCE_ITEMS: usize = 32;
 const MAX_PANEL_EVIDENCE_VALUE_BYTES: usize = 512;
 const PANEL_TRANSPORT_ENCODING: &str = "json-base64";
 
@@ -2216,10 +2216,30 @@ fn panel_incident(config: &SentinelConfig, incident: &Incident) -> PanelIncident
     }
 }
 
+fn panel_evidence_priority(key: &str) -> u8 {
+    if key.starts_with("quarantine_") {
+        100
+    } else if key.starts_with("local_brain_") {
+        99
+    } else if key.starts_with("script_dna_") {
+        98
+    } else if key.starts_with("active_response_") {
+        97
+    } else if key.starts_with("attack_fingerprint_") {
+        95
+    } else {
+        50
+    }
+}
+
 fn panel_evidence(config: &SentinelConfig, evidence: &[Evidence]) -> Vec<Evidence> {
-    evidence
-        .iter()
-        .take(MAX_PANEL_EVIDENCE_ITEMS)
+    let mut ranked: Vec<&Evidence> = evidence.iter().collect();
+    if ranked.len() > MAX_PANEL_EVIDENCE_ITEMS {
+        ranked.sort_by_key(|item| std::cmp::Reverse(panel_evidence_priority(&item.key)));
+        ranked.truncate(MAX_PANEL_EVIDENCE_ITEMS);
+    }
+    ranked
+        .into_iter()
         .map(|item| Evidence {
             key: item.key.clone(),
             value: truncate_panel_value(&redact_evidence_value(config, &item.key, &item.value)),

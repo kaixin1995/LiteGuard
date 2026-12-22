@@ -5877,7 +5877,17 @@ async fn at_v090_self_evolving_knowledge_hub_e2e() {
         .repo
         .execute_write(
             "INSERT INTO findings (id, node_id, rule_id, title, severity, confidence, category, subject, timestamp, dedup_key, evidence_json, impact_json, recommendations_json, received_at)
-             VALUES ('f-kb-1', 'node-kb-1', 'PERSIST-001', 'Persistence changed', 'high', 'high', 'persistence', '/etc/bash.bashrc', ?, 'dk-kb-1', '[{\"key\":\"path\",\"value\":\"/etc/bash.bashrc\"},{\"key\":\"summary\",\"value\":\"# LiteGuard Dangerous Command Guard\"}]', '[]', '[]', ?)",
+             VALUES ('f-kb-1', 'node-kb-1', 'PERSIST-001', 'Persistence changed', 'high', 'high', 'persistence', '/etc/bash.bashrc', ?, 'dk-kb-1', '[{\"key\":\"path\",\"value\":\"/etc/bash.bashrc\"},{\"key\":\"summary\",\"value\":\"# LiteGuard Dangerous Command Guard\"},{\"key\":\"script_dna_score\",\"value\":\"0\"}]', '[]', '[]', ?)",
+            &[DbValue::Text(now.clone()), DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+    // Second file-sensitive finding WITHOUT script_dna_score -> must NOT be auto-archived by non-human benign rule (M2 anti-bypass)
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO findings (id, node_id, rule_id, title, severity, confidence, category, subject, timestamp, dedup_key, evidence_json, impact_json, recommendations_json, received_at)
+             VALUES ('f-kb-no-dna', 'node-kb-1', 'PERSIST-001', 'Persistence changed no dna', 'high', 'high', 'persistence', '/etc/bash.bashrc', ?, 'dk-kb-no-dna', '[{\"key\":\"path\",\"value\":\"/etc/bash.bashrc\"},{\"key\":\"summary\",\"value\":\"# LiteGuard Dangerous Command Guard\"}]', '[]', '[]', ?)",
             &[DbValue::Text(now.clone()), DbValue::Text(now.clone())],
         )
         .await
@@ -6024,5 +6034,181 @@ async fn at_v090_self_evolving_knowledge_hub_e2e() {
         .expect("build signed pack");
     sentinel_core::knowledge_pack::verify_knowledge_pack_ed25519(&env, &pub_hex)
         .expect("verify Ed25519 knowledge pack");
+    assert_eq!(env.pack.target_node_id, "node-kb-1");
     assert!(env.pack.rules.iter().any(|r| r.id == created_id && r.override_lock));
+
+    // 5. Security & input validation hardening regressions (H1, H5, H9, C6)
+    // 5a. Invalid non-ASCII sha256 in /knowledge/correct must return 400 (never UTF-8 slice panic!)
+    let (st, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/v2/knowledge/correct",
+        Some(&set_cookie),
+        Some(&csrf),
+        Some(json!({
+            "node_id": "node-kb-1",
+            "rule_id": "FILE-002",
+            "subject": "/var/www/site/x.php",
+            "sha256": "中文非法哈希测试不允许越界切片崩溃",
+            "verdict": "benign"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5b. Deleting official builtin rule must return 400
+    let (st, _, _) = send_req(
+        &app,
+        "DELETE",
+        "/api/v2/knowledge/rules/builtin-ws-php-eval-b64",
+        Some(&set_cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5c. Patching rule with oversized title (>160 chars) must return 400
+    let (st, _, _) = send_req(
+        &app,
+        "PATCH",
+        &format!("/api/v2/knowledge/rules/{created_id}"),
+        Some(&set_cookie),
+        Some(&csrf),
+        Some(json!({ "title": "x".repeat(200) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5d. Creating rule spoofing source=builtin is forced server-side to human_locked, and duplicate ID returns 409
+    let (st, _, created_rule) = send_req(
+        &app,
+        "POST",
+        "/api/v2/knowledge/rules",
+        Some(&set_cookie),
+        Some(&csrf),
+        Some(json!({
+            "id": "custom-spoof-test",
+            "title": "Server-side source enforcement",
+            "kind": "benign_baseline",
+            "source": "builtin",
+            "verdict": "benign",
+            "action": "suppress_noise",
+            "scope_node_id": "node-kb-1",
+            "match_spec": { "path_glob": "/var/www/site/ok.php" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(created_rule["rule"]["source"], json!("human_locked"));
+    assert_eq!(created_rule["rule"]["priority"], json!(100));
+
+    let (st_dup, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/v2/knowledge/rules",
+        Some(&set_cookie),
+        Some(&csrf),
+        Some(json!({
+            "id": "custom-spoof-test",
+            "title": "Duplicate overwrite attempt",
+            "kind": "benign_baseline",
+            "verdict": "benign",
+            "action": "suppress_noise",
+            "scope_node_id": "node-kb-1",
+            "match_spec": { "path_glob": "/var/www/site/ok.php" }
+        })),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::CONFLICT);
+
+    // 5e. Restricted-node operator RBAC isolation
+    let (st, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/v2/users",
+        Some(&set_cookie),
+        Some(&csrf),
+        Some(json!({
+            "username": "op-scoped",
+            "password": "OperatorPassword!2026",
+            "role": "operator",
+            "all_nodes": false,
+            "node_ids": ["node-kb-1"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, op_headers, op_login) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/login",
+        None,
+        None,
+        Some(json!({ "username": "op-scoped", "password": "OperatorPassword!2026" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let op_cookie = extract_session_cookie(&op_headers);
+    let op_csrf = op_login["csrf_token"].as_str().unwrap().to_string();
+
+    // Operator cannot change global auto-quarantine settings
+    let (st, _, _) = send_req(
+        &app,
+        "PUT",
+        "/api/v2/knowledge/settings",
+        Some(&op_cookie),
+        Some(&op_csrf),
+        Some(json!({ "auto_quarantine_enabled": false, "auto_quarantine_threshold": 98 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Restricted operator cannot create global (empty scope_node_id) rule
+    let (st, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/v2/knowledge/rules",
+        Some(&op_cookie),
+        Some(&op_csrf),
+        Some(json!({
+            "title": "Unauthorized global rule",
+            "verdict": "benign",
+            "action": "suppress_noise",
+            "scope_node_id": "",
+            "match_spec": { "path_glob": "/var/www/site/a.php" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Restricted operator cannot submit empty node_id human correction
+    let (st, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/v2/knowledge/correct",
+        Some(&op_cookie),
+        Some(&op_csrf),
+        Some(json!({
+            "node_id": "",
+            "rule_id": "FILE-002",
+            "subject": "/var/www/site/a.php",
+            "verdict": "benign"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Restricted operator overview hides admin remote feed URLs
+    let (st, _, op_ov) = send_req(
+        &app,
+        "GET",
+        "/api/v2/knowledge/overview",
+        Some(&op_cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(op_ov["feeds"].as_array().unwrap().is_empty());
 }

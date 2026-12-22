@@ -83,6 +83,15 @@ fn evidence_priority(key: &str) -> u8 {
     if key.starts_with("active_response_") {
         return 100;
     }
+    if key.starts_with("quarantine_") {
+        return 99;
+    }
+    if key.starts_with("local_brain_") {
+        return 98;
+    }
+    if key.starts_with("script_dna_") {
+        return 97;
+    }
     if key.starts_with("attack_fingerprint_") {
         return 95;
     }

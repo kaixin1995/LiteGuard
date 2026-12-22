@@ -272,6 +272,15 @@ pub fn execute_remediation_action_full(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
+            if !target_path.starts_with('/')
+                || target_path.contains("..")
+                || target_path.len() > 512
+                || sentinel_core::knowledge_pack::is_forbidden_quarantine_path(target_path)
+            {
+                return Err(SentinelError::Config(
+                    "quarantine_file requires a safe non-system absolute path".to_string(),
+                ));
+            }
             let reason = args
                 .get("reason")
                 .and_then(Value::as_str)

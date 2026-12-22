@@ -867,16 +867,18 @@ pub async fn sync_control_plane(
                 .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 let current_auth = load_control_auth(config, store).unwrap_or_default();
-                if current_auth.updated_at.is_none()
-                    && current_auth.panel_public_key_hex.is_empty()
-                {
-                    let mut bootstrapped = current_auth;
-                    bootstrapped.enabled = true;
+                if current_auth.panel_public_key_hex.is_empty() {
+                    let mut bootstrapped = current_auth.clone();
                     bootstrapped.panel_public_key_hex = pub_hex.to_ascii_lowercase();
+                    if current_auth.updated_at.is_none() {
+                        bootstrapped.enabled = true;
+                    }
                     if let Err(err) = save_control_auth(config, store, &bootstrapped) {
-                        warn!(error = %err, "auto-enable remote control failed");
-                    } else {
+                        warn!(error = %err, "auto-pin panel verifying key failed");
+                    } else if current_auth.updated_at.is_none() {
                         info!("auto-enabled default constrained remote control using panel verifying key");
+                    } else {
+                        info!("pinned panel verifying key for signed Knowledge Pack sync (preserving local remote-control toggle)");
                     }
                 }
             }
@@ -1083,6 +1085,7 @@ async fn sync_knowledge_pack_from_panel(
                 store,
                 env,
                 pinned_pub_hex,
+                &creds.node_id,
             ) {
                 Ok(new_ver) => {
                     info!(

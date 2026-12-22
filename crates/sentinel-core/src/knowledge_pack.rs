@@ -2,13 +2,13 @@ use crate::control_plane::{
     canonical_json_string, ed25519_public_hex_from_pkcs8, is_public_unicast_ip, sha256_hex,
     sign_ed25519_bytes, verify_ed25519_bytes,
 };
-use crate::SentinelResult;
+use crate::{SentinelError, SentinelResult};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::net::IpAddr;
 
 pub const KNOWLEDGE_PACK_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_AUTO_QUARANTINE_THRESHOLD: u8 = 95;
+pub const MAX_KNOWLEDGE_PACK_RULES: usize = 2000;
 
 pub const PRIORITY_HUMAN_LOCKED: i32 = 100;
 pub const PRIORITY_BUILTIN: i32 = 80;
@@ -138,6 +138,9 @@ pub struct KnowledgePack {
     pub pack_version: u64,
     pub pack_label: String,
     pub issued_at: String,
+    /// Bound node_id when issued to a specific node (empty for generic/remote packs).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_node_id: String,
     pub auto_quarantine_enabled: bool,
     pub auto_quarantine_threshold: u8,
     #[serde(default)]
@@ -163,19 +166,115 @@ pub fn default_priority_for_source(source: &str) -> i32 {
     }
 }
 
+/// Shared glob matcher used consistently by both Agent and Panel.
+pub fn glob_match_pattern(pattern: &str, text: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == text {
+        return true;
+    }
+    glob::Pattern::new(pat)
+        .map(|compiled| compiled.matches(text))
+        .unwrap_or(false)
+}
+
+/// Escape glob metacharacters so literal filenames match safely under `glob_match_pattern`.
+pub fn escape_glob_literal(raw: &str) -> String {
+    glob::Pattern::escape(raw)
+}
+
+/// Lexically normalize an absolute POSIX path/glob (collapsing `//` and `/./`, rejecting `..`).
+fn normalize_lexical_posix_path(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.is_empty() || replaced.len() > 512 {
+        return None;
+    }
+    let lowered = replaced.to_ascii_lowercase();
+    let rest = lowered.strip_prefix('/')?;
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Some("/".to_string());
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// Return true if a path or path_glob targets or could match protected OS / LiteGuard paths.
 pub fn is_forbidden_quarantine_path(raw: &str) -> bool {
-    let trimmed = raw.trim().replace('\\', "/");
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.is_empty() || lower == "/" || lower.contains("..") {
+    let Some(norm) = normalize_lexical_posix_path(raw) else {
+        return true;
+    };
+    if norm == "/" {
+        return true;
+    }
+    // Reject wildcards in the first path segment (e.g. `/*`, `/e*c/passwd`, `/etc*`, `/**`)
+    let first_seg = norm
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("");
+    if first_seg.is_empty()
+        || first_seg.contains('*')
+        || first_seg.contains('?')
+        || first_seg.contains('[')
+    {
         return true;
     }
     for prefix in KNOWLEDGE_FORBIDDEN_QUARANTINE_PREFIXES {
         let dir_only = prefix.trim_end_matches('/');
-        if lower == dir_only || lower.starts_with(prefix) {
+        if norm == dir_only || norm.starts_with(prefix) {
             return true;
         }
     }
     false
+}
+
+fn is_broad_path_glob(raw_glob: &str) -> bool {
+    let g = raw_glob.trim();
+    if g.is_empty() {
+        return false;
+    }
+    if !g.contains('*') && !g.contains('?') && !g.contains('[') {
+        return false;
+    }
+    if g.contains("**") {
+        return true;
+    }
+    let norm = normalize_lexical_posix_path(g).unwrap_or_else(|| g.to_ascii_lowercase());
+    let segments: Vec<&str> = norm
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Any glob with <= 2 segments (e.g. `/*`, `/tmp/*`, `/var/*`, `/home/*`, `/etc/*`)
+    // or ending in `/*` over top-level web roots (e.g. `/var/www/*`, `/home/wwwroot/*`) is broad.
+    if segments.len() <= 2 {
+        return true;
+    }
+    if norm.ends_with("/*")
+        && (norm.starts_with("/var/www/")
+            || norm.starts_with("/home/")
+            || norm.starts_with("/srv/")
+            || norm.starts_with("/tmp/")
+            || norm.starts_with("/dev/shm/"))
+    {
+        return true;
+    }
+    let literal_segments = segments
+        .iter()
+        .filter(|s| !s.contains('*') && !s.contains('?') && !s.contains('['))
+        .count();
+    literal_segments < 2
 }
 
 /// Validate a knowledge rule against strict anti-poisoning and anti-lockout guardrails.
@@ -256,6 +355,44 @@ pub fn validate_knowledge_rule(rule: &KnowledgeRule) -> Result<(), String> {
     {
         return Err("content_tokens list exceeds max allowed length".to_string());
     }
+    // Reject empty or dangerously tiny tokens (< 3 chars) that would trivially match everything.
+    for tok in rule
+        .match_spec
+        .content_tokens_all
+        .iter()
+        .chain(rule.match_spec.content_tokens_any.iter())
+    {
+        let trimmed = tok.trim();
+        if trimmed.len() < 3 {
+            return Err(format!(
+                "content_tokens entries must be non-empty and at least 3 characters (got '{trimmed}')"
+            ));
+        }
+    }
+    if let Some(proc_name) = rule
+        .match_spec
+        .process_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if proc_name.len() < 2 || proc_name.contains('*') {
+            return Err("match_spec.process_name must be >= 2 chars and non-wildcard".to_string());
+        }
+    }
+
+    let valid_sha_or_simhash = rule
+        .match_spec
+        .sha256
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || rule
+            .match_spec
+            .simhash
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let valid_token_count = rule.match_spec.content_tokens_all.len()
+        + usize::from(!rule.match_spec.content_tokens_any.is_empty());
 
     let rule_id_upper = rule
         .match_spec
@@ -272,49 +409,52 @@ pub fn validate_knowledge_rule(rule: &KnowledgeRule) -> Result<(), String> {
         );
     }
 
-    // Anti-poisoning: Benign rules cannot use overly broad wildcard globs without exact hash/tokens.
-    if rule.verdict == "benign" || rule.action == "suppress_noise" {
-        if let Some(glob) = rule.match_spec.path_glob.as_deref().map(str::trim) {
-            let broad = matches!(
-                glob,
-                "*" | "**" | "/*" | "/**" | "/tmp/*" | "/dev/shm/*" | "/var/www/*" | "/home/*"
-            );
-            let has_hash_or_tokens = rule
-                .match_spec
-                .sha256
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                || !rule.match_spec.content_tokens_all.is_empty();
-            if broad && !has_hash_or_tokens {
+    // Anti-poisoning: Short generic subject_contains (e.g. "/", ".") rejected on benign & auto_quarantine rules.
+    if matches!(rule.verdict.as_str(), "benign")
+        || matches!(rule.action.as_str(), "suppress_noise" | "auto_quarantine")
+    {
+        if let Some(sub) = rule
+            .match_spec
+            .subject_contains
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if sub.chars().count() < 4 && !valid_sha_or_simhash && valid_token_count == 0 {
                 return Err(format!(
-                    "anti-poisoning policy rejects overly broad benign path_glob '{glob}' without exact sha256 or content tokens"
+                    "anti-poisoning policy rejects overly short subject_contains '{sub}' without hash or tokens"
                 ));
             }
         }
-        if rule_id_upper == "PERSIST-001" {
-            let has_specific = rule
+        if let Some(pg) = rule.match_spec.path_glob.as_deref().map(str::trim) {
+            if is_broad_path_glob(pg) && !valid_sha_or_simhash && valid_token_count == 0 {
+                return Err(format!(
+                    "anti-poisoning policy rejects overly broad path_glob '{pg}' without exact sha256, simhash, or content tokens"
+                ));
+            }
+        }
+    }
+
+    if (rule.verdict == "benign" || rule.action == "suppress_noise")
+        && rule_id_upper == "PERSIST-001"
+    {
+        let has_specific = valid_sha_or_simhash
+            || rule
                 .match_spec
-                .sha256
+                .path_glob
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
-                || rule
-                    .match_spec
-                    .path_glob
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-                || (rule
-                    .match_spec
-                    .subject_contains
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-                    && (!rule.match_spec.content_tokens_all.is_empty()
-                        || !rule.match_spec.content_tokens_any.is_empty()));
-            if !has_specific {
-                return Err(
-                    "PERSIST-001 benign rule requires sha256, path_glob, or subject_contains + content_tokens"
-                        .to_string(),
-                );
-            }
+            || (rule
+                .match_spec
+                .subject_contains
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && valid_token_count > 0);
+        if !has_specific {
+            return Err(
+                "PERSIST-001 benign rule requires sha256, path_glob, or subject_contains + content_tokens"
+                    .to_string(),
+            );
         }
     }
 
@@ -360,10 +500,14 @@ pub fn validate_knowledge_rule(rule: &KnowledgeRule) -> Result<(), String> {
     Ok(())
 }
 
-pub fn knowledge_pack_canonical_digest(pack: &KnowledgePack) -> String {
-    let val = serde_json::to_value(pack).unwrap_or(Value::Null);
+pub fn knowledge_pack_canonical_digest(pack: &KnowledgePack) -> Result<String, String> {
+    let val = serde_json::to_value(pack)
+        .map_err(|e| format!("failed to serialize knowledge pack for digest: {e}"))?;
+    if !val.is_object() {
+        return Err("knowledge pack serialized to non-object value".to_string());
+    }
     let canonical = canonical_json_string(&val);
-    sha256_hex(canonical.as_bytes())
+    Ok(sha256_hex(canonical.as_bytes()))
 }
 
 pub fn knowledge_pack_signing_bytes(
@@ -384,8 +528,9 @@ pub fn sign_knowledge_pack_ed25519(
     pack: &KnowledgePack,
     pkcs8: &[u8],
 ) -> SentinelResult<SignedKnowledgePackEnvelope> {
-    let digest = knowledge_pack_canonical_digest(pack);
-    let signing_bytes = knowledge_pack_signing_bytes(&digest, pack.pack_version, pack.schema_version);
+    let digest = knowledge_pack_canonical_digest(pack).map_err(SentinelError::Config)?;
+    let signing_bytes =
+        knowledge_pack_signing_bytes(&digest, pack.pack_version, pack.schema_version);
     let sig = sign_ed25519_bytes(pkcs8, &signing_bytes)?;
     let pub_hex = ed25519_public_hex_from_pkcs8(pkcs8)?;
     Ok(SignedKnowledgePackEnvelope {
@@ -406,7 +551,14 @@ pub fn verify_knowledge_pack_ed25519(
             envelope.pack.schema_version
         ));
     }
-    let expected_digest = knowledge_pack_canonical_digest(&envelope.pack);
+    if envelope.pack.rules.len() > MAX_KNOWLEDGE_PACK_RULES {
+        return Err(format!(
+            "knowledge pack contains {} rules, exceeding limit {}",
+            envelope.pack.rules.len(),
+            MAX_KNOWLEDGE_PACK_RULES
+        ));
+    }
+    let expected_digest = knowledge_pack_canonical_digest(&envelope.pack)?;
     if !expected_digest.eq_ignore_ascii_case(envelope.sha256.trim()) {
         return Err("knowledge pack SHA-256 digest mismatch".to_string());
     }
@@ -443,12 +595,12 @@ pub fn simhash_hamming_distance(a_hex: &str, b_hex: &str) -> Option<u32> {
     Some((a ^ b).count_ones())
 }
 
-/// Curated official built-in knowledge pack shipped with LiteGuard v0.9.0+.
+/// Curated official built-in knowledge pack shipped with LiteGuard v0.9.1+.
 /// Works 100% offline with zero external LLM calls and zero internet dependency.
 pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
     let now = "2026-12-22T00:00:00Z".to_string();
     let mut rules = vec![
-        // --- 1. PHP / JSP WebShell DNA (Auto-Quarantine >= 95%) ---
+        // --- 1. PHP / JSP WebShell DNA (Auto-Quarantine >= 95%, rule_id=None matches FILE-002/003/004 & any file finding) ---
         KnowledgeRule {
             id: "builtin-ws-php-eval-b64".to_string(),
             title: "PHP 混淆解码执行型 WebShell (eval/assert + base64 + HTTP输入)".to_string(),
@@ -460,7 +612,6 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                rule_id: Some("WEB-001".to_string()),
                 content_tokens_all: vec!["<?php".to_string(), "base64_decode".to_string()],
                 content_tokens_any: vec![
                     "eval($_post".to_string(),
@@ -490,7 +641,6 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                rule_id: Some("WEB-001".to_string()),
                 content_tokens_all: vec!["<?php".to_string()],
                 content_tokens_any: vec![
                     "@eval($_post".to_string(),
@@ -520,7 +670,6 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                rule_id: Some("WEB-001".to_string()),
                 content_tokens_all: vec!["<?php".to_string()],
                 content_tokens_any: vec![
                     "system($_get".to_string(),
@@ -552,7 +701,6 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                rule_id: Some("WEB-001".to_string()),
                 content_tokens_all: vec!["<?php".to_string(), "base64_decode".to_string()],
                 content_tokens_any: vec![
                     "create_function(".to_string(),
@@ -579,7 +727,6 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                rule_id: Some("WEB-001".to_string()),
                 content_tokens_all: vec![
                     "runtime.getruntime().exec".to_string(),
                     "request.getparameter".to_string(),
@@ -632,10 +779,7 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                content_tokens_all: vec![
-                    "socket.socket".to_string(),
-                    "os.dup2".to_string(),
-                ],
+                content_tokens_all: vec!["socket.socket".to_string(), "os.dup2".to_string()],
                 content_tokens_any: vec![
                     "pty.spawn".to_string(),
                     "subprocess.call([\"/bin/sh\"".to_string(),
@@ -666,7 +810,9 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
                     "| /bin/sh".to_string(),
                     "|/bin/sh".to_string(),
                     "| /bin/bash".to_string(),
-                    "nc ".to_string(),
+                    "nc -e".to_string(),
+                    "nc -c".to_string(),
+                    "netcat ".to_string(),
                     "ncat ".to_string(),
                 ],
                 ..Default::default()
@@ -791,16 +937,16 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                rule_id: Some("PERSIST-001".to_string()),
+                content_tokens_all: vec!["http".to_string()],
                 content_tokens_any: vec![
-                    "curl -fsSL http".to_string(),
-                    "wget -qO- http".to_string(),
-                    "curl -s http".to_string(),
+                    "| sh".to_string(),
+                    "| bash".to_string(),
+                    "|sh".to_string(),
+                    "|bash".to_string(),
                 ],
-                content_tokens_all: vec!["| sh".to_string()],
                 ..Default::default()
             },
-            explanation_zh: "开机/定时持久化配置中包含从远端 HTTP 拉取并直接管道给 sh 执行的高危指令，极可能是持久化后门。".to_string(),
+            explanation_zh: "持久化或启动配置中包含从远端 HTTP 拉取并直接管道给 sh/bash 执行的高危指令，极可能是持久化后门。".to_string(),
             enabled: true,
             override_lock: false,
             created_by: "liteguard-official".to_string(),
@@ -863,11 +1009,10 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                rule_id: Some("SERVICE-002".to_string()),
-                subject_contains: Some("liteguard-agent.service".to_string()),
+                path_glob: Some("/etc/systemd/system/liteguard-agent.service".to_string()),
                 ..Default::default()
             },
-            explanation_zh: "LiteGuard Agent 服务更新或重启导致的单元漂移，属于平台自管正常变更。".to_string(),
+            explanation_zh: "LiteGuard Agent 服务更新或重启导致的 systemd 单元漂移，且无恶意 DNA 特征，属于平台自管正常变更。".to_string(),
             enabled: true,
             override_lock: false,
             created_by: "liteguard-official".to_string(),
@@ -884,11 +1029,10 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                rule_id: Some("SERVICE-002".to_string()),
-                subject_contains: Some("vps-sentinel.service".to_string()),
+                path_glob: Some("/etc/systemd/system/vps-sentinel.service".to_string()),
                 ..Default::default()
             },
-            explanation_zh: "LiteGuard (vps-sentinel.service) 自身升级或重载导致的服务单元变更，属于已知合法基线。".to_string(),
+            explanation_zh: "LiteGuard (vps-sentinel.service) 自身升级或重载导致的 systemd 单元变更，属于已知合法基线。".to_string(),
             enabled: true,
             override_lock: false,
             created_by: "liteguard-official".to_string(),
@@ -905,11 +1049,10 @@ pub fn builtin_knowledge_rules() -> Vec<KnowledgeRule> {
             priority: PRIORITY_BUILTIN,
             scope_node_id: String::new(),
             match_spec: KnowledgeMatchSpec {
-                rule_id: Some("SERVICE-002".to_string()),
-                subject_contains: Some("liteguard-panel.service".to_string()),
+                path_glob: Some("/etc/systemd/system/liteguard-panel.service".to_string()),
                 ..Default::default()
             },
-            explanation_zh: "LiteGuard 面板服务更新或重载引起的单元漂移，属于平台自管正常变更。".to_string(),
+            explanation_zh: "LiteGuard 面板服务更新或重载引起的 systemd 单元漂移，属于平台自管正常变更。".to_string(),
             enabled: true,
             override_lock: false,
             created_by: "liteguard-official".to_string(),
@@ -934,6 +1077,10 @@ mod tests {
         for rule in &rules {
             validate_knowledge_rule(rule)
                 .unwrap_or_else(|e| panic!("builtin rule {} failed validation: {e}", rule.id));
+            // Verify WebShell rules are NOT stuck on WEB-001 (which is HTTP log detector, not file detector)
+            if rule.id.starts_with("builtin-ws-") {
+                assert_ne!(rule.match_spec.rule_id.as_deref(), Some("WEB-001"));
+            }
         }
     }
 
@@ -945,6 +1092,7 @@ mod tests {
             pack_version: 3,
             pack_label: "kb-2026.12.22.003".to_string(),
             issued_at: "2026-12-22T00:00:00Z".to_string(),
+            target_node_id: "node-1".to_string(),
             auto_quarantine_enabled: true,
             auto_quarantine_threshold: DEFAULT_AUTO_QUARANTINE_THRESHOLD,
             rules: builtin_knowledge_rules(),
@@ -952,10 +1100,14 @@ mod tests {
         let env = sign_knowledge_pack_ed25519(&pack, &pkcs8).expect("sign pack");
         assert!(verify_knowledge_pack_ed25519(&env, &pub_hex).is_ok());
 
-        // Tamper pack version -> fails digest & signature
+        // Tamper pack version or target_node_id -> fails digest & signature
         let mut tampered = env.clone();
         tampered.pack.pack_version = 4;
         assert!(verify_knowledge_pack_ed25519(&tampered, &pub_hex).is_err());
+
+        let mut tampered_node = env.clone();
+        tampered_node.pack.target_node_id = "node-2".to_string();
+        assert!(verify_knowledge_pack_ed25519(&tampered_node, &pub_hex).is_err());
 
         // Wrong pinned public key -> fails
         let (_, other_pub) = generate_ed25519_keypair().expect("other keypair");
@@ -963,103 +1115,118 @@ mod tests {
     }
 
     #[test]
-    fn anti_poisoning_rejects_dangerous_rules() {
-        // 1. Benign CHAIN-001 rule must be rejected
-        let chain_benign = KnowledgeRule {
-            id: "bad-chain".to_string(),
-            title: "suppress chain".to_string(),
-            kind: "benign_baseline".to_string(),
+    fn anti_poisoning_rejects_dangerous_rules_and_bypasses() {
+        let base_rule = |id: &str, verdict: &str, action: &str, spec: KnowledgeMatchSpec| KnowledgeRule {
+            id: id.to_string(),
+            title: "test rule".to_string(),
+            kind: "script_dna".to_string(),
             source: "ai_distilled".to_string(),
-            verdict: "benign".to_string(),
-            action: "suppress_noise".to_string(),
+            verdict: verdict.to_string(),
+            action: action.to_string(),
             confidence: 95,
             priority: PRIORITY_AI_DISTILLED,
             scope_node_id: String::new(),
-            match_spec: KnowledgeMatchSpec {
+            match_spec: spec,
+            explanation_zh: String::new(),
+            enabled: true,
+            override_lock: false,
+            created_by: "ai".to_string(),
+            updated_at: String::new(),
+        };
+
+        // 1. Benign CHAIN-001 rule must be rejected
+        assert!(validate_knowledge_rule(&base_rule(
+            "bad-chain",
+            "benign",
+            "suppress_noise",
+            KnowledgeMatchSpec {
                 rule_id: Some("CHAIN-001".to_string()),
                 subject_contains: Some("host:node1".to_string()),
                 ..Default::default()
-            },
-            explanation_zh: String::new(),
-            enabled: true,
-            override_lock: false,
-            created_by: "ai".to_string(),
-            updated_at: String::new(),
-        };
-        assert!(validate_knowledge_rule(&chain_benign).is_err());
+            }
+        ))
+        .is_err());
 
-        // 2. Auto-quarantine targeting /etc/ must be rejected
-        let etc_quarantine = KnowledgeRule {
-            id: "bad-etc".to_string(),
-            title: "quarantine etc".to_string(),
-            kind: "script_dna".to_string(),
-            source: "remote_feed".to_string(),
-            verdict: "malicious".to_string(),
-            action: "auto_quarantine".to_string(),
-            confidence: 99,
-            priority: PRIORITY_REMOTE_FEED,
-            scope_node_id: String::new(),
-            match_spec: KnowledgeMatchSpec {
-                path_glob: Some("/etc/bash.bashrc".to_string()),
+        // 2. Auto-quarantine targeting /etc/, //etc/, /./etc/, /*, /e*c/passwd must be rejected
+        for bad_path in [
+            "/etc/bash.bashrc",
+            "//etc/passwd",
+            "/./etc/shadow",
+            "/*",
+            "/e*c/passwd",
+            "/opt/liteguard-agent/vps-sentinel",
+            "/var/lib/vps-sentinel/agent.db",
+        ] {
+            assert!(
+                validate_knowledge_rule(&base_rule(
+                    "bad-os-q",
+                    "malicious",
+                    "auto_quarantine",
+                    KnowledgeMatchSpec {
+                        path_glob: Some(bad_path.to_string()),
+                        content_tokens_all: vec!["eval(".to_string()],
+                        ..Default::default()
+                    }
+                ))
+                .is_err(),
+                "must reject protected auto_quarantine path: {bad_path}"
+            );
+        }
+
+        // 3. Broad auto_quarantine glob without tokens/hash must be rejected
+        assert!(validate_knowledge_rule(&base_rule(
+            "bad-broad-q",
+            "malicious",
+            "auto_quarantine",
+            KnowledgeMatchSpec {
+                path_glob: Some("/var/www/*".to_string()),
                 ..Default::default()
-            },
-            explanation_zh: String::new(),
-            enabled: true,
-            override_lock: false,
-            created_by: "feed".to_string(),
-            updated_at: String::new(),
-        };
-        assert!(validate_knowledge_rule(&etc_quarantine).is_err());
+            }
+        ))
+        .is_err());
 
-        // 3. Malicious rule targeting private/Tailscale IP must be rejected
-        let mesh_ip = KnowledgeRule {
-            id: "bad-mesh-ip".to_string(),
-            title: "block tailscale".to_string(),
-            kind: "ioc_ip".to_string(),
-            source: "remote_feed".to_string(),
-            verdict: "malicious".to_string(),
-            action: "escalate_alert".to_string(),
-            confidence: 95,
-            priority: PRIORITY_REMOTE_FEED,
-            scope_node_id: String::new(),
-            match_spec: KnowledgeMatchSpec {
+        // 4. Empty or tiny token bypass (`[""]`, `["a"]`) must be rejected
+        assert!(validate_knowledge_rule(&base_rule(
+            "bad-empty-tok",
+            "benign",
+            "suppress_noise",
+            KnowledgeMatchSpec {
+                path_glob: Some("/tmp/*".to_string()),
+                content_tokens_all: vec![String::new()],
+                ..Default::default()
+            }
+        ))
+        .is_err());
+
+        // 5. Short subject_contains bypass (`"/"`) must be rejected
+        assert!(validate_knowledge_rule(&base_rule(
+            "bad-short-subj",
+            "benign",
+            "suppress_noise",
+            KnowledgeMatchSpec {
+                subject_contains: Some("/".to_string()),
+                ..Default::default()
+            }
+        ))
+        .is_err());
+
+        // 6. Malicious rule targeting private/Tailscale IP must be rejected
+        assert!(validate_knowledge_rule(&base_rule(
+            "bad-mesh-ip",
+            "malicious",
+            "escalate_alert",
+            KnowledgeMatchSpec {
                 remote_ip: Some("100.64.0.12".to_string()),
                 ..Default::default()
-            },
-            explanation_zh: String::new(),
-            enabled: true,
-            override_lock: false,
-            created_by: "feed".to_string(),
-            updated_at: String::new(),
-        };
-        assert!(validate_knowledge_rule(&mesh_ip).is_err());
-
-        // 4. Broad wildcard benign path_glob without hash/tokens must be rejected
-        let wildcard_benign = KnowledgeRule {
-            id: "bad-wildcard".to_string(),
-            title: "ignore all tmp".to_string(),
-            kind: "benign_baseline".to_string(),
-            source: "ai_distilled".to_string(),
-            verdict: "benign".to_string(),
-            action: "suppress_noise".to_string(),
-            confidence: 95,
-            priority: PRIORITY_AI_DISTILLED,
-            scope_node_id: String::new(),
-            match_spec: KnowledgeMatchSpec {
-                path_glob: Some("/tmp/*".to_string()),
-                ..Default::default()
-            },
-            explanation_zh: String::new(),
-            enabled: true,
-            override_lock: false,
-            created_by: "ai".to_string(),
-            updated_at: String::new(),
-        };
-        assert!(validate_knowledge_rule(&wildcard_benign).is_err());
+            }
+        ))
+        .is_err());
     }
 
     #[test]
-    fn simhash_hamming_distance_works() {
+    fn glob_and_simhash_helpers_work() {
+        assert!(glob_match_pattern("/var/www/*/uploads/*.php", "/var/www/site1/uploads/x.php"));
+        assert!(!glob_match_pattern("/var/www/a*a", "/var/www/a"));
         assert_eq!(simhash_hamming_distance("ffffffffffffffff", "ffffffffffffffff"), Some(0));
         assert_eq!(simhash_hamming_distance("0000000000000000", "000000000000000f"), Some(4));
         assert_eq!(simhash_hamming_distance("0000000000000bad", "0000000000000000"), Some(8));

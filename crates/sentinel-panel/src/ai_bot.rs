@@ -2855,10 +2855,14 @@ pub(super) async fn run_butler_patrol_internal(
     let Some(_guard) = PatrolInFlightGuard::try_acquire() else {
         return Err("已有巡检任务正在执行中，请稍候片刻后再试".to_string());
     };
-    // Always run 100% offline Knowledge Engine sweep FIRST (works with zero external LLM & saves tokens).
-    let offline_sweep_summary = super::knowledge_v2::run_offline_knowledge_sweep(state)
-        .await
-        .unwrap_or_else(|_| json!({ "auto_resolved_benign": 0 }));
+    // Always run 100% offline Knowledge Engine sweep FIRST (strictly scoped to caller's allowed_nodes & node_filter).
+    let offline_sweep_summary = super::knowledge_v2::run_offline_knowledge_sweep(
+        state,
+        allowed_nodes.as_deref(),
+        (!node_filter.is_empty()).then_some(node_filter),
+    )
+    .await
+    .unwrap_or_else(|_| json!({ "auto_resolved_benign": 0 }));
     let offline_auto_resolved = offline_sweep_summary["auto_resolved_benign"]
         .as_u64()
         .unwrap_or(0);
