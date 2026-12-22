@@ -522,7 +522,7 @@ pub(super) async fn run_offline_knowledge_sweep(state: &AppState) -> Result<Valu
                 node_id: None,
                 severity: None,
                 category: None,
-                status: Some("unresolved".to_string()),
+                status: Some("needs_review".to_string()),
                 q: None,
                 from: None,
                 to: None,
@@ -890,7 +890,7 @@ pub(super) async fn knowledge_overview_get(
             .prepare(
                 "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name),
                         n.agent_version, n.last_seen_at, COALESCE(m.status, 'active'),
-                        COALESCE(n.capabilities_json, '{}')
+                        COALESCE(m.capabilities_json, '{}')
                  FROM nodes n
                  LEFT JOIN node_meta m ON m.node_id = n.node_id
                  WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')

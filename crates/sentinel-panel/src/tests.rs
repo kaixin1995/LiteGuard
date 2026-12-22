@@ -5818,3 +5818,211 @@ async fn ai_security_expert_autonomously_triages_batch_persist_and_chain_safely(
         .unwrap();
     assert_eq!(stale_status, "succeeded");
 }
+
+#[tokio::test]
+async fn at_v090_self_evolving_knowledge_hub_e2e() {
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let now = Utc::now().to_rfc3339();
+    let caps_json = json!({
+        "local_brain": {
+            "pack_version": 1,
+            "pack_label": "kb-test.001",
+            "rules_count": 18,
+            "auto_quarantine_enabled": true,
+            "auto_quarantine_threshold": 95,
+            "stats": {
+                "total_evaluated": 12,
+                "benign_suppressed": 4,
+                "malicious_quarantined": 1,
+                "dna_analyzed_files": 5
+            }
+        },
+        "quarantine": {
+            "active_count": 1,
+            "restored_count": 0,
+            "entries": [{
+                "id": "q-20261222-test0001",
+                "original_path": "/var/www/html/evil.php",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "size_bytes": 128,
+                "reason": "[LocalBrain builtin-ws-php-eval-b64 97%]",
+                "rule_id": "WEB-001",
+                "status": "quarantined",
+                "quarantined_at": now
+            }]
+        }
+    })
+    .to_string();
+
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO nodes (node_id, node_name, host_id, hostname, agent_version, privacy_mode, enabled_features_json, storage_json, metrics_json, last_seen_at, updated_at)
+             VALUES ('node-kb-1', 'KB-Node', 'h-kb-1', 'h-kb-1', '0.9.0', 'strict', '[]', '{}', '{}', ?, ?)",
+            &[DbValue::Text(now.clone()), DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO node_meta (node_id, display_name, status, capabilities_json, remote_control_enabled, updated_at)
+             VALUES ('node-kb-1', 'KB-Node', 'active', ?, 1, ?)",
+            &[DbValue::Text(caps_json), DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+    state
+        .repo
+        .execute_write(
+            "INSERT INTO findings (id, node_id, rule_id, title, severity, confidence, category, subject, timestamp, dedup_key, evidence_json, impact_json, recommendations_json, received_at)
+             VALUES ('f-kb-1', 'node-kb-1', 'PERSIST-001', 'Persistence changed', 'high', 'high', 'persistence', '/etc/bash.bashrc', ?, 'dk-kb-1', '[{\"key\":\"path\",\"value\":\"/etc/bash.bashrc\"},{\"key\":\"summary\",\"value\":\"# LiteGuard Dangerous Command Guard\"}]', '[]', '[]', ?)",
+            &[DbValue::Text(now.clone()), DbValue::Text(now.clone())],
+        )
+        .await
+        .unwrap();
+
+    // Bootstrap admin session
+    let app = build_router(
+        state.clone(),
+        Path::new(crate::DEFAULT_WEB_DIR),
+        64 * 1024,
+        1024 * 1024,
+    );
+    let (init_token, _) = state.repo.create_init_token().await.expect("init token");
+    let init_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/auth/init")
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45001))))
+                .body(Body::from(
+                    json!({
+                        "init_token": init_token,
+                        "username": "admin",
+                        "password": "StrongPassword!2026"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let set_cookie = init_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let init_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(init_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let csrf = init_body["csrf_token"].as_str().unwrap().to_string();
+
+    // 1. GET /api/v2/knowledge/overview succeeds against real SQLite schema (node_meta.capabilities_json)
+    let ov_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/knowledge/overview")
+                .header(header::COOKIE, &set_cookie)
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45001))))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ov_resp.status(), StatusCode::OK);
+    let ov: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ov_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(ov["counts"]["builtin"].as_u64().unwrap_or(0) >= 15);
+    assert_eq!(ov["counts"]["active_quarantined"], json!(1));
+    assert_eq!(ov["nodes_sync"].as_array().unwrap().len(), 1);
+    assert_eq!(ov["quarantine_entries"].as_array().unwrap().len(), 1);
+
+    // 2. Offline sweep auto-resolves the LiteGuard-managed /etc/bash.bashrc finding without any LLM!
+    let sweep_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/knowledge/offline-sweep")
+                .header(header::COOKIE, &set_cookie)
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45001))))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sweep_resp.status(), StatusCode::OK);
+    let sweep: Value = serde_json::from_slice(
+        &axum::body::to_bytes(sweep_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sweep["summary"]["auto_resolved_benign"], json!(1));
+
+    // 3. Human correction locks priority=100 rule and bumps pack_version
+    let corr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/knowledge/correct")
+                .header(header::COOKIE, &set_cookie)
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45001))))
+                .body(Body::from(
+                    json!({
+                        "node_id": "node-kb-1",
+                        "rule_id": "WEB-001",
+                        "subject": "/var/www/site/custom-tool.php",
+                        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "verdict": "benign",
+                        "note": "管理员人工验证通过"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(corr_resp.status(), StatusCode::OK);
+    let corr: Value = serde_json::from_slice(
+        &axum::body::to_bytes(corr_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(corr["pack_version"].as_u64().unwrap_or(0) >= 2);
+    let created_id = corr["created_kb_rule_id"].as_str().unwrap();
+    assert!(created_id.starts_with("human-"));
+
+    // 4. Signed Knowledge Pack builds cleanly and verifies with Ed25519 pinned public key
+    let (_, pub_hex) = crate::policy_v2::ensure_control_signing_key(&state).unwrap();
+    let env = crate::knowledge_v2::build_signed_knowledge_pack_for_node(&state, "node-kb-1")
+        .expect("build signed pack");
+    sentinel_core::knowledge_pack::verify_knowledge_pack_ed25519(&env, &pub_hex)
+        .expect("verify Ed25519 knowledge pack");
+    assert!(env.pack.rules.iter().any(|r| r.id == created_id && r.override_lock));
+}
