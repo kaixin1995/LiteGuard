@@ -198,6 +198,13 @@ enum PanelCommand {
         #[arg(long, default_value = "")]
         notes: String,
     },
+    /// Issue a single-use 15-minute enrollment token from the local admin CLI (audited).
+    IssueEnrollment {
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long)]
+        group_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -813,6 +820,20 @@ async fn main() -> Result<()> {
                 println!("sha256={}", rec.sha256);
                 println!("size_bytes={}", rec.size_bytes);
                 println!("file={}", releases_dir.join(&rec.filename).display());
+                return Ok(());
+            }
+            PanelCommand::IssueEnrollment { label, group_id } => {
+                let issued = fleet_v2::issue_enrollment_for_cli(
+                    &repo,
+                    &label,
+                    group_id.as_deref(),
+                )
+                .await
+                .map_err(|msg| anyhow!("issue enrollment failed: {msg}"))?;
+                println!("enrollment_id={}", issued.id);
+                println!("enrollment_token={}", issued.raw_token);
+                println!("label={}", issued.label);
+                println!("expires_at={}", issued.expires_at);
                 return Ok(());
             }
         }

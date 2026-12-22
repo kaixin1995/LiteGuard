@@ -238,11 +238,13 @@ export type V2MenuId =
   | "nodes"
   | "events"
   | "defense"
+  | "checks"
   | "ai"
+  | "notifications"
   | "settings";
 
-export type V2DefenseTab = "protection" | "bans" | "checks" | "network" | "policy";
-export type V2SettingsTab = "general" | "notifications" | "models" | "account" | "audit";
+export type V2DefenseTab = "protection" | "bans" | "network" | "policy";
+export type V2SettingsTab = "general" | "models" | "account" | "audit";
 
 export type V2EventState =
   | "needs_review"

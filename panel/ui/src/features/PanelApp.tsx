@@ -2,7 +2,9 @@
 
 import {
   Activity,
+  BellRing,
   Bot,
+  CheckSquare,
   ChevronDown,
   LayoutDashboard,
   LogOut,
@@ -36,9 +38,11 @@ import {
   useEmergencyMonitor,
 } from "@/components/EmergencyAlertsCenter";
 import {
+  ChecksConsoleView,
   DefenseConsoleView,
   EventsConsoleView,
   NodesConsoleView,
+  NotificationsConsoleView,
   OverviewConsoleView,
   SettingsConsoleView,
 } from "@/components/ConsoleViews";
@@ -125,9 +129,19 @@ const CONSOLE_MENUS: MenuItem[] = [
     path: "/defense",
     zh: "安全防护",
     en: "Protection",
-    descZh: "SSH 与防火墙控制、IP 封禁白名单、安全体检与防御策略",
-    descEn: "SSH & firewall controls, bans, security checks, and policies",
+    descZh: "SSH 与防火墙控制、IP 封禁白名单、实时连接与防御策略",
+    descEn: "SSH & firewall controls, bans, live connections, and defense policies",
     icon: <Shield size={17} />,
+  },
+  {
+    id: "checks",
+    group: "security",
+    path: "/checks",
+    zh: "安全体检",
+    en: "Security Checks",
+    descZh: "24 项主机/容器/组网安全基线评分与一键加固修复",
+    descEn: "24 host, container & mesh baseline checks with one-click remediation",
+    icon: <CheckSquare size={17} />,
   },
   {
     id: "ai",
@@ -140,13 +154,23 @@ const CONSOLE_MENUS: MenuItem[] = [
     icon: <Bot size={17} />,
   },
   {
+    id: "notifications",
+    group: "system",
+    path: "/notifications",
+    zh: "通知推送",
+    en: "Notifications",
+    descZh: "绑定 Telegram / Webhook / 邮箱，高危告警即时推送",
+    descEn: "Configure Telegram, Webhook, and SMTP alert channels & delivery logs",
+    icon: <BellRing size={17} />,
+  },
+  {
     id: "settings",
     group: "system",
     path: "/settings",
     zh: "系统设置",
     en: "Settings",
-    descZh: "时区与健康、告警推送、AI 模型接入、账号安全与审计日志",
-    descEn: "Timezone, alert channels, AI models, account 2FA, and audit log",
+    descZh: "显示时区、系统健康、AI 大模型接入、账号安全与操作审计",
+    descEn: "Timezone, system health, AI models, account 2FA, and audit log",
     icon: <Settings size={17} />,
   },
 ];
@@ -175,10 +199,8 @@ function initialRouteState(): {
   }
   if (path.startsWith("/nodes")) return { menu: "nodes", nodeId: null };
   if (path.startsWith("/events")) return { menu: "events", nodeId: null };
+  if (path.startsWith("/checks") || path.startsWith("/defense/checks")) return { menu: "checks", nodeId: null };
   if (path.startsWith("/defense/bans")) return { menu: "defense", nodeId: null, defenseTab: "bans" };
-  if (path.startsWith("/defense/checks") || path.startsWith("/checks")) {
-    return { menu: "defense", nodeId: null, defenseTab: "checks" };
-  }
   if (path.startsWith("/defense/network")) return { menu: "defense", nodeId: null, defenseTab: "network" };
   if (path.startsWith("/defense/policy") || path.startsWith("/policies")) {
     return { menu: "defense", nodeId: null, defenseTab: "policy" };
@@ -188,7 +210,7 @@ function initialRouteState(): {
   }
   if (path.startsWith("/ai")) return { menu: "ai", nodeId: null };
   if (path.startsWith("/notifications") || path.startsWith("/settings/notifications")) {
-    return { menu: "settings", nodeId: null, settingsTab: "notifications" };
+    return { menu: "notifications", nodeId: null };
   }
   if (path.startsWith("/settings/models")) return { menu: "settings", nodeId: null, settingsTab: "models" };
   if (path.startsWith("/settings/account")) return { menu: "settings", nodeId: null, settingsTab: "account" };
@@ -643,7 +665,7 @@ export function PanelApp() {
         <div className="lg-sidebar-foot">
           <div className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span>{text(language, "服务端版本", "Server")}</span>
-            <strong>v{String((settings as unknown as { version?: string })?.version || "0.9.4")}</strong>
+            <strong>v{String((settings as unknown as { version?: string })?.version || "0.9.5")}</strong>
           </div>
         </div>
       </aside>
@@ -666,7 +688,10 @@ export function PanelApp() {
           </div>
 
           <div className="lg-topbar-right">
-            {menu !== "ai" && (
+            {menu !== "ai" &&
+              menu !== "notifications" &&
+              menu !== "settings" &&
+              !(menu === "nodes" && Boolean(activeNodeDetailId)) && (
               <select
                 className="lg-select"
                 aria-label={text(language, "筛选服务器", "Select Server")}
@@ -789,7 +814,7 @@ export function PanelApp() {
               soundEnabled={emergency.soundEnabled}
               onToggleSound={emergency.toggleSound}
               onMarkAllRead={emergency.markAllRead}
-              onOpenNotifications={() => navigate("settings", { settingsTab: "notifications" })}
+              onOpenNotifications={() => navigate("notifications")}
               onInspectAlert={handleInspectAlert}
               onOpenEvents={() => navigate("events")}
             />
@@ -971,6 +996,18 @@ export function PanelApp() {
                   setCsrfToken(me.csrf_token);
                 }}
               />
+            ) : menu === "checks" ? (
+              <ChecksConsoleView
+                language={language}
+                currentUser={authUser}
+                selectedNodeId={globalNodeId}
+                refreshTick={refreshTick}
+                onRefreshUser={async () => {
+                  const me = await fetchCurrentUser();
+                  setAuthUser(me.user);
+                  setCsrfToken(me.csrf_token);
+                }}
+              />
             ) : menu === "ai" ? (
               <AiIntelView
                 language={language}
@@ -986,6 +1023,12 @@ export function PanelApp() {
                   setAuthUser(me.user);
                   setCsrfToken(me.csrf_token);
                 }}
+              />
+            ) : menu === "notifications" ? (
+              <NotificationsConsoleView
+                language={language}
+                currentUser={authUser}
+                refreshTick={refreshTick}
               />
             ) : (
               <SettingsConsoleView

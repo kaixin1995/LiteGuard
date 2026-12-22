@@ -436,7 +436,7 @@ export function OverviewConsoleView({
                       <button className="lg-btn sm" type="button" onClick={() => onNavigate("events")}>
                         {text(language, "安全事件", "Events")}
                       </button>
-                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("defense", { defenseTab: "checks" })}>
+                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("checks")}>
                         {text(language, "安全体检", "Checks")}
                       </button>
                     </div>
@@ -454,7 +454,7 @@ export function OverviewConsoleView({
                       <button className="lg-btn sm" type="button" onClick={() => onNavigate("defense", { defenseTab: "bans" })}>
                         {text(language, "白名单", "Whitelist")}
                       </button>
-                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("settings", { settingsTab: "notifications" })}>
+                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("notifications")}>
                         {text(language, "通知推送", "Notifications")}
                       </button>
                     </div>
@@ -582,10 +582,10 @@ export function OverviewConsoleView({
                       <table className="lg-table">
                         <thead>
                           <tr>
-                            <th>{translate(language, "severity")}</th>
-                            <th>{text(language, "服务器", "Server")}</th>
+                            <th className="lg-nowrap">{translate(language, "severity")}</th>
+                            <th className="lg-nowrap">{text(language, "服务器", "Server")}</th>
                             <th>{text(language, "风险说明", "Summary")}</th>
-                            <th>{translate(language, "timestamp")}</th>
+                            <th className="lg-nowrap">{translate(language, "timestamp")}</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -601,9 +601,9 @@ export function OverviewConsoleView({
                                 }
                               }}
                             >
-                              <td><SeverityBadge severity={item.severity} language={language} /></td>
-                              <td className="mono">{item.node_name}</td>
-                              <td>
+                              <td className="lg-nowrap"><SeverityBadge severity={item.severity} language={language} /></td>
+                              <td className="mono lg-nowrap">{item.node_name}</td>
+                              <td className="lg-col-title">
                                 {item.kind === "suspicious_offline" && (
                                   <span className="lg-badge critical" style={{ marginRight: 6 }}>
                                     {text(language, "高危失联", "Suspicious")}
@@ -616,7 +616,7 @@ export function OverviewConsoleView({
                                 )}
                                 {localizeRuleTitle(item.rule_id, item.title, language)}
                               </td>
-                              <td className="mono">{formatTime(item.timestamp, language)}</td>
+                              <td className="mono lg-nowrap">{formatTime(item.timestamp, language)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1917,14 +1917,14 @@ export function EventsConsoleView({
               <table className="lg-table">
                 <thead>
                   <tr>
-                    <th>{translate(language, "timestamp")}</th>
-                    <th>{text(language, "节点", "Node")}</th>
-                    <th>{translate(language, "severity")}</th>
-                    <th>{translate(language, "category")}</th>
-                    <th>{translate(language, "rule_id")}</th>
+                    <th className="lg-nowrap">{translate(language, "timestamp")}</th>
+                    <th className="lg-nowrap">{text(language, "服务器", "Server")}</th>
+                    <th className="lg-nowrap">{translate(language, "severity")}</th>
+                    <th className="lg-nowrap">{translate(language, "category")}</th>
+                    <th className="lg-nowrap">{translate(language, "rule_id")}</th>
                     <th>{text(language, "事件摘要", "Summary")}</th>
-                    <th>{text(language, "次数", "Count")}</th>
-                    <th>{translate(language, "status")}</th>
+                    <th className="lg-nowrap">{text(language, "次数", "Count")}</th>
+                    <th className="lg-nowrap">{translate(language, "status")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1934,17 +1934,17 @@ export function EventsConsoleView({
                       key={`${item.target_type}:${item.id}`}
                       onClick={() => onSelectEvent({ id: item.id, target_type: item.target_type })}
                     >
-                      <td className="mono">{formatTime(item.timestamp, language)}</td>
-                      <td className="mono">{item.node_name}</td>
-                      <td><SeverityBadge severity={item.severity} language={language} /></td>
-                      <td>{categoryLabel(item.category, language)}</td>
-                      <td className="mono">{item.rule_id}</td>
-                      <td>
+                      <td className="mono lg-nowrap">{formatTime(item.timestamp, language)}</td>
+                      <td className="mono lg-nowrap">{item.node_name}</td>
+                      <td className="lg-nowrap"><SeverityBadge severity={item.severity} language={language} /></td>
+                      <td className="lg-nowrap">{categoryLabel(item.category, language)}</td>
+                      <td className="mono lg-nowrap">{item.rule_id}</td>
+                      <td className="lg-col-title">
                         <div>{localizeRuleTitle(item.rule_id, item.title, language)}</div>
-                        <small className="mono" style={{ color: "var(--lg-muted)" }}>{localizeEventSubject(item.subject, language)}</small>
+                        <small className="mono" style={{ color: "var(--lg-muted)", overflowWrap: "anywhere" }}>{localizeEventSubject(item.subject, language)}</small>
                       </td>
-                      <td className="mono">{item.count ?? 1}</td>
-                      <td><EventStatusBadge status={item.status} language={language} /></td>
+                      <td className="mono lg-nowrap">{item.count ?? 1}</td>
+                      <td className="lg-nowrap"><EventStatusBadge status={item.status} language={language} /></td>
                     </tr>
                   ))}
                 </tbody>
@@ -2203,11 +2203,8 @@ export function DefenseConsoleView({
         <button className={`lg-tab-btn ${tab === "bans" ? "active" : ""}`} type="button" onClick={() => switchTab("bans")}>
           <Ban size={14} /> {text(language, "封禁与白名单", "Bans & Allowlist")}
         </button>
-        <button className={`lg-tab-btn ${tab === "checks" ? "active" : ""}`} type="button" onClick={() => switchTab("checks")}>
-          <CheckSquare size={14} /> {text(language, "安全体检", "Security Checks")}
-        </button>
         <button className={`lg-tab-btn ${tab === "network" ? "active" : ""}`} type="button" onClick={() => switchTab("network")}>
-          <Network size={14} /> {text(language, "实时连接", "Live Network")}
+          <Network size={14} /> {text(language, "实时连接与端口", "Live Network")}
         </button>
         <button className={`lg-tab-btn ${tab === "policy" ? "active" : ""}`} type="button" onClick={() => switchTab("policy")}>
           <FileSliders size={14} /> {text(language, "防御策略", "Policies")}
@@ -2271,25 +2268,25 @@ export function DefenseConsoleView({
                       <table className="lg-table">
                         <thead>
                           <tr>
-                            <th>IP / CIDR</th>
-                            <th>{text(language, "服务器", "Server")}</th>
-                            <th>{translate(language, "rule_id")}</th>
+                            <th className="lg-nowrap">IP / CIDR</th>
+                            <th className="lg-nowrap">{text(language, "服务器", "Server")}</th>
+                            <th className="lg-nowrap">{translate(language, "rule_id")}</th>
                             <th>{translate(language, "reason")}</th>
-                            <th>{text(language, "来源", "Origin")}</th>
-                            <th>{text(language, "防火墙", "Firewall")}</th>
-                            <th>{translate(language, "blocked_at")}</th>
-                            <th>{translate(language, "expires_at")}</th>
+                            <th className="lg-nowrap">{text(language, "来源", "Origin")}</th>
+                            <th className="lg-nowrap">{text(language, "防火墙", "Firewall")}</th>
+                            <th className="lg-nowrap">{translate(language, "blocked_at")}</th>
+                            <th className="lg-nowrap">{translate(language, "expires_at")}</th>
                           </tr>
                         </thead>
                         <tbody>
                           {bans.map((b) => (
                             <tr key={b.id}>
-                              <td className="mono">{b.ip}</td>
-                              <td className="mono">{b.node_name || b.node_id}</td>
-                              <td className="mono">{b.rule_id}</td>
-                              <td>{b.reason}</td>
-                              <td>{b.origin === "remote" ? text(language, "中心下发", "Remote") : text(language, "本机自动", "Local")}</td>
-                              <td>
+                              <td className="mono lg-nowrap">{b.ip}</td>
+                              <td className="mono lg-nowrap">{b.node_name || b.node_id}</td>
+                              <td className="mono lg-nowrap">{b.rule_id}</td>
+                              <td className="lg-col-title">{b.reason}</td>
+                              <td className="lg-nowrap">{b.origin === "remote" ? text(language, "中心下发", "Remote") : text(language, "本机自动", "Local")}</td>
+                              <td className="lg-nowrap">
                                 <span className={`lg-badge ${b.expired ? "closed" : b.firewall_present === false ? "unknown" : "pass"}`}>
                                   {b.expired
                                     ? text(language, "已过期", "Expired")
@@ -2298,8 +2295,8 @@ export function DefenseConsoleView({
                                       : b.backend}
                                 </span>
                               </td>
-                              <td className="mono">{formatTime(b.blocked_at, language)}</td>
-                              <td className="mono">{b.expires_at ? formatTime(b.expires_at, language) : text(language, "永久", "Permanent")}</td>
+                              <td className="mono lg-nowrap">{formatTime(b.blocked_at, language)}</td>
+                              <td className="mono lg-nowrap">{b.expires_at ? formatTime(b.expires_at, language) : text(language, "永久", "Permanent")}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -2404,16 +2401,6 @@ export function DefenseConsoleView({
             </>
           )}
         </>
-      )}
-
-      {tab === "checks" && (
-        <ChecksConsoleView
-          language={language}
-          currentUser={currentUser}
-          selectedNodeId={selectedNodeId}
-          refreshTick={refreshTick}
-          onRefreshUser={onRefreshUser}
-        />
       )}
 
       {tab === "network" && (
@@ -2753,12 +2740,12 @@ export function ChecksConsoleView({
                   <table className="lg-table">
                     <thead>
                       <tr>
-                        <th>ID</th>
-                        <th>{text(language, "节点", "Node")}</th>
+                        <th className="lg-nowrap">ID</th>
+                        <th className="lg-nowrap">{text(language, "服务器", "Server")}</th>
                         <th>{text(language, "检查项", "Title")}</th>
-                        <th>{translate(language, "severity")}</th>
-                        <th>{translate(language, "status")}</th>
-                        <th>{text(language, "检查时间", "Checked At")}</th>
+                        <th className="lg-nowrap">{translate(language, "severity")}</th>
+                        <th className="lg-nowrap">{translate(language, "status")}</th>
+                        <th className="lg-nowrap">{text(language, "检查时间", "Checked At")}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2768,14 +2755,17 @@ export function ChecksConsoleView({
                         return (
                           <Fragment key={rowKey}>
                             <tr className="clickable" onClick={() => setExpanded(isOpen ? null : rowKey)}>
-                              <td className="mono">
-                                {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />} {chk.check_id}
+                              <td className="mono lg-nowrap">
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                  {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                  {chk.check_id}
+                                </span>
                               </td>
-                              <td className="mono">{chk.node_name || chk.node_id}</td>
-                              <td>{chk.title}</td>
-                              <td><SeverityBadge severity={chk.severity} language={language} /></td>
-                              <td><CheckStatusBadge status={chk.status} language={language} /></td>
-                              <td className="mono">{formatTime(chk.checked_at, language)}</td>
+                              <td className="mono lg-nowrap">{chk.node_name || chk.node_id}</td>
+                              <td className="lg-col-title">{chk.title}</td>
+                              <td className="lg-nowrap"><SeverityBadge severity={chk.severity} language={language} /></td>
+                              <td className="lg-nowrap"><CheckStatusBadge status={chk.status} language={language} /></td>
+                              <td className="mono lg-nowrap">{formatTime(chk.checked_at, language)}</td>
                             </tr>
                             {isOpen && (
                               <tr>
@@ -3734,11 +3724,6 @@ export function SettingsConsoleView({
           <Clock size={14} /> {text(language, "基础与健康", "General & Health")}
         </button>
         {isAdmin && (
-          <button className={`lg-tab-btn ${tab === "notifications" ? "active" : ""}`} type="button" onClick={() => switchTab("notifications")}>
-            <BellRing size={14} /> {text(language, "通知推送", "Notifications")}
-          </button>
-        )}
-        {isAdmin && (
           <button className={`lg-tab-btn ${tab === "models" ? "active" : ""}`} type="button" onClick={() => switchTab("models")}>
             <Bot size={14} /> {text(language, "AI 大模型", "AI Models")}
           </button>
@@ -3878,10 +3863,6 @@ export function SettingsConsoleView({
             </div>
           )}
         </div>
-      )}
-
-      {tab === "notifications" && isAdmin && (
-        <NotificationsConsoleView language={language} currentUser={currentUser} refreshTick={refreshTick} />
       )}
 
       {tab === "models" && isAdmin && <AiModelSettingsPanel language={language} />}

@@ -502,6 +502,75 @@ pub(super) async fn enrollments_list(
     Ok(json_with_request_id(&request_id, json!({ "items": items })))
 }
 
+pub(super) struct CliIssuedEnrollment {
+    pub(super) id: String,
+    pub(super) raw_token: String,
+    pub(super) label: String,
+    pub(super) expires_at: String,
+}
+
+pub(super) async fn issue_enrollment_for_cli(
+    repo: &crate::Repository,
+    raw_label: &str,
+    raw_group_id: Option<&str>,
+) -> Result<CliIssuedEnrollment, String> {
+    let raw_token = format!("enr_{}", generate_random_token(24));
+    let token_hash = sha256_hex(raw_token.as_bytes());
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let expires_at = (now + Duration::minutes(ENROLLMENT_TTL_MINUTES)).to_rfc3339();
+    let label: String = raw_label.trim().chars().take(64).collect();
+    let group_id = raw_group_id.map(str::trim).filter(|s| !s.is_empty());
+
+    {
+        let conn = repo
+            .connection
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        if let Some(gid) = group_id {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM node_groups WHERE id = ?1",
+                    params![gid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if exists.is_none() {
+                return Err(format!("node group not found: {gid}"));
+            }
+        }
+        conn.execute(
+            "INSERT INTO enrollments (id, token_hash, group_id, label, created_by, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, token_hash, group_id, label, "local-cli", now.to_rfc3339(), expires_at],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let request_id = format!("cli-{}", Uuid::new_v4());
+    let _ = repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: None,
+            actor: "local-cli",
+            action: "enrollment_created",
+            target_type: "enrollment",
+            target_id: &id,
+            result: "success",
+            detail: json!({ "label": label, "group_id": group_id, "source": "cli" }),
+            source_ip: "127.0.0.1",
+            request_id: &request_id,
+        })
+        .await;
+
+    Ok(CliIssuedEnrollment {
+        id,
+        raw_token,
+        label,
+        expires_at,
+    })
+}
+
 pub(super) async fn enrollments_create(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,

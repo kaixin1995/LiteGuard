@@ -997,14 +997,14 @@ button:disabled {
 
 .lg-table th,
 .lg-table td {
-  padding: 9px 10px;
+  padding: 10px 12px;
   text-align: left;
   border-bottom: 1px solid var(--lg-border-soft);
-  vertical-align: top;
+  vertical-align: middle;
 }
 
 .lg-table td.mono {
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .lg-table th {
@@ -1012,6 +1012,27 @@ button:disabled {
   font-weight: 650;
   color: var(--lg-muted);
   white-space: nowrap;
+  background: var(--lg-surface-muted);
+}
+
+.lg-table th.lg-nowrap,
+.lg-table td.lg-nowrap {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+  width: 1%;
+}
+
+.lg-table td.lg-col-title {
+  min-width: 180px;
+  line-height: 1.45;
+  overflow-wrap: break-word;
+}
+
+.lg-table td.lg-col-evidence {
+  min-width: 240px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .lg-table tr.clickable:hover {

@@ -7,6 +7,8 @@ import {
   ArrowUpCircle,
   Bot,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Cpu,
   Database,
   HardDrive,
@@ -20,7 +22,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { useAgentUpgradeDispatcher } from "@/components/AgentDistributionCard";
 import {
   CheckStatusBadge,
@@ -776,6 +778,8 @@ export function NodeDetailPanel({
   const [tab, setTab] = useState<NodeTabId>("summary");
   const [eventCat, setEventCat] = useState<NodeEventCat>("all");
   const [netSubTab, setNetSubTab] = useState<NodeNetSubTab>("connections");
+  const [expandedCheckId, setExpandedCheckId] = useState<string | null>(null);
+  const [onlyFailedChecks, setOnlyFailedChecks] = useState(false);
   const [detail, setDetail] = useState<V2NodeDetail | null>(null);
   const [procSnap, setProcSnap] = useState<V2NodeProcessesResponse | null>(null);
   const [probingLive, setProbingLive] = useState(false);
@@ -1424,21 +1428,21 @@ export function NodeDetailPanel({
                         <table className="lg-table">
                           <thead>
                             <tr>
-                              <th>IP</th>
-                              <th>{translate(language, "rule_id")}</th>
+                              <th className="lg-nowrap">IP</th>
+                              <th className="lg-nowrap">{translate(language, "rule_id")}</th>
                               <th>{translate(language, "reason")}</th>
-                              <th>{text(language, "防火墙", "Firewall")}</th>
-                              <th>{translate(language, "blocked_at")}</th>
-                              <th>{translate(language, "expires_at")}</th>
+                              <th className="lg-nowrap">{text(language, "防火墙", "Firewall")}</th>
+                              <th className="lg-nowrap">{translate(language, "blocked_at")}</th>
+                              <th className="lg-nowrap">{translate(language, "expires_at")}</th>
                             </tr>
                           </thead>
                           <tbody>
                             {detail.blocks.map((b) => (
                               <tr key={b.id}>
-                                <td className="mono">{b.ip}</td>
-                                <td className="mono">{b.rule_id}</td>
-                                <td>{b.reason}</td>
-                                <td>
+                                <td className="mono lg-nowrap">{b.ip}</td>
+                                <td className="mono lg-nowrap">{b.rule_id}</td>
+                                <td className="lg-col-title">{b.reason}</td>
+                                <td className="lg-nowrap">
                                   <span className={`lg-badge ${b.expired ? "closed" : b.firewall_present ? "pass" : "unknown"}`}>
                                     {b.expired
                                       ? text(language, "已过期", "Expired")
@@ -1447,8 +1451,8 @@ export function NodeDetailPanel({
                                         : b.backend}
                                   </span>
                                 </td>
-                                <td className="mono">{formatTime(b.blocked_at, language)}</td>
-                                <td className="mono">{b.expires_at ? formatTime(b.expires_at, language) : text(language, "永久", "Permanent")}</td>
+                                <td className="mono lg-nowrap">{formatTime(b.blocked_at, language)}</td>
+                                <td className="mono lg-nowrap">{b.expires_at ? formatTime(b.expires_at, language) : text(language, "永久", "Permanent")}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -1511,11 +1515,11 @@ export function NodeDetailPanel({
                         <table className="lg-table">
                           <thead>
                             <tr>
-                              <th>{translate(language, "timestamp")}</th>
-                              <th>{translate(language, "severity")}</th>
-                              <th>{translate(language, "rule_id")}</th>
+                              <th className="lg-nowrap">{translate(language, "timestamp")}</th>
+                              <th className="lg-nowrap">{translate(language, "severity")}</th>
+                              <th className="lg-nowrap">{translate(language, "rule_id")}</th>
                               <th>{text(language, "风险说明 / 对象", "Summary / Subject")}</th>
-                              <th>{translate(language, "status")}</th>
+                              <th className="lg-nowrap">{translate(language, "status")}</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -1525,14 +1529,14 @@ export function NodeDetailPanel({
                                 key={`${item.target_type}-${item.id}`}
                                 onClick={() => onSelectEvent({ id: item.id, target_type: item.target_type })}
                               >
-                                <td className="mono">{formatTime(item.timestamp, language)}</td>
-                                <td><SeverityBadge severity={item.severity} language={language} /></td>
-                                <td className="mono">{item.rule_id}</td>
-                                <td>
+                                <td className="mono lg-nowrap">{formatTime(item.timestamp, language)}</td>
+                                <td className="lg-nowrap"><SeverityBadge severity={item.severity} language={language} /></td>
+                                <td className="mono lg-nowrap">{item.rule_id}</td>
+                                <td className="lg-col-title">
                                   <div>{localizeRuleTitle(item.rule_id, item.title || item.subject, language)}</div>
-                                  <small className="mono" style={{ color: "var(--lg-muted)" }}>{item.subject}</small>
+                                  <small className="mono" style={{ color: "var(--lg-muted)", overflowWrap: "anywhere" }}>{item.subject}</small>
                                 </td>
-                                <td><EventStatusBadge status={item.status} language={language} /></td>
+                                <td className="lg-nowrap"><EventStatusBadge status={item.status} language={language} /></td>
                               </tr>
                             ))}
                           </tbody>
@@ -1545,41 +1549,93 @@ export function NodeDetailPanel({
             );
           })()}
 
-          {tab === "checks_policy" && (
+          {tab === "checks_policy" && (() => {
+            const failCount = detail.checks.filter((c) => c.status === "fail").length;
+            const visibleChecks = onlyFailedChecks
+              ? detail.checks.filter((c) => c.status === "fail")
+              : detail.checks;
+            return (
             <div style={{ display: "grid", gap: 14 }}>
               <div className="lg-card">
                 <div className="lg-card-head">
-                  <h3>{text(language, "安全基线体检结果", "Security Checks")}</h3>
-                  <span className="lg-badge muted">{detail.checks.length} {text(language, "项", "items")}</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <h3>{text(language, "安全基线体检结果", "Security Checks")}</h3>
+                    <span className="lg-badge muted">{detail.checks.length} {text(language, "项", "items")}</span>
+                    {failCount > 0 && (
+                      <span className="lg-badge high">{failCount} {text(language, "项待加固", "failed")}</span>
+                    )}
+                  </div>
+                  <div className="lg-probe-pill-bar">
+                    <button
+                      type="button"
+                      className={`lg-probe-pill ${!onlyFailedChecks ? "active" : ""}`}
+                      onClick={() => setOnlyFailedChecks(false)}
+                    >
+                      {text(language, "全部", "All")}
+                    </button>
+                    <button
+                      type="button"
+                      className={`lg-probe-pill ${onlyFailedChecks ? "active" : ""}`}
+                      onClick={() => setOnlyFailedChecks(true)}
+                    >
+                      {text(language, `仅看失败 (${failCount})`, `Failed (${failCount})`)}
+                    </button>
+                  </div>
                 </div>
                 <div className="lg-card-body">
-                  {detail.checks.length ? (
+                  {visibleChecks.length ? (
                     <div className="lg-table-wrap">
                       <table className="lg-table">
                         <thead>
                           <tr>
-                            <th>ID</th>
+                            <th className="lg-nowrap">ID</th>
                             <th>{text(language, "检查项", "Check")}</th>
-                            <th>{translate(language, "severity")}</th>
-                            <th>{translate(language, "status")}</th>
+                            <th className="lg-nowrap">{translate(language, "severity")}</th>
+                            <th className="lg-nowrap">{translate(language, "status")}</th>
                             <th>{text(language, "证据摘要", "Evidence")}</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {detail.checks.map((c) => (
-                            <tr key={c.check_id}>
-                              <td className="mono">{c.check_id}</td>
-                              <td>{c.title}</td>
-                              <td><SeverityBadge severity={c.severity} language={language} /></td>
-                              <td><CheckStatusBadge status={c.status} language={language} /></td>
-                              <td className="mono">{c.evidence_summary || "-"}</td>
-                            </tr>
-                          ))}
+                          {visibleChecks.map((c) => {
+                            const isOpen = expandedCheckId === c.check_id;
+                            return (
+                              <Fragment key={c.check_id}>
+                                <tr
+                                  className="clickable"
+                                  onClick={() => setExpandedCheckId(isOpen ? null : c.check_id)}
+                                >
+                                  <td className="mono lg-nowrap">
+                                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                      {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                      {c.check_id}
+                                    </span>
+                                  </td>
+                                  <td className="lg-col-title">{c.title}</td>
+                                  <td className="lg-nowrap"><SeverityBadge severity={c.severity} language={language} /></td>
+                                  <td className="lg-nowrap"><CheckStatusBadge status={c.status} language={language} /></td>
+                                  <td className="mono lg-col-evidence" style={{ fontSize: 12.5 }}>{c.evidence_summary || "-"}</td>
+                                </tr>
+                                {isOpen && (
+                                  <tr>
+                                    <td colSpan={5} style={{ background: "var(--lg-surface-muted)" }}>
+                                      <div style={{ display: "grid", gap: 6, fontSize: 12.5 }}>
+                                        <div><strong>{text(language, "检查证据：", "Evidence: ")}</strong><span className="mono">{c.evidence_summary || "-"}</span></div>
+                                        {c.rationale && <div><strong>{text(language, "风险原因：", "Rationale: ")}</strong>{c.rationale}</div>}
+                                        {c.remediation && <div><strong>{text(language, "加固建议：", "Remediation: ")}</strong>{c.remediation}</div>}
+                                        {c.business_impact && <div><strong>{text(language, "业务影响：", "Impact: ")}</strong>{c.business_impact}</div>}
+                                        {c.verification && <div><strong>{text(language, "验证方式：", "Verification: ")}</strong><span className="mono">{c.verification}</span></div>}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </Fragment>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
                   ) : (
-                    <div className="lg-empty">{text(language, "该服务器尚未上报基线检查结果。", "No check results reported yet.")}</div>
+                    <div className="lg-empty">{text(language, "当前筛选下暂无基线检查项。", "No check results match this filter.")}</div>
                   )}
                 </div>
               </div>
@@ -1614,7 +1670,8 @@ export function NodeDetailPanel({
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
         </>
       )}
     </div>
