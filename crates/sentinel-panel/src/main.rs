@@ -39,6 +39,7 @@ mod fleet_v2;
 mod http_security;
 mod ingest;
 mod intel_v2;
+mod knowledge_v2;
 mod notify_v2;
 mod panel_contract;
 mod policy_v2;
@@ -1132,6 +1133,59 @@ fn build_router(
         .route(
             "/api/v2/agent/policy/result",
             post(policy_v2::agent_policy_result).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/agent/knowledge-pack",
+            get(knowledge_v2::agent_knowledge_pack_sync)
+                .post(knowledge_v2::agent_knowledge_pack_sync)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/knowledge/overview",
+            get(knowledge_v2::knowledge_overview_get),
+        )
+        .route(
+            "/api/v2/knowledge/settings",
+            axum::routing::put(knowledge_v2::knowledge_settings_update)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/knowledge/rules",
+            post(knowledge_v2::knowledge_rule_create).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/knowledge/rules/:id",
+            patch(knowledge_v2::knowledge_rule_patch)
+                .delete(knowledge_v2::knowledge_rule_delete)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/knowledge/correct",
+            post(knowledge_v2::knowledge_human_correct)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/knowledge/quarantine/restore",
+            post(knowledge_v2::knowledge_quarantine_restore)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/knowledge/offline-sweep",
+            post(knowledge_v2::knowledge_offline_sweep_trigger)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/knowledge/feeds",
+            post(knowledge_v2::knowledge_feed_create).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/knowledge/feeds/:id",
+            delete(knowledge_v2::knowledge_feed_delete)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/knowledge/feeds/:id/sync",
+            post(knowledge_v2::knowledge_feed_sync).layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route(
             "/api/v2/commands",

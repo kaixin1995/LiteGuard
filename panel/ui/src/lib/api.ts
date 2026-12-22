@@ -56,6 +56,9 @@ import type {
   V2BotProposal,
   V2BotSession,
   V2BotToolTraceStep,
+  V2KnowledgeMatchSpec,
+  V2KnowledgeOverview,
+  V2KnowledgeRule,
 } from "@/types";
 
 export class PanelApiError extends Error {
@@ -1445,6 +1448,164 @@ export async function updateMaintenanceModeV2(body: {
   return fetchV2Json("/system/maintenance", {
     method: "PUT",
     body: JSON.stringify(body),
+  });
+}
+
+// --- Self-Evolving Offline Security Engine & Knowledge Hub APIs (v0.9.0) ---
+
+export async function fetchKnowledgeOverviewV2(): Promise<V2KnowledgeOverview> {
+  return fetchV2Json<V2KnowledgeOverview>("/knowledge/overview");
+}
+
+export async function updateKnowledgeSettingsV2(body: {
+  auto_quarantine_enabled: boolean;
+  auto_quarantine_threshold: number;
+}): Promise<{
+  ok: boolean;
+  auto_quarantine_enabled: boolean;
+  auto_quarantine_threshold: number;
+  pack_version: number;
+}> {
+  return fetchV2Json("/knowledge/settings", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function createKnowledgeRuleV2(body: {
+  id?: string;
+  title: string;
+  kind: string;
+  source?: string;
+  verdict: string;
+  action: string;
+  confidence: number;
+  scope_node_id?: string;
+  match_spec: V2KnowledgeMatchSpec;
+  explanation_zh?: string;
+  enabled?: boolean;
+  override_lock?: boolean;
+}): Promise<{ ok: boolean; rule: V2KnowledgeRule; pack_version: number }> {
+  return fetchV2Json("/knowledge/rules", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function patchKnowledgeRuleV2(
+  id: string,
+  body: {
+    enabled?: boolean;
+    title?: string;
+    explanation_zh?: string;
+    override_lock?: boolean;
+  },
+): Promise<{ ok: boolean; id: string; pack_version: number }> {
+  return fetchV2Json(`/knowledge/rules/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function deleteKnowledgeRuleV2(
+  id: string,
+): Promise<{ ok: boolean; deleted: string; pack_version: number }> {
+  return fetchV2Json(`/knowledge/rules/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function humanCorrectKnowledgeV2(body: {
+  event_id?: string;
+  target_type?: string;
+  node_id?: string;
+  rule_id?: string;
+  subject?: string;
+  sha256?: string;
+  simhash?: string;
+  verdict: "benign" | "malicious";
+  scope_all_nodes?: boolean;
+  note?: string;
+  restore_quarantine_entry_id?: string;
+}): Promise<{
+  ok: boolean;
+  correction_id: string;
+  created_kb_rule_id: string;
+  rule_skipped_reason: string;
+  superseded_rule_ids: string[];
+  pack_version: number;
+  restore_command?: Record<string, unknown> | null;
+}> {
+  return fetchV2Json("/knowledge/correct", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function restoreQuarantineFileV2(body: {
+  node_id: string;
+  entry_id: string;
+  sha256?: string;
+  original_path?: string;
+  trust_as_benign?: boolean;
+  overwrite?: boolean;
+  note?: string;
+}): Promise<{
+  ok: boolean;
+  command: Record<string, unknown>;
+  trusted_rule_id: string;
+  pack_version: number;
+}> {
+  return fetchV2Json("/knowledge/quarantine/restore", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function triggerOfflineKnowledgeSweepV2(): Promise<{
+  ok: boolean;
+  summary: {
+    scanned: number;
+    auto_resolved_benign: number;
+    matched_malicious: number;
+    pack_version: number;
+  };
+}> {
+  return fetchV2Json("/knowledge/offline-sweep", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function createKnowledgeFeedV2(body: {
+  name: string;
+  url: string;
+  public_key_hex?: string;
+  allow_private_network?: boolean;
+  enabled?: boolean;
+}): Promise<{ ok: boolean; id: string; name: string; url: string }> {
+  return fetchV2Json("/knowledge/feeds", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function deleteKnowledgeFeedV2(id: string): Promise<{ ok: boolean }> {
+  return fetchV2Json(`/knowledge/feeds/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function syncKnowledgeFeedV2(id: string): Promise<{
+  ok: boolean;
+  imported: number;
+  rejected: number;
+  remote_pack_version: number;
+  pack_version: number;
+}> {
+  return fetchV2Json(`/knowledge/feeds/${encodeURIComponent(id)}/sync`, {
+    method: "POST",
+    body: JSON.stringify({}),
   });
 }
 

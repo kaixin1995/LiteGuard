@@ -149,6 +149,7 @@ impl Repository {
         self.ensure_table_panel_settings().await?;
         self.ensure_table_review_suppressions().await?;
         self.ensure_table_ai_bot_tables().await?;
+        self.ensure_table_knowledge_engine_tables().await?;
         self.ensure_column(
             "ai_bot_messages",
             "tool_trace_json",
@@ -289,6 +290,72 @@ impl Repository {
              CREATE INDEX IF NOT EXISTS idx_ai_threat_kb_updated
                ON ai_threat_kb_entries(updated_at DESC);",
         )?;
+        Ok(())
+    }
+
+    async fn ensure_table_knowledge_engine_tables(&self) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|err| anyhow!("sqlite connection lock poisoned: {err}"))?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS security_knowledge_rules (
+               id TEXT PRIMARY KEY,
+               title TEXT NOT NULL,
+               kind TEXT NOT NULL DEFAULT 'script_dna',
+               source TEXT NOT NULL DEFAULT 'builtin',
+               verdict TEXT NOT NULL DEFAULT 'malicious',
+               action TEXT NOT NULL DEFAULT 'escalate_alert',
+               confidence INTEGER NOT NULL DEFAULT 80,
+               priority INTEGER NOT NULL DEFAULT 75,
+               scope_node_id TEXT NOT NULL DEFAULT '',
+               match_spec_json TEXT NOT NULL DEFAULT '{}',
+               explanation_zh TEXT NOT NULL DEFAULT '',
+               enabled INTEGER NOT NULL DEFAULT 1,
+               override_lock INTEGER NOT NULL DEFAULT 0,
+               hit_count INTEGER NOT NULL DEFAULT 0,
+               created_by TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_sec_kb_rules_priority
+               ON security_knowledge_rules(enabled, priority DESC, updated_at DESC);
+
+             CREATE TABLE IF NOT EXISTS knowledge_remote_feeds (
+               id TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               url TEXT NOT NULL,
+               public_key_hex TEXT NOT NULL DEFAULT '',
+               allow_private_network INTEGER NOT NULL DEFAULT 0,
+               enabled INTEGER NOT NULL DEFAULT 1,
+               last_pack_version INTEGER NOT NULL DEFAULT 0,
+               last_synced_at TEXT NOT NULL DEFAULT '',
+               last_status TEXT NOT NULL DEFAULT 'never',
+               last_error TEXT NOT NULL DEFAULT '',
+               rules_imported INTEGER NOT NULL DEFAULT 0,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS human_correction_log (
+               id TEXT PRIMARY KEY,
+               event_id TEXT NOT NULL DEFAULT '',
+               node_id TEXT NOT NULL DEFAULT '',
+               rule_id TEXT NOT NULL DEFAULT '',
+               subject TEXT NOT NULL DEFAULT '',
+               previous_verdict TEXT NOT NULL DEFAULT '',
+               human_verdict TEXT NOT NULL,
+               created_kb_rule_id TEXT NOT NULL DEFAULT '',
+               superseded_rule_ids_json TEXT NOT NULL DEFAULT '[]',
+               restored_quarantine_id TEXT NOT NULL DEFAULT '',
+               note TEXT NOT NULL DEFAULT '',
+               actor TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_human_correction_created
+               ON human_correction_log(created_at DESC);",
+        )?;
+        crate::knowledge_v2::ensure_builtin_knowledge_seeded(&connection)?;
         Ok(())
     }
 

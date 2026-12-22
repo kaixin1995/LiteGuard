@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Cpu,
   Database,
   Plus,
   RefreshCw,
@@ -24,6 +25,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AiButlerProposalCard, AiButlerWorkspace, RichMarkdown } from "@/components/AiButlerBot";
 import { copyTextToClipboard, SeverityBadge, text } from "@/components/ConsoleCommon";
 import { RecommendedActionsCard } from "@/components/SecurityActions";
+import { SecurityBrainView } from "@/components/SecurityBrainView";
 import {
   analyzeFleetAiV2,
   askAiCopilotV2,
@@ -62,7 +64,7 @@ import type {
   V2NodeRow,
 } from "@/types";
 
-type AiTab = "butler" | "advisor" | "intel" | "tailscale";
+type AiTab = "butler" | "brain" | "advisor" | "intel" | "tailscale";
 
 function formatPolicyFieldZh(key: string, val: unknown, language: Language): { label: string; value: string } {
   switch (key) {
@@ -140,6 +142,7 @@ export function AiIntelView({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [livePendingCount, setLivePendingCount] = useState(pendingProposalsCount);
+  const [activeQuarantineCount, setActiveQuarantineCount] = useState(0);
   const [localRefreshTick, setLocalRefreshTick] = useState(0);
 
   const [nodes, setNodes] = useState<V2NodeRow[]>([]);
@@ -544,6 +547,19 @@ export function AiIntelView({
           <button
             type="button"
             role="tab"
+            aria-selected={tab === "brain"}
+            className={`lg-ai-tab-btn${tab === "brain" ? " active" : ""}`}
+            onClick={() => setTab("brain")}
+          >
+            <Cpu size={15} />
+            <span>{text(language, "自学习引擎", "Local Engine")}</span>
+            {activeQuarantineCount > 0 && (
+              <span className="lg-ai-tab-pill danger">{activeQuarantineCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={tab === "advisor"}
             className={`lg-ai-tab-btn${tab === "advisor" ? " active" : ""}`}
             onClick={() => setTab("advisor")}
@@ -686,6 +702,21 @@ export function AiIntelView({
       ) : (
         <div className="lg-ai-tab-panel">
           <div className="lg-stack">
+            {/* TAB 1.5: Self-Evolving Offline Security Engine & Quarantine Vault */}
+            {tab === "brain" && (
+              <SecurityBrainView
+                language={language}
+                currentUser={currentUser}
+                selectedNodeId={selectedNode}
+                refreshTick={refreshTick + localRefreshTick}
+                onQuarantineCountChange={setActiveQuarantineCount}
+                onDataChanged={() => {
+                  void loadAll();
+                  onDataChanged?.();
+                }}
+              />
+            )}
+
             {/* TAB 2: Advisor & Historical Reports */}
             {tab === "advisor" && (
               <>

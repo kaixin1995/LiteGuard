@@ -2639,6 +2639,32 @@ fn pi_autonomous_l1_tool_schemas() -> Vec<Value> {
                 "properties": {}
             }
         }),
+        json!({
+            "name": "distill_knowledge_rule",
+            "description": "AUTONOMOUS L1 ACTION: Distill a verified forensic conclusion into LiteGuard's self-evolving Offline Knowledge Engine (Ed25519-signed Knowledge Pack pushed to all Agents). Future matching alerts or malicious scripts will be decided locally offline with zero LLM tokens. Strictly obeys anti-poisoning rules (cannot suppress CHAIN-001, cannot quarantine OS files, cannot overwrite human_locked rules).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional stable rule id slug (auto-prefixed ai-)" },
+                    "title": { "type": "string", "description": "Plain Chinese title explaining what this signature recognizes" },
+                    "kind": { "type": "string", "enum": ["script_dna", "behavior_pattern", "benign_baseline", "ioc_hash", "ioc_ip"] },
+                    "verdict": { "type": "string", "enum": ["benign", "malicious", "suspicious"] },
+                    "action": { "type": "string", "enum": ["suppress_noise", "auto_quarantine", "escalate_alert", "observe_only"] },
+                    "confidence": { "type": "integer", "description": "50..=99 (use >=95 for auto_quarantine only on high-certainty malware)" },
+                    "scope_node_id": { "type": "string", "description": "Optional node UUID; empty string means fleet-wide" },
+                    "rule_id": { "type": "string", "description": "Optional LiteGuard rule_id such as WEB-001, PERSIST-001, SERVICE-002" },
+                    "sha256": { "type": "string", "description": "Optional exact 64-hex file SHA-256" },
+                    "simhash": { "type": "string", "description": "Optional 16-hex 64-bit structural SimHash" },
+                    "path_glob": { "type": "string", "description": "Optional specific path or glob (never broad wildcard for benign)" },
+                    "subject_contains": { "type": "string", "description": "Optional concrete subject substring" },
+                    "content_tokens_all": { "type": "array", "items": { "type": "string" } },
+                    "content_tokens_any": { "type": "array", "items": { "type": "string" } },
+                    "remote_ip": { "type": "string", "description": "Optional public IP indicator" },
+                    "explanation_zh": { "type": "string", "description": "Plain Chinese rationale for operators" }
+                },
+                "required": ["title", "kind", "verdict", "action", "explanation_zh"]
+            }
+        }),
     ]
 }
 
@@ -2701,6 +2727,7 @@ fn classify_pi_tool_kind(name: &str) -> &'static str {
             | "save_security_memory"
             | "upsert_threat_intel_kb"
             | "sync_threat_intel_feeds"
+            | "distill_knowledge_rule"
     ) {
         "auto_action"
     } else {
@@ -2811,6 +2838,15 @@ fn summarize_pi_tool_call(name: &str, args: &Value, output_str: &str) -> (String
             let f = parsed["feeds_synced"].as_u64().unwrap_or(0);
             let t = parsed["total_indicators"].as_u64().unwrap_or(0);
             format!("同步上游威胁情报源（{f} 个源 / {t} 条指标）")
+        }
+        "distill_knowledge_rule" => {
+            let rid = parsed["rule_id"].as_str().unwrap_or("");
+            let pv = parsed["pack_version"].as_u64().unwrap_or(0);
+            if ok {
+                format!("蒸馏沉淀本地离线规则 {rid}（知识库 v{pv}）")
+            } else {
+                format!("特征沉淀被安全护栏拦截：{}", parsed["detail"].as_str().unwrap_or("规则不合规"))
+            }
         }
         _ => format!("调用工具 {name}"),
     };
@@ -3552,6 +3588,142 @@ pub(super) async fn execute_readonly_security_tool(
             }
             let val = super::intel_v2::sync_all_enabled_feeds_internal(state).await;
             return truncate_str(&val.to_string(), tool_output_limit);
+        }
+        "distill_knowledge_rule" => {
+            if tool_ctx.autonomy_mode != "autonomous_l1" {
+                return json!({
+                    "ok": false,
+                    "error": "autonomy_disabled",
+                    "detail": "当前处于人工确认模式，未自动沉淀本地离线特征规则。"
+                })
+                .to_string();
+            }
+            if !tool_ctx.is_admin {
+                return json!({
+                    "ok": false,
+                    "error": "forbidden_role",
+                    "detail": "仅管理员可向全网离线安全引擎沉淀新特征规则。"
+                })
+                .to_string();
+            }
+            let raw_id = args["id"].as_str().unwrap_or("").trim();
+            let rule_slug = if raw_id.is_empty() {
+                format!("ai-{}", &Uuid::new_v4().simple().to_string()[..10])
+            } else if raw_id.starts_with("ai-") {
+                raw_id.chars().take(80).collect()
+            } else {
+                format!("ai-{}", raw_id.chars().take(72).collect::<String>())
+            };
+            let title = args["title"].as_str().unwrap_or("").trim().to_string();
+            let kind = args["kind"]
+                .as_str()
+                .unwrap_or("behavior_pattern")
+                .trim()
+                .to_string();
+            let verdict = args["verdict"].as_str().unwrap_or("").trim().to_string();
+            let action = args["action"].as_str().unwrap_or("").trim().to_string();
+            let confidence = args["confidence"].as_u64().unwrap_or(92).clamp(50, 99) as u8;
+            let scope_node_id = args["scope_node_id"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let explanation_zh = args["explanation_zh"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let str_opt = |k: &str| {
+                args[k]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let str_vec = |k: &str| {
+                args[k]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            let kb_rule = sentinel_core::knowledge_pack::KnowledgeRule {
+                id: rule_slug,
+                title,
+                kind,
+                source: "ai_distilled".to_string(),
+                verdict,
+                action,
+                confidence,
+                priority: sentinel_core::knowledge_pack::PRIORITY_AI_DISTILLED,
+                scope_node_id,
+                match_spec: sentinel_core::knowledge_pack::KnowledgeMatchSpec {
+                    rule_id: str_opt("rule_id"),
+                    sha256: str_opt("sha256"),
+                    simhash: str_opt("simhash"),
+                    max_hamming_distance: args["max_hamming_distance"]
+                        .as_u64()
+                        .map(|v| v.min(12) as u8),
+                    path_glob: str_opt("path_glob"),
+                    subject_contains: str_opt("subject_contains"),
+                    content_tokens_all: str_vec("content_tokens_all"),
+                    content_tokens_any: str_vec("content_tokens_any"),
+                    min_entropy_x100: args["min_entropy_x100"].as_u64().map(|v| v.min(800) as u16),
+                    process_name: str_opt("process_name"),
+                    remote_ip: str_opt("remote_ip"),
+                },
+                explanation_zh,
+                enabled: true,
+                override_lock: false,
+                created_by: tool_ctx.actor_name.clone(),
+                updated_at: Utc::now().to_rfc3339(),
+            };
+            let db_res = {
+                let Ok(conn) = state.repo.connection.lock() else {
+                    return json!({ "ok": false, "error": "db_lock" }).to_string();
+                };
+                super::knowledge_v2::upsert_non_human_knowledge_rule(&conn, kb_rule)
+            };
+            match db_res {
+                Ok((created, pack_ver, rid)) => {
+                    let _ = state
+                        .repo
+                        .append_audit_log(AuditLogEntry {
+                            actor_user_id: None,
+                            actor: &tool_ctx.actor_name,
+                            action: "ai_knowledge_rule_distilled",
+                            target_type: "knowledge_rule",
+                            target_id: &rid,
+                            result: "success",
+                            detail: json!({ "created": created, "pack_version": pack_ver }),
+                            source_ip: "127.0.0.1",
+                            request_id: &Uuid::new_v4().to_string(),
+                        })
+                        .await;
+                    return json!({
+                        "ok": true,
+                        "created": created,
+                        "rule_id": rid,
+                        "pack_version": pack_ver,
+                        "detail": format!("已将规则沉淀至本地自学习知识库（版本 v{pack_ver}），全网节点下次心跳将自动验签热更新")
+                    })
+                    .to_string();
+                }
+                Err(err) => {
+                    return json!({
+                        "ok": false,
+                        "error": "distill_rejected",
+                        "detail": err
+                    })
+                    .to_string();
+                }
+            }
         }
         _ => {}
     }

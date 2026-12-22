@@ -1064,6 +1064,8 @@ async fn send_v2_envelope(
             "anti_lockout": anti_lockout.summary_json(),
             "host_control": crate::remediate::collect_host_control_snapshot(config, std::path::Path::new("/")),
             "posture_inventory": collect_posture_inventory(),
+            "local_brain": crate::local_brain::collect_local_brain_status_json(config),
+            "quarantine": crate::local_brain::collect_quarantine_summary_json(config),
         },
         "os_info": {
             "os": std::env::consts::OS,

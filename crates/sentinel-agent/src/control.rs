@@ -942,6 +942,17 @@ pub async fn sync_control_plane(
     }
 
     let auth = load_control_auth(config, store)?;
+    if !auth.panel_public_key_hex.trim().is_empty() {
+        sync_knowledge_pack_from_panel(
+            &client,
+            &base_url,
+            &creds,
+            config,
+            store,
+            &auth.panel_public_key_hex,
+        )
+        .await;
+    }
     if !auth.enabled {
         return Ok(summary);
     }
@@ -1022,6 +1033,73 @@ pub async fn sync_control_plane(
     }
 
     Ok(summary)
+}
+
+async fn sync_knowledge_pack_from_panel(
+    client: &reqwest::Client,
+    base_url: &str,
+    creds: &crate::panel::PanelV2Credentials,
+    config: &SentinelConfig,
+    store: &SqliteStore,
+    pinned_pub_hex: &str,
+) {
+    let current_version = crate::local_brain::load_lkg_knowledge_pack(store)
+        .ok()
+        .and_then(|s| s.envelope.map(|e| e.pack.pack_version))
+        .unwrap_or(0);
+    let req_bytes = serde_json::to_vec(&serde_json::json!({
+        "current_version": current_version,
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec());
+    let Ok((status, body)) = send_v2_signed_request(
+        client,
+        base_url,
+        "POST",
+        "/api/v2/agent/knowledge-pack",
+        creds,
+        req_bytes,
+    )
+    .await
+    else {
+        return;
+    };
+    if !status.is_success() {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return;
+    };
+    if val["unchanged"].as_bool() == Some(true) {
+        crate::local_brain::touch_knowledge_pack_sync(config, store, None);
+        return;
+    }
+    let envelope_val = val.get("envelope").cloned().unwrap_or(val);
+    match serde_json::from_value::<sentinel_core::knowledge_pack::SignedKnowledgePackEnvelope>(
+        envelope_val,
+    ) {
+        Ok(env) => {
+            match crate::local_brain::save_verified_knowledge_pack(
+                config,
+                store,
+                env,
+                pinned_pub_hex,
+            ) {
+                Ok(new_ver) => {
+                    info!(
+                        pack_version = new_ver,
+                        "synced and verified Ed25519-signed Knowledge Pack from panel"
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "rejected Knowledge Pack from panel; keeping LKG");
+                    crate::local_brain::touch_knowledge_pack_sync(config, store, Some(&err));
+                }
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "failed to parse Knowledge Pack payload from panel");
+        }
+    }
 }
 
 /// Lightweight command-only poll used between full scans so interactive AI forensic queries

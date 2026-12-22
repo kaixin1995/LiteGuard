@@ -2855,7 +2855,14 @@ pub(super) async fn run_butler_patrol_internal(
     let Some(_guard) = PatrolInFlightGuard::try_acquire() else {
         return Err("已有巡检任务正在执行中，请稍候片刻后再试".to_string());
     };
-    let (live_ctx, memories, det_reply, det_props, autonomy_mode, intel_auto_refresh) = {
+    // Always run 100% offline Knowledge Engine sweep FIRST (works with zero external LLM & saves tokens).
+    let offline_sweep_summary = super::knowledge_v2::run_offline_knowledge_sweep(state)
+        .await
+        .unwrap_or_else(|_| json!({ "auto_resolved_benign": 0 }));
+    let offline_auto_resolved = offline_sweep_summary["auto_resolved_benign"]
+        .as_u64()
+        .unwrap_or(0);
+    let (live_ctx, memories, mut det_reply, det_props, autonomy_mode, intel_auto_refresh) = {
         let conn = state
             .repo
             .connection
@@ -2870,6 +2877,12 @@ pub(super) async fn run_butler_patrol_internal(
         let iar = read_intel_auto_refresh(&conn);
         (live_ctx, memories, dr, dp, am, iar)
     };
+
+    if offline_auto_resolved > 0 {
+        det_reply = format!(
+            "本地自学习知识库引擎已先离线自动消化 **{offline_auto_resolved}** 条已知可信事件（零大模型消耗）。\n\n{det_reply}"
+        );
+    }
 
     if intel_auto_refresh && is_admin && update_schedule_clock {
         let _ = super::intel_v2::sync_all_enabled_feeds_internal(state).await;
@@ -2914,7 +2927,7 @@ pub(super) async fn run_butler_patrol_internal(
                 sys.push_str(&truncate_str(&Value::Array(memories).to_string(), 2000));
             }
             let mode_instruction = if autonomy_mode == "autonomous_l1" {
-                "当前为「专家自主巡检闭环模式」：\n1. 先调用 inspect_pending_events 拿到全部待处理告警分组，按需并发调用 forensic_* 现场取证（查看文件 head_lines + tail_lines + liteguard_managed_markers、Docker 容器、SSH 日志与进程）；\n2. 凡查证为本工具自身变更（如含 LiteGuard 标记的 /etc/bash.bashrc）、正常运行 Docker 容器端口（SERVICE-001 可用 subjects 数组一次批量归档！）、或陈旧已无残留与无现存恶意进程的历史告警（含已核实无害的 PERSIST-001/PROC-001/CHAIN-001），全部直接调用 auto_triage_verified_events 归档（accepted/false_positive/closed）并 save_security_memory，严禁只标 investigating 挂着不管！\n3. 可安全一键修复的 L1 隐患（异常权限、SCA-014/023、危险指令拦截等），直接调用 auto_execute_l1_remediation 执行；\n4. 如发现明确恶意公网攻击源，调用 upsert_threat_intel_kb 更新危险知识库；\n5. proposals 只放确需管理员拍板的 L2 实体变更（严禁放 triage_events 或以「评估/核实」开头的 isolate_mesh_ports）；若无高危需拍板动作，proposals 留空 []，并用极简大白话向用户汇报「安全与否 + 已自动处理了什么」。"
+                "当前为「专家自主巡检闭环模式」：\n1. 先调用 inspect_pending_events 拿到全部待处理告警分组，按需并发调用 forensic_* 现场取证（查看文件 head_lines + tail_lines + liteguard_managed_markers、Docker 容器、SSH 日志与进程）；\n2. 凡查证为本工具自身变更（如含 LiteGuard 标记的 /etc/bash.bashrc）、正常运行 Docker 容器端口（SERVICE-001 可用 subjects 数组一次批量归档！）、或陈旧已无残留与无现存恶意进程的历史告警（含已核实无害的 PERSIST-001/PROC-001/CHAIN-001），全部直接调用 auto_triage_verified_events 归档（accepted/false_positive/closed）并 save_security_memory，严禁只标 investigating 挂着不管！\n3. 对于新发现的可复用良性业务模式或恶意脚本特征，优先调用 distill_knowledge_rule 沉淀为本地离线特征规则（供全网 Agent 下次离线秒判，但严禁试图覆盖人工锁定规则或静默 CHAIN-001）；\n4. 可安全一键修复的 L1 隐患（异常权限、SCA-014/023、危险指令拦截等），直接调用 auto_execute_l1_remediation 执行；\n5. 如发现明确恶意公网攻击源，调用 upsert_threat_intel_kb 更新危险知识库；\n6. proposals 只放确需管理员拍板的 L2 实体变更（严禁放 triage_events 或以「评估/核实」开头的 isolate_mesh_ports）；若无高危需拍板动作，proposals 留空 []，并用极简大白话向用户汇报「安全与否 + 已自动处理了什么」。"
             } else {
                 "当前为「人工确认模式」：\n1. 主动调用现场取证工具区分真实风险与误报；\n2. 将建议的修复与归档方案全部放入 proposals 供管理员审核。"
             };

@@ -276,6 +276,29 @@ pub async fn run_scan(config: SentinelConfig, options: ScanOptions) -> SentinelR
     );
 
     let stage_started = Instant::now();
+    let local_brain_report = crate::local_brain::evaluate_findings_with_local_brain(
+        &mut findings,
+        config.as_ref(),
+        store.as_ref(),
+        &options.scan_root,
+        options.persist && options.active_response,
+    );
+    if local_brain_report.benign_suppressed_count > 0
+        || local_brain_report.auto_quarantined_count > 0
+    {
+        warn!(
+            benign_suppressed = local_brain_report.benign_suppressed_count,
+            auto_quarantined = local_brain_report.auto_quarantined_count,
+            dna_analyzed = local_brain_report.dna_analyzed_count,
+            "local security engine evaluated findings offline"
+        );
+    }
+    if local_brain_report.evaluated_count > 0 {
+        normalize_finding_evidence(&mut findings);
+    }
+    record_scan_stage(&mut stage_durations_ms, "local_brain", stage_started);
+
+    let stage_started = Instant::now();
     if let Some(mut killchain_finding) = correlate_host_killchain(&findings, &config) {
         let mut chain_vec = vec![killchain_finding];
         evidence_score::enrich_findings(&mut chain_vec);

@@ -1,6 +1,19 @@
 "use client";
 
-import { ArrowLeft, ArrowUpCircle, Bot, Database, Info, ShieldAlert, Sparkles, X } from "lucide-react";
+import {
+  ArchiveRestore,
+  ArrowLeft,
+  ArrowUpCircle,
+  Bot,
+  Cpu,
+  Database,
+  Info,
+  Lock,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useAgentUpgradeDispatcher } from "@/components/AgentDistributionCard";
 import {
@@ -19,6 +32,8 @@ import {
   fetchAiAnalysesV2,
   fetchEventDetailV2,
   fetchNodeDetailV2,
+  humanCorrectKnowledgeV2,
+  restoreQuarantineFileV2,
   revokeNodeV2,
   rotateNodeKeyV2,
   submitEventReviewV2,
@@ -196,8 +211,89 @@ export function EventDetailDrawer({
   const killchainStages = findEvidenceValue("killchain_stages");
   const correlatedRules = findEvidenceValue("correlated_rules");
   const associatedIps = findEvidenceValue("associated_ips");
+  const localBrainVerdict = findEvidenceValue("local_brain_verdict");
+  const localBrainConfidence = findEvidenceValue("local_brain_confidence");
+  const localBrainRuleId = findEvidenceValue("local_brain_rule_id");
+  const localBrainReason = findEvidenceValue("local_brain_reason");
+  const localBrainAction = findEvidenceValue("local_brain_action");
+  const dnaSha256 = findEvidenceValue("script_dna_sha256") || findEvidenceValue("quarantine_sha256");
+  const dnaSimhash = findEvidenceValue("script_dna_simhash");
+  const dnaScore = findEvidenceValue("script_dna_score");
+  const dnaEntropy = findEvidenceValue("script_dna_entropy");
+  const quarantineEntryId = findEvidenceValue("quarantine_entry_id");
+  const quarantineOrigPath = findEvidenceValue("quarantine_original_path");
+  const hasLocalBrainInfo = Boolean(
+    localBrainVerdict || dnaSha256 || dnaSimhash || quarantineEntryId,
+  );
   const isKillChain = detail?.rule_id === "CHAIN-001" || Boolean(killchainStages);
   const quickSummary = detail ? getPlainRuleQuickSummary(detail.rule_id, language) : null;
+
+  async function submitHumanCorrection(verdict: "benign" | "malicious") {
+    if (!target || !detail || !canReview) return;
+    setSaving(true);
+    setSaveMessage("");
+    setError("");
+    try {
+      const res = await humanCorrectKnowledgeV2({
+        event_id: target.id,
+        target_type: detail.target_type || target.target_type,
+        node_id: detail.node_id,
+        rule_id: detail.rule_id,
+        subject: detail.subject,
+        sha256: dnaSha256 || undefined,
+        simhash: dnaSimhash || undefined,
+        verdict,
+        scope_all_nodes: false,
+        note: reason.trim() || undefined,
+        restore_quarantine_entry_id: verdict === "benign" && quarantineEntryId ? quarantineEntryId : undefined,
+      });
+      setReason("");
+      const msg = res.created_kb_rule_id
+        ? text(
+            language,
+            `已人工纠偏并写入最高优先级知识库规则 ${res.created_kb_rule_id}（知识库 v${res.pack_version}），全网节点将自动学习${res.restore_command ? "，并已下发隔离文件无损还原" : ""}。`,
+            `Human correction locked (${res.created_kb_rule_id}, KB v${res.pack_version}).`,
+          )
+        : res.rule_skipped_reason || text(language, "已记录人工纠偏结论。", "Correction saved.");
+      setSaveMessage(msg);
+      await load();
+      await onReviewed();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleQuickRestoreQuarantine() {
+    if (!detail || !quarantineEntryId || !canReview) return;
+    setSaving(true);
+    setSaveMessage("");
+    setError("");
+    try {
+      const res = await restoreQuarantineFileV2({
+        node_id: detail.node_id,
+        entry_id: quarantineEntryId,
+        sha256: dnaSha256 || undefined,
+        original_path: quarantineOrigPath || detail.subject,
+        trust_as_benign: true,
+        overwrite: false,
+      });
+      setSaveMessage(
+        text(
+          language,
+          `已向节点下发无损还原指令，并写入最高优先级 SHA-256 信任锁定（${res.trusted_rule_id || "已锁定"}）。`,
+          "Lossless restore dispatched and SHA-256 trust locked.",
+        ),
+      );
+      await load();
+      await onReviewed();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
     <div className="lg-drawer-backdrop" onClick={onClose}>
@@ -256,6 +352,57 @@ export function EventDetailDrawer({
                   </div>
                 </div>
               </div>
+
+              {hasLocalBrainInfo && (
+                <div className="lg-card" style={{ borderColor: quarantineEntryId ? "var(--lg-danger, #dc2626)" : "var(--lg-accent, #2563eb)" }}>
+                  <div className="lg-card-head">
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <Cpu size={15} style={{ color: "var(--lg-accent)" }} />
+                      <h3>{text(language, "本地自学习引擎与脚本 DNA", "Local Engine & Script DNA")}</h3>
+                    </div>
+                    {localBrainVerdict && (
+                      <span className={`lg-badge ${localBrainVerdict === "malicious" ? "critical" : localBrainVerdict === "benign" ? "pass" : "warn"}`}>
+                        {localBrainVerdict === "malicious"
+                          ? text(language, `恶意 (${localBrainConfidence || dnaScore || "-"}%)`, `Malicious`)
+                          : localBrainVerdict === "benign"
+                            ? text(language, `可信 (${localBrainConfidence || "-"}%)`, `Benign`)
+                            : text(language, `可疑 (${localBrainConfidence || dnaScore || "-"}%)`, `Suspicious`)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="lg-card-body" style={{ display: "grid", gap: 6, fontSize: 12.5 }}>
+                    {localBrainReason && <div>{localBrainReason}</div>}
+                    <div className="mono" style={{ fontSize: 11.5, color: "var(--lg-muted)", display: "flex", gap: 10, flexWrap: "wrap" }}>
+                      {localBrainRuleId && <span>规则: {localBrainRuleId}</span>}
+                      {localBrainAction && <span>动作: {localBrainAction}</span>}
+                      {dnaScore && <span>DNA 风险分: {dnaScore}/100</span>}
+                      {dnaEntropy && <span>熵值: {dnaEntropy}</span>}
+                      {dnaSimhash && <span>SimHash: {dnaSimhash}</span>}
+                    </div>
+                    {dnaSha256 && (
+                      <div className="mono" style={{ fontSize: 11.5, color: "var(--lg-muted)", wordBreak: "break-all" }}>
+                        SHA-256: {dnaSha256}
+                      </div>
+                    )}
+                    {quarantineEntryId && canReview && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+                        <span className="lg-badge critical">
+                          {text(language, `已无损隔离 · ${quarantineEntryId}`, `Quarantined · ${quarantineEntryId}`)}
+                        </span>
+                        <button
+                          type="button"
+                          className="lg-btn sm primary"
+                          disabled={saving}
+                          onClick={() => void handleQuickRestoreQuarantine()}
+                        >
+                          <ArchiveRestore size={13} />
+                          {text(language, "一键无损还原并教引擎信任", "Restore & Trust File")}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {quickSummary && (
                 <div className="lg-card" style={{ borderColor: "var(--lg-accent, #2563eb)" }}>
@@ -489,9 +636,31 @@ export function EventDetailDrawer({
                         />
                       </label>
                       {saveMessage && <div className="status-banner-ok">{saveMessage}</div>}
-                      <button className="lg-btn primary" type="submit" disabled={saving}>
-                        {saving ? translate(language, "loading") : text(language, "保存状态变更", "Save State Change")}
-                      </button>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <button className="lg-btn primary" type="submit" disabled={saving}>
+                          {saving ? translate(language, "loading") : text(language, "保存状态变更", "Save State Change")}
+                        </button>
+                        <button
+                          type="button"
+                          className="lg-btn"
+                          disabled={saving}
+                          onClick={() => void submitHumanCorrection("benign")}
+                          title={text(language, "写入 P100 人工锁定信任规则，并覆盖冲突的 AI 判定", "Lock P100 human benign rule")}
+                        >
+                          <ShieldCheck size={14} />
+                          {text(language, "纠偏为误报 · 教引擎记住", "Correct Benign & Teach")}
+                        </button>
+                        <button
+                          type="button"
+                          className="lg-btn"
+                          disabled={saving}
+                          onClick={() => void submitHumanCorrection("malicious")}
+                          title={text(language, "写入 P100 人工锁定恶意特征，全网节点自动学习", "Lock P100 human malicious rule")}
+                        >
+                          <Lock size={14} />
+                          {text(language, "确认恶意 · 锁定全网特征", "Confirm Malicious & Lock")}
+                        </button>
+                      </div>
                     </form>
                   ) : (
                     <div className="lg-notice">{translate(language, "viewerReadonlyHint")}</div>

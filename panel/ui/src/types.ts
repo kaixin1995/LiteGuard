@@ -1241,3 +1241,136 @@ export interface V2BotPatrolSettings {
   last_run_at: string;
   last_summary: string;
 }
+
+export interface V2KnowledgeMatchSpec {
+  rule_id?: string;
+  sha256?: string;
+  simhash?: string;
+  max_hamming_distance?: number;
+  path_glob?: string;
+  subject_contains?: string;
+  content_tokens_all?: string[];
+  content_tokens_any?: string[];
+  min_entropy_x100?: number;
+  process_name?: string;
+  remote_ip?: string;
+}
+
+export interface V2KnowledgeRule {
+  id: string;
+  title: string;
+  kind: "script_dna" | "behavior_pattern" | "benign_baseline" | "ioc_hash" | "ioc_ip" | string;
+  source: "human_locked" | "builtin" | "remote_feed" | "ai_distilled" | "fleet_consensus" | string;
+  verdict: "benign" | "malicious" | "suspicious" | string;
+  action: "suppress_noise" | "auto_quarantine" | "escalate_alert" | "observe_only" | string;
+  confidence: number;
+  priority: number;
+  scope_node_id: string;
+  match_spec: V2KnowledgeMatchSpec;
+  explanation_zh: string;
+  enabled: boolean;
+  override_lock: boolean;
+  hit_count: number;
+  created_by: string;
+  updated_at: string;
+}
+
+export interface V2KnowledgeNodeSync {
+  node_id: string;
+  node_name: string;
+  status: string;
+  agent_version: string;
+  pack_version: number;
+  pack_label: string;
+  rules_count: number;
+  auto_quarantine_enabled: boolean;
+  auto_quarantine_threshold: number;
+  synced_at?: string | null;
+  last_error?: string;
+  up_to_date: boolean;
+  stats?: {
+    total_evaluated?: number;
+    benign_suppressed?: number;
+    malicious_quarantined?: number;
+    malicious_escalated?: number;
+    dna_analyzed_files?: number;
+    last_evaluated_at?: string | null;
+  };
+}
+
+export interface V2QuarantineEntry {
+  id: string;
+  node_id: string;
+  node_name: string;
+  original_path: string;
+  sha256: string;
+  size_bytes: number;
+  original_mode_octal?: string | null;
+  reason: string;
+  rule_id: string;
+  status: "quarantined" | "restored" | "purged" | string;
+  quarantined_at: string;
+  restored_at?: string | null;
+}
+
+export interface V2KnowledgeRemoteFeed {
+  id: string;
+  name: string;
+  url: string;
+  public_key_hex: string;
+  allow_private_network: boolean;
+  enabled: boolean;
+  last_pack_version: number;
+  last_synced_at: string;
+  last_status: string;
+  last_error: string;
+  rules_imported: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface V2HumanCorrectionLog {
+  id: string;
+  event_id: string;
+  node_id: string;
+  rule_id: string;
+  subject: string;
+  previous_verdict: string;
+  human_verdict: string;
+  created_kb_rule_id: string;
+  superseded_rule_ids: string[];
+  restored_quarantine_id: string;
+  note: string;
+  actor: string;
+  created_at: string;
+}
+
+export interface V2KnowledgeOverview {
+  pack_version: number;
+  pack_label: string;
+  signer_public_key_hex: string;
+  auto_quarantine_enabled: boolean;
+  auto_quarantine_threshold: number;
+  counts: {
+    total: number;
+    enabled: number;
+    human_locked: number;
+    builtin: number;
+    remote_feed: number;
+    ai_distilled: number;
+    synced_nodes: number;
+    total_nodes: number;
+    active_quarantined: number;
+  };
+  offline_metrics: {
+    panel_offline_resolved_total: number;
+    agent_benign_suppressed_total: number;
+    agent_quarantined_total: number;
+    agent_dna_analyzed_total: number;
+  };
+  nodes_sync: V2KnowledgeNodeSync[];
+  quarantine_entries: V2QuarantineEntry[];
+  rules: V2KnowledgeRule[];
+  feeds: V2KnowledgeRemoteFeed[];
+  recent_corrections: V2HumanCorrectionLog[];
+}

@@ -266,6 +266,65 @@ pub fn execute_remediation_action_full(
             Some("已将 SSH 日志级别收紧为 LogLevel VERBOSE（保留公钥指纹与失败明细，已通过 sshd -t 校验）。"),
         ),
         "vacuum_agent_db" => vacuum_agent_database(config, store),
+        "quarantine_file" => {
+            let target_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("panel manual quarantine");
+            let rule_id = args
+                .get("rule_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("MANUAL-Q");
+            let resolved = resolve_under_root(sys_root, Path::new(target_path));
+            let entry = crate::quarantine::quarantine_file_with_scan_root(
+                config, sys_root, &resolved, reason, rule_id,
+            )?;
+            Ok(RemediationOutcome {
+                action: normalized,
+                status: "applied".to_string(),
+                detail: format!(
+                    "已将 {} 无损隔离至隔离区（编号 {}，SHA-256 {}），可随时一键还原",
+                    entry.original_path,
+                    entry.id,
+                    &entry.sha256[..entry.sha256.len().min(12)]
+                ),
+                changed_files: vec![entry.original_path],
+                backup_files: vec![entry.quarantined_path],
+            })
+        }
+        "restore_quarantined_file" => {
+            let entry_id = args
+                .get("entry_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let overwrite = args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let restored =
+                crate::quarantine::restore_quarantined_file(config, entry_id, overwrite)?;
+            crate::local_brain::record_restored_trust_hash(config, store, &restored.sha256);
+            Ok(RemediationOutcome {
+                action: normalized,
+                status: "applied".to_string(),
+                detail: format!(
+                    "已无损还原隔离文件 {}（编号 {}，SHA-256 校验通过，并加入本地防重复隔离保护）",
+                    restored.original_path, restored.id
+                ),
+                changed_files: vec![restored.original_path],
+                backup_files: Vec::new(),
+            })
+        }
         _ => Err(SentinelError::Config(format!(
             "unsupported remediation action '{action}'"
         ))),

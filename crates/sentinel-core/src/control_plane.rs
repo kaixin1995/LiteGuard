@@ -39,6 +39,8 @@ pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
     "allowlist_remove_port",
     "harden_sshd_log_level",
     "vacuum_agent_db",
+    "quarantine_file",
+    "restore_quarantined_file",
 ];
 
 /// Classify whether a remote command is L2 high-risk (requires recent password/TOTP reauth)
@@ -64,6 +66,8 @@ pub fn is_high_risk_remote_command(command_type: &str, args: &Value) -> bool {
                     | "enable_dangerous_cmd_guard"
                     | "enable_nginx_access_log"
                     | "harden_mysql_secure_file_priv"
+                    | "quarantine_file"
+                    | "restore_quarantined_file"
             )
         }
         _ => true,
@@ -444,14 +448,14 @@ pub fn release_signing_bytes(env: &SignedReleaseEnvelope<'_>) -> Vec<u8> {
     .into_bytes()
 }
 
-fn sign_ed25519_bytes(pkcs8: &[u8], payload: &[u8]) -> SentinelResult<String> {
+pub(crate) fn sign_ed25519_bytes(pkcs8: &[u8], payload: &[u8]) -> SentinelResult<String> {
     let keypair = Ed25519KeyPair::from_pkcs8(pkcs8)
         .map_err(|_| SentinelError::Config("invalid Ed25519 PKCS#8 signing key".to_string()))?;
     let sig = keypair.sign(payload);
     Ok(hex_encode(sig.as_ref()))
 }
 
-fn verify_ed25519_bytes(public_key_hex: &str, payload: &[u8], sig_hex: &str) -> bool {
+pub(crate) fn verify_ed25519_bytes(public_key_hex: &str, payload: &[u8], sig_hex: &str) -> bool {
     let Some(pub_bytes) = hex_decode(public_key_hex.trim()) else {
         return false;
     };
@@ -785,6 +789,39 @@ pub fn validate_remote_command(
                     return Err(format!("{action} requires valid port 1..=65535"));
                 }
             }
+            if action == "quarantine_file" {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !path.starts_with('/')
+                    || path.contains("..")
+                    || path.len() > 512
+                    || crate::knowledge_pack::is_forbidden_quarantine_path(path)
+                {
+                    return Err(
+                        "quarantine_file requires a safe non-system absolute path".to_string(),
+                    );
+                }
+            }
+            if action == "restore_quarantined_file" {
+                let entry_id = args
+                    .get("entry_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if entry_id.is_empty()
+                    || entry_id.len() > 64
+                    || !entry_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    return Err(
+                        "restore_quarantined_file requires a valid entry_id".to_string(),
+                    );
+                }
+            }
             Ok(())
         }
         "upgrade_agent" => validate_upgrade_agent_args(args),
@@ -1035,7 +1072,7 @@ fn validate_upgrade_agent_args(args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex_encode(&hasher.finalize())
