@@ -2,11 +2,8 @@
 
 import {
   Activity,
-  BellRing,
   Bot,
-  CheckSquare,
   ChevronDown,
-  FileSliders,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -19,7 +16,6 @@ import {
   ShieldCheck,
   ShieldOff,
   Sun,
-  TerminalSquare,
   UserRound,
   Users,
   Wrench,
@@ -40,14 +36,10 @@ import {
   useEmergencyMonitor,
 } from "@/components/EmergencyAlertsCenter";
 import {
-  ChecksConsoleView,
   DefenseConsoleView,
   EventsConsoleView,
-  HostConsoleView,
   NodesConsoleView,
-  NotificationsConsoleView,
   OverviewConsoleView,
-  PoliciesConsoleView,
   SettingsConsoleView,
 } from "@/components/ConsoleViews";
 import {
@@ -73,13 +65,15 @@ import type {
   PanelRole,
   PanelSettings,
   StreamState,
+  V2DefenseTab,
   V2MenuId,
   V2NodeRow,
+  V2SettingsTab,
 } from "@/types";
 
 interface MenuItem {
   id: V2MenuId;
-  group: "monitor" | "defense" | "intel" | "platform";
+  group: "monitor" | "security" | "system";
   path: string;
   zh: string;
   en: string;
@@ -89,10 +83,9 @@ interface MenuItem {
 }
 
 const MENU_GROUPS: Array<{ id: MenuItem["group"]; zh: string; en: string }> = [
-  { id: "monitor", zh: "态势监控", en: "MONITOR" },
-  { id: "defense", zh: "威胁防御", en: "DEFENSE" },
-  { id: "intel", zh: "智能治理", en: "GOVERNANCE" },
-  { id: "platform", zh: "平台运维", en: "PLATFORM" },
+  { id: "monitor", zh: "监控概览", en: "MONITOR" },
+  { id: "security", zh: "安全运营", en: "SECURITY" },
+  { id: "system", zh: "智能与系统", en: "SYSTEM" },
 ];
 
 const CONSOLE_MENUS: MenuItem[] = [
@@ -102,8 +95,8 @@ const CONSOLE_MENUS: MenuItem[] = [
     path: "/overview",
     zh: "安全总览",
     en: "Overview",
-    descZh: "一眼看清全部服务器健康状态与紧急风险",
-    descEn: "Fleet risk posture, active bans, and urgent attention items",
+    descZh: "一屏掌握全网安全态势、待处理重点与服务器健康",
+    descEn: "Fleet posture, priority risks, and server health at a glance",
     icon: <LayoutDashboard size={17} />,
   },
   {
@@ -112,101 +105,68 @@ const CONSOLE_MENUS: MenuItem[] = [
     path: "/nodes",
     zh: "服务器",
     en: "Servers",
-    descZh: "接入新服务器、分组管理与查看单机详情",
-    descEn: "Enroll servers, manage groups, and inspect per-host telemetry",
+    descZh: "实时监控资源负载与进程，支持分组接入与一键升级",
+    descEn: "Live host resources, processes, enrollment, and remote upgrades",
     icon: <Server size={17} />,
   },
   {
     id: "events",
-    group: "defense",
+    group: "security",
     path: "/events",
     zh: "安全事件",
     en: "Events",
-    descZh: "查看攻击告警与基线异动，点开看处置建议",
-    descEn: "Triage findings, correlated incidents, and baseline drifts",
+    descZh: "所有告警统一归类处置，支持批量降噪与静默规则",
+    descEn: "Unified alert triage, full event log, and silence rules",
     icon: <ShieldAlert size={17} />,
   },
   {
     id: "defense",
-    group: "defense",
-    path: "/defense/bans",
-    zh: "攻击防御",
-    en: "Defense",
-    descZh: "查看已封禁攻击 IP、配置免封白名单",
-    descEn: "Inspect firewall blocks, manage whitelist allowlists, and control",
+    group: "security",
+    path: "/defense",
+    zh: "安全防护",
+    en: "Protection",
+    descZh: "SSH 与防火墙控制、IP 封禁白名单、安全体检与防御策略",
+    descEn: "SSH & firewall controls, bans, security checks, and policies",
     icon: <Shield size={17} />,
   },
   {
-    id: "host",
-    group: "defense",
-    path: "/host/ssh",
-    zh: "主机安全",
-    en: "Host Security",
-    descZh: "按 SSH、账号、文件、启动项、进程与端口分类排查",
-    descEn: "Review SSH, accounts, files, persistence, processes, and network",
-    icon: <TerminalSquare size={17} />,
-  },
-  {
-    id: "checks",
-    group: "defense",
-    path: "/checks",
-    zh: "安全检查",
-    en: "Security Checks",
-    descZh: "只读体检评分（含 Tailscale 组网隔离与防失联自检）",
-    descEn: "Read-only host hardening benchmarks (SCA-001..024)",
-    icon: <CheckSquare size={17} />,
-  },
-  {
     id: "ai",
-    group: "intel",
+    group: "system",
     path: "/ai",
     zh: "AI 安全管家",
-    en: "AI Security Bot",
-    descZh: "自主巡检、现场取证、威胁情报与组网防失联",
-    descEn: "Autonomous patrol, live forensics, threat intel & mesh defense",
+    en: "AI Butler",
+    descZh: "自主巡检排障、离线查杀隔离、威胁情报与组网防失联",
+    descEn: "Autonomous patrol, local AV engine, threat intel, and mesh defense",
     icon: <Bot size={17} />,
   },
   {
-    id: "policies",
-    group: "intel",
-    path: "/policies",
-    zh: "策略管理",
-    en: "Policies",
-    descZh: "调整防爆破次数、封禁时长等检测参数",
-    descEn: "Configure detection thresholds and layered defense policies",
-    icon: <FileSliders size={17} />,
-  },
-  {
-    id: "notifications",
-    group: "platform",
-    path: "/notifications",
-    zh: "通知中心",
-    en: "Notifications",
-    descZh: "绑定 Webhook / Telegram / 邮箱，高危自动提醒",
-    descEn: "Send high-risk alert notifications via Webhook, Telegram, or SMTP",
-    icon: <BellRing size={17} />,
-  },
-  {
     id: "settings",
-    group: "platform",
+    group: "system",
     path: "/settings",
     zh: "系统设置",
     en: "Settings",
-    descZh: "配置系统时区、AI 大模型接入、账户双因素、审计日志与系统健康",
-    descEn: "Configure timezone, AI model providers, security, audit logs, and system health",
+    descZh: "时区与健康、告警推送、AI 模型接入、账号安全与审计日志",
+    descEn: "Timezone, alert channels, AI models, account 2FA, and audit log",
     icon: <Settings size={17} />,
   },
 ];
 
-function initialRouteState(): { menu: V2MenuId; nodeId: string | null } {
+function initialRouteState(): {
+  menu: V2MenuId;
+  nodeId: string | null;
+  defenseTab?: V2DefenseTab;
+  settingsTab?: V2SettingsTab;
+} {
   if (typeof window === "undefined") return { menu: "overview", nodeId: null };
   const path = window.location.pathname;
   const search = new URLSearchParams(window.location.search);
   const legacyPage = search.get("page");
   if (legacyPage) {
     if (["findings", "incidents", "baseline_drifts"].includes(legacyPage)) return { menu: "events", nodeId: null };
-    if (["active_blocks", "attack_fingerprints", "probe_sources"].includes(legacyPage)) return { menu: "defense", nodeId: null };
-    if (legacyPage === "audit_logs") return { menu: "settings", nodeId: null };
+    if (["active_blocks", "attack_fingerprints", "probe_sources"].includes(legacyPage)) {
+      return { menu: "defense", nodeId: null, defenseTab: "bans" };
+    }
+    if (legacyPage === "audit_logs") return { menu: "settings", nodeId: null, settingsTab: "audit" };
     if (legacyPage === "nodes") return { menu: "nodes", nodeId: null };
   }
   if (path.startsWith("/nodes/")) {
@@ -215,13 +175,25 @@ function initialRouteState(): { menu: V2MenuId; nodeId: string | null } {
   }
   if (path.startsWith("/nodes")) return { menu: "nodes", nodeId: null };
   if (path.startsWith("/events")) return { menu: "events", nodeId: null };
-  if (path.startsWith("/defense")) return { menu: "defense", nodeId: null };
-  if (path.startsWith("/host")) return { menu: "host", nodeId: null };
-  if (path.startsWith("/checks")) return { menu: "checks", nodeId: null };
+  if (path.startsWith("/defense/bans")) return { menu: "defense", nodeId: null, defenseTab: "bans" };
+  if (path.startsWith("/defense/checks") || path.startsWith("/checks")) {
+    return { menu: "defense", nodeId: null, defenseTab: "checks" };
+  }
+  if (path.startsWith("/defense/network")) return { menu: "defense", nodeId: null, defenseTab: "network" };
+  if (path.startsWith("/defense/policy") || path.startsWith("/policies")) {
+    return { menu: "defense", nodeId: null, defenseTab: "policy" };
+  }
+  if (path.startsWith("/defense") || path.startsWith("/host")) {
+    return { menu: "defense", nodeId: null, defenseTab: "protection" };
+  }
   if (path.startsWith("/ai")) return { menu: "ai", nodeId: null };
-  if (path.startsWith("/policies")) return { menu: "policies", nodeId: null };
-  if (path.startsWith("/notifications")) return { menu: "notifications", nodeId: null };
-  if (path.startsWith("/settings")) return { menu: "settings", nodeId: null };
+  if (path.startsWith("/notifications") || path.startsWith("/settings/notifications")) {
+    return { menu: "settings", nodeId: null, settingsTab: "notifications" };
+  }
+  if (path.startsWith("/settings/models")) return { menu: "settings", nodeId: null, settingsTab: "models" };
+  if (path.startsWith("/settings/account")) return { menu: "settings", nodeId: null, settingsTab: "account" };
+  if (path.startsWith("/settings/audit")) return { menu: "settings", nodeId: null, settingsTab: "audit" };
+  if (path.startsWith("/settings")) return { menu: "settings", nodeId: null, settingsTab: "general" };
   return { menu: "overview", nodeId: null };
 }
 
@@ -247,7 +219,8 @@ export function PanelApp() {
   const [showAdminModal, setShowAdminModal] = useState(false);
   const [userPopoverOpen, setUserPopoverOpen] = useState(false);
   const [displayTimezone, setDisplayTimezone] = useState(DEFAULT_PANEL_TIMEZONE);
-  const [settingsTab, setSettingsTab] = useState<"general" | "models" | "account" | "audit" | "health">("general");
+  const [defenseTab, setDefenseTab] = useState<V2DefenseTab>("protection");
+  const [settingsTab, setSettingsTab] = useState<V2SettingsTab>("general");
 
   const socketRef = useRef<WebSocket | null>(null);
   const socketConnectingRef = useRef(false);
@@ -305,6 +278,8 @@ export function PanelApp() {
     const initRoute = initialRouteState();
     setMenu(initRoute.menu);
     setActiveNodeDetailId(initRoute.nodeId);
+    if (initRoute.defenseTab) setDefenseTab(initRoute.defenseTab);
+    if (initRoute.settingsTab) setSettingsTab(initRoute.settingsTab);
   }, []);
 
   useEffect(() => {
@@ -320,6 +295,8 @@ export function PanelApp() {
       const next = initialRouteState();
       setMenu(next.menu);
       setActiveNodeDetailId(next.nodeId);
+      if (next.defenseTab) setDefenseTab(next.defenseTab);
+      if (next.settingsTab) setSettingsTab(next.settingsTab);
     }
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -334,20 +311,38 @@ export function PanelApp() {
     return () => document.removeEventListener("pointerdown", onPointer);
   }, [userPopoverOpen]);
 
-  const navigate = useCallback((nextMenu: V2MenuId, options?: { nodeId?: string | null; presetStatus?: string }) => {
-    setMenu(nextMenu);
-    setMobileMenuOpen(false);
-    if (nextMenu === "ai") setBotDrawerOpen(false);
-    setEventStatusFilter(options?.presetStatus);
-    const nextNodeId = options?.nodeId === undefined ? null : options.nodeId;
-    setActiveNodeDetailId(nextNodeId);
-    const targetPath = nextMenu === "nodes" && nextNodeId
-      ? `/nodes/${encodeURIComponent(nextNodeId)}`
-      : CONSOLE_MENUS.find((m) => m.id === nextMenu)?.path || "/overview";
-    if (typeof window !== "undefined" && window.location.pathname !== targetPath) {
-      window.history.pushState(null, "", targetPath);
-    }
-  }, []);
+  const navigate = useCallback(
+    (
+      nextMenu: V2MenuId,
+      options?: {
+        nodeId?: string | null;
+        presetStatus?: string;
+        defenseTab?: V2DefenseTab;
+        settingsTab?: V2SettingsTab;
+      },
+    ) => {
+      setMenu(nextMenu);
+      setMobileMenuOpen(false);
+      if (nextMenu === "ai") setBotDrawerOpen(false);
+      setEventStatusFilter(options?.presetStatus);
+      if (options?.defenseTab) setDefenseTab(options.defenseTab);
+      if (options?.settingsTab) setSettingsTab(options.settingsTab);
+      const nextNodeId = options?.nodeId === undefined ? null : options.nodeId;
+      setActiveNodeDetailId(nextNodeId);
+      const targetPath =
+        nextMenu === "nodes" && nextNodeId
+          ? `/nodes/${encodeURIComponent(nextNodeId)}`
+          : nextMenu === "defense" && options?.defenseTab && options.defenseTab !== "protection"
+            ? `/defense/${options.defenseTab}`
+            : nextMenu === "settings" && options?.settingsTab && options.settingsTab !== "general"
+              ? `/settings/${options.settingsTab}`
+              : CONSOLE_MENUS.find((m) => m.id === nextMenu)?.path || "/overview";
+      if (typeof window !== "undefined" && window.location.pathname !== targetPath) {
+        window.history.pushState(null, "", targetPath);
+      }
+    },
+    [],
+  );
 
   const loadNodeSelector = useCallback(async () => {
     try {
@@ -631,6 +626,14 @@ export function PanelApp() {
                     {item.id === "nodes" && emergency.offlineCount > 0 && (
                       <span className="lg-nav-pill danger">{emergency.offlineCount}</span>
                     )}
+                    {item.id === "ai" && botPendingCount > 0 && (
+                      <span
+                        className="lg-nav-pill warn"
+                        title={text(language, `${botPendingCount} 项 AI 方案待审批`, `${botPendingCount} AI approval(s) pending`)}
+                      >
+                        {botPendingCount > 99 ? "99+" : botPendingCount}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -640,7 +643,7 @@ export function PanelApp() {
         <div className="lg-sidebar-foot">
           <div className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span>{text(language, "服务端版本", "Server")}</span>
-            <strong>v{String((settings as unknown as { version?: string })?.version || "0.5.1")}</strong>
+            <strong>v{String((settings as unknown as { version?: string })?.version || "0.9.4")}</strong>
           </div>
         </div>
       </aside>
@@ -786,42 +789,45 @@ export function PanelApp() {
               soundEnabled={emergency.soundEnabled}
               onToggleSound={emergency.toggleSound}
               onMarkAllRead={emergency.markAllRead}
-              onOpenNotifications={() => navigate("notifications")}
+              onOpenNotifications={() => navigate("settings", { settingsTab: "notifications" })}
               onInspectAlert={handleInspectAlert}
               onOpenEvents={() => navigate("events")}
             />
 
-            <button
-              className="lg-btn sm"
-              type="button"
-              onClick={() => {
-                setRefreshTick((n) => n + 1);
-                void loadNodeSelector();
-                emitToast(text(language, "已刷新实时安全数据", "Security data refreshed"), "info");
-              }}
-              aria-label={translate(language, "refresh")}
-              title={translate(language, "refresh")}
-            >
-              <RefreshCw size={14} />
-            </button>
+            <div className="lg-topbar-util-group">
+              <button
+                className="lg-btn sm"
+                type="button"
+                onClick={() => {
+                  setRefreshTick((n) => n + 1);
+                  void loadNodeSelector();
+                  emitToast(text(language, "已刷新实时安全数据", "Security data refreshed"), "info");
+                }}
+                aria-label={translate(language, "refresh")}
+                title={translate(language, "refresh")}
+              >
+                <RefreshCw size={14} />
+              </button>
 
-            <button
-              className="lg-btn sm"
-              type="button"
-              onClick={() => setTheme((t) => (t === "dark" ? "default" : "dark"))}
-              aria-label={theme === "dark" ? text(language, "切换浅色模式", "Light mode") : text(language, "切换深色模式", "Dark mode")}
-              title={theme === "dark" ? text(language, "切换浅色模式", "Light mode") : text(language, "切换深色模式", "Dark mode")}
-            >
-              {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-            </button>
+              <button
+                className="lg-btn sm"
+                type="button"
+                onClick={() => setTheme((t) => (t === "dark" ? "default" : "dark"))}
+                aria-label={theme === "dark" ? text(language, "切换浅色模式", "Light mode") : text(language, "切换深色模式", "Dark mode")}
+                title={theme === "dark" ? text(language, "切换浅色模式", "Light mode") : text(language, "切换深色模式", "Dark mode")}
+              >
+                {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+              </button>
 
-            <button
-              className="lg-btn sm"
-              type="button"
-              onClick={() => setLanguage((l) => (l === "zh" ? "en" : "zh"))}
-            >
-              {language === "zh" ? "EN" : "中文"}
-            </button>
+              <button
+                className="lg-btn sm"
+                type="button"
+                onClick={() => setLanguage((l) => (l === "zh" ? "en" : "zh"))}
+                title={text(language, "切换界面语言", "Switch language")}
+              >
+                {language === "zh" ? "EN" : "中文"}
+              </button>
+            </div>
 
             <div className="user-menu-wrap" ref={userMenuRef}>
               <button
@@ -918,7 +924,7 @@ export function PanelApp() {
                 selectedNodeId={globalNodeId}
                 range={range}
                 refreshTick={refreshTick}
-                onNavigate={(m, st) => navigate(m, { presetStatus: st })}
+                onNavigate={(m, opts) => navigate(m, opts)}
                 onSelectEvent={setSelectedEvent}
                 onSelectNode={(nodeId) => navigate("nodes", { nodeId })}
                 onOpenButler={() => setBotDrawerOpen(true)}
@@ -938,7 +944,7 @@ export function PanelApp() {
                 onSelectEvent={setSelectedEvent}
                 onOpenSshFirewall={(nodeId) => {
                   setGlobalNodeId(nodeId);
-                  navigate("host");
+                  navigate("defense", { defenseTab: "protection" });
                 }}
               />
             ) : menu === "events" ? (
@@ -956,31 +962,8 @@ export function PanelApp() {
                 language={language}
                 currentUser={authUser}
                 selectedNodeId={globalNodeId}
-                refreshTick={refreshTick}
-                onRefreshUser={async () => {
-                  const me = await fetchCurrentUser();
-                  setAuthUser(me.user);
-                  setCsrfToken(me.csrf_token);
-                }}
-              />
-            ) : menu === "host" ? (
-              <HostConsoleView
-                language={language}
-                currentUser={authUser}
-                selectedNodeId={globalNodeId}
-                refreshTick={refreshTick}
-                onSelectEvent={setSelectedEvent}
-                onRefreshUser={async () => {
-                  const me = await fetchCurrentUser();
-                  setAuthUser(me.user);
-                  setCsrfToken(me.csrf_token);
-                }}
-              />
-            ) : menu === "checks" ? (
-              <ChecksConsoleView
-                language={language}
-                currentUser={authUser}
-                selectedNodeId={globalNodeId}
+                initialTab={defenseTab}
+                onTabChange={setDefenseTab}
                 refreshTick={refreshTick}
                 onRefreshUser={async () => {
                   const me = await fetchCurrentUser();
@@ -997,25 +980,20 @@ export function PanelApp() {
                 pendingProposalsCount={botPendingCount}
                 refreshTick={refreshTick}
                 onDataChanged={() => void refreshBotBadge()}
-                onOpenModelSettings={() => {
-                  setSettingsTab("models");
-                  navigate("settings");
-                }}
+                onOpenModelSettings={() => navigate("settings", { settingsTab: "models" })}
                 onRefreshUser={async () => {
                   const me = await fetchCurrentUser();
                   setAuthUser(me.user);
                   setCsrfToken(me.csrf_token);
                 }}
               />
-            ) : menu === "policies" ? (
-              <PoliciesConsoleView language={language} currentUser={authUser} refreshTick={refreshTick} />
-            ) : menu === "notifications" ? (
-              <NotificationsConsoleView language={language} currentUser={authUser} refreshTick={refreshTick} />
             ) : (
               <SettingsConsoleView
                 language={language}
                 currentUser={authUser}
                 initialTab={settingsTab}
+                onTabChange={setSettingsTab}
+                refreshTick={refreshTick}
                 displayTimezone={displayTimezone}
                 onTimezoneChanged={(tz) => {
                   setPanelTimeZone(tz);

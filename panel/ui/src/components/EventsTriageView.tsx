@@ -672,31 +672,33 @@ export function EventsModeTabs({
   suppressionCount?: number;
 }) {
   return (
-    <div className="lg-tabs" style={{ borderBottom: "none", paddingBottom: 0 }}>
+    <div className="lg-tabs" role="tablist">
       <button
         type="button"
         className={`lg-tab-btn ${mode === "triage" ? "active" : ""}`}
         onClick={() => onChange("triage")}
       >
-        <Sparkles size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-        {text(language, "智能归类处理（推荐）", "Smart Grouped Triage")}
+        <Sparkles size={14} />
+        <span>{text(language, "待处理归类", "Smart Triage")}</span>
       </button>
       <button
         type="button"
         className={`lg-tab-btn ${mode === "list" ? "active" : ""}`}
         onClick={() => onChange("list")}
       >
-        <List size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-        {text(language, "全部明细列表", "Full Event List")}
+        <List size={14} />
+        <span>{text(language, "全部明细", "All Events")}</span>
       </button>
       <button
         type="button"
         className={`lg-tab-btn ${mode === "suppressions" ? "active" : ""}`}
         onClick={() => onChange("suppressions")}
       >
-        <BellOff size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-        {text(language, "已静默规则", "Silence Rules")}
-        {typeof suppressionCount === "number" && suppressionCount > 0 ? ` (${suppressionCount})` : ""}
+        <BellOff size={14} />
+        <span>{text(language, "静默规则", "Silence Rules")}</span>
+        {typeof suppressionCount === "number" && suppressionCount > 0 && (
+          <span className="lg-tab-pill">{suppressionCount}</span>
+        )}
       </button>
     </div>
   );

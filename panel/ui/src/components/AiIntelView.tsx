@@ -24,15 +24,10 @@ import {
 import { useCallback, useEffect, useState } from "react";
 import { AiButlerProposalCard, AiButlerWorkspace, RichMarkdown } from "@/components/AiButlerBot";
 import { copyTextToClipboard, SeverityBadge, text } from "@/components/ConsoleCommon";
-import { RecommendedActionsCard } from "@/components/SecurityActions";
 import { SecurityBrainView } from "@/components/SecurityBrainView";
 import {
-  analyzeFleetAiV2,
-  askAiCopilotV2,
-  batchReviewAiEventsV2,
   createIntelFeedV2,
   deleteIntelFeedV2,
-  fetchAiAnalysesV2,
   fetchAiProvidersV2,
   fetchBotProposalsV2,
   fetchIntelFeedsV2,
@@ -41,7 +36,6 @@ import {
   fetchMeshSummaryV2,
   fetchNodesV2,
   lookupIntelIpV2,
-  recommendPolicyAiV2,
   refreshIntelAiKbV2,
   runMeshAiAuditV2,
   syncIntelFeedV2,
@@ -49,12 +43,8 @@ import {
 import { formatTime } from "@/lib/format";
 import type {
   AuthUser,
-  ControlPolicyBody,
   Language,
-  V2AiAnalysis,
   V2AiProvider,
-  V2CopilotBatchReviewPlan,
-  V2CopilotGuardrailBlock,
   V2IntelAiRefreshResponse,
   V2IntelFeed,
   V2IntelLookup,
@@ -65,54 +55,7 @@ import type {
   V2NodeRow,
 } from "@/types";
 
-type AiTab = "butler" | "brain" | "advisor" | "intel" | "tailscale";
-
-function formatPolicyFieldZh(key: string, val: unknown, language: Language): { label: string; value: string } {
-  switch (key) {
-    case "ssh_window_seconds":
-      return {
-        label: text(language, "SSH 失败统计时间窗", "SSH Window"),
-        value: text(language, `${val} 秒（约 ${Math.round(Number(val) / 60)} 分钟）`, `${val}s`),
-      };
-    case "ssh_max_failures":
-      return {
-        label: text(language, "SSH 最多允许密码输错次数", "Max SSH Failures"),
-        value: text(language, `${val} 次后自动拦截`, `${val} attempts`),
-      };
-    case "ssh_ban_seconds":
-      return {
-        label: text(language, "SSH 自动封禁时长", "SSH Ban Duration"),
-        value: text(language, `${val} 秒（约 ${Math.round(Number(val) / 60)} 分钟）`, `${val}s`),
-      };
-    case "web_probe_block_threshold":
-      return {
-        label: text(language, "Web 敏感路径扫描拦截次数", "Web Probe Threshold"),
-        value: text(language, `${val} 次恶意探测后封禁`, `${val} probes`),
-      };
-    case "web_exploit_block_threshold":
-      return {
-        label: text(language, "Web 漏洞攻击尝试拦截次数", "Web Exploit Threshold"),
-        value: text(language, `${val} 次立即拦截`, `${val} exploits`),
-      };
-    case "heartbeat_seconds":
-      return {
-        label: text(language, "节点汇报心跳间隔", "Heartbeat Interval"),
-        value: `${val}s`,
-      };
-    case "checks_interval_seconds":
-      return {
-        label: text(language, "主机只读体检巡检周期", "Checks Interval"),
-        value: text(language, `${val} 秒（约 ${Math.round(Number(val) / 60)} 分钟）`, `${val}s`),
-      };
-    case "active_response_enabled":
-      return {
-        label: text(language, "主动自动防御开关", "Active Response"),
-        value: val ? text(language, "已开启（自动封禁陌生攻击者）", "Enabled") : text(language, "仅观察不自动封禁", "Observe only"),
-      };
-    default:
-      return { label: key, value: String(val) };
-  }
-}
+type AiTab = "butler" | "brain" | "intel" | "tailscale";
 
 export function AiIntelView({
   language,
@@ -160,14 +103,6 @@ export function AiIntelView({
 
   const [providers, setProviders] = useState<V2AiProvider[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState("");
-  const [analyses, setAnalyses] = useState<V2AiAnalysis[]>([]);
-  const [latestAnalysis, setLatestAnalysis] = useState<V2AiAnalysis | null>(null);
-  const [copilotQuestion, setCopilotQuestion] = useState("");
-  const [guardrailBlocks, setGuardrailBlocks] = useState<V2CopilotGuardrailBlock[]>([]);
-  const [batchReviewPlan, setBatchReviewPlan] = useState<V2CopilotBatchReviewPlan | null>(null);
-  const [batchReviewBusy, setBatchReviewBusy] = useState(false);
-  const [policyGoal, setPolicyGoal] = useState("");
-  const [createdDraft, setCreatedDraft] = useState<Record<string, unknown> | null>(null);
 
   const [intelSummary, setIntelSummary] = useState<V2IntelSummary | null>(null);
   const [feeds, setFeeds] = useState<V2IntelFeed[]>([]);
@@ -195,9 +130,8 @@ export function AiIntelView({
     setLoading(true);
     setError("");
     try {
-      const [nodeRes, analysisRes, intelSum, feedRes, meshRes, provRes, kbOverview] = await Promise.all([
+      const [nodeRes, intelSum, feedRes, meshRes, provRes, kbOverview] = await Promise.all([
         fetchNodesV2().catch(() => ({ items: [] as V2NodeRow[] })),
-        fetchAiAnalysesV2({ limit: 15 }).catch(() => ({ items: [] as V2AiAnalysis[] })),
         fetchIntelSummaryV2().catch(() => null),
         fetchIntelFeedsV2().catch(() => ({ items: [] as V2IntelFeed[] })),
         fetchMeshSummaryV2().catch(() => null),
@@ -212,11 +146,6 @@ export function AiIntelView({
         setQuarantineByNode(entries);
       }
       setNodes(nodeRes.items || []);
-      const nextAnalyses = analysisRes.items || [];
-      setAnalyses(nextAnalyses);
-      if (nextAnalyses.length) {
-        setLatestAnalysis((prev) => prev ?? nextAnalyses[0]);
-      }
       setIntelSummary(intelSum);
       const nextFeeds = feedRes.items || [];
       setFeeds(nextFeeds);
@@ -257,131 +186,6 @@ export function AiIntelView({
     ).length;
     setActiveQuarantineCount(active);
   }, [quarantineByNode, selectedNode]);
-
-  async function runCopilotAsk(presetQuestion?: string) {
-    const q = (presetQuestion ?? copilotQuestion).trim();
-    if (!q) return;
-    if (presetQuestion) setCopilotQuestion(presetQuestion);
-    setBusyMsg(text(language, "AI 安全顾问正在结合实时态势生成受护栏保护的处置方案...", "AI Advisor is generating a guarded action plan..."));
-    setError("");
-    setNotice("");
-    setCreatedDraft(null);
-    setGuardrailBlocks([]);
-    setBatchReviewPlan(null);
-    try {
-      const res = await askAiCopilotV2({
-        question: q,
-        node_id: selectedNode || undefined,
-        provider_id: selectedProviderId || undefined,
-      });
-      setLatestAnalysis(res.analysis);
-      setGuardrailBlocks(res.guardrail_blocks || []);
-      setBatchReviewPlan(res.batch_review_plan || null);
-      setNotice(
-        res.guardrail_blocks?.length
-          ? text(
-              language,
-              `方案已生成（安全护栏自动拦截了 ${res.guardrail_blocks.length} 项高危/防失联操作）。所有动作均需您确认后执行。`,
-              `Plan ready (${res.guardrail_blocks.length} unsafe suggestions vetoed by guardrails).`,
-            )
-          : text(language, "安全处置方案已生成，请核对后按需执行。", "Guarded security plan ready for review."),
-      );
-      const updated = await fetchAiAnalysesV2({ limit: 15 });
-      setAnalyses(updated.items || []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyMsg("");
-    }
-  }
-
-  async function applyBatchReviewPlan() {
-    if (!batchReviewPlan || !batchReviewPlan.items.length) return;
-    setBatchReviewBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const res = await batchReviewAiEventsV2({
-        items: batchReviewPlan.items.map((i) => ({
-          target_type: i.target_type,
-          target_id: i.target_id,
-          node_id: i.node_id,
-        })),
-        state: "accepted",
-        reason: batchReviewPlan.reason,
-      });
-      setBatchReviewPlan(null);
-      setNotice(
-        text(
-          language,
-          `已批量标记 ${res.updated_count} 条常规告警为「已接受」（后台实时检测规则保持开启）。`,
-          `Batch marked ${res.updated_count} routine events as accepted.`,
-        ),
-      );
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBatchReviewBusy(false);
-    }
-  }
-
-  async function runFleetAnalysis() {
-    setBusyMsg(text(language, "正在汇总节点状态、异常权限与待处理风险...", "Running fleet posture diagnosis..."));
-    setError("");
-    setNotice("");
-    setGuardrailBlocks([]);
-    setBatchReviewPlan(null);
-    try {
-      const res = await analyzeFleetAiV2({
-        node_id: selectedNode || undefined,
-        provider_id: selectedProviderId || undefined,
-      });
-      setLatestAnalysis(res.analysis);
-      setCreatedDraft(null);
-      setNotice(text(language, "已完成全网安全全景诊断！", "Security diagnosis completed."));
-      const updated = await fetchAiAnalysesV2({ limit: 15 });
-      setAnalyses(updated.items || []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyMsg("");
-    }
-  }
-
-  async function runPolicyRecommend(saveAsDraft: boolean) {
-    setBusyMsg(
-      saveAsDraft
-        ? text(language, "AI 正在生成防失联安全策略并存入草稿箱...", "Generating & saving policy draft...")
-        : text(language, "AI 正在分析攻击基线并测算安全阈值...", "Generating policy recommendation..."),
-    );
-    setError("");
-    setNotice("");
-    setCreatedDraft(null);
-    try {
-      const res = await recommendPolicyAiV2({
-        node_id: selectedNode || undefined,
-        provider_id: selectedProviderId || undefined,
-        goal: policyGoal || undefined,
-        save_as_draft: saveAsDraft,
-        target_scope: selectedNode ? "node" : "global",
-        target_id: selectedNode || undefined,
-      });
-      setLatestAnalysis(res.analysis);
-      if (res.created_draft) {
-        setCreatedDraft(res.created_draft);
-        setNotice(text(language, "已保存为策略草稿（请前往「策略管理」审核并手动发布后才生效）。", "Policy draft saved. Review & publish in Policies."));
-      } else {
-        setNotice(text(language, "已生成 AI 策略建议（所有参数均已自动校验防失联上下限）。", "Policy recommendation ready."));
-      }
-      const updated = await fetchAiAnalysesV2({ limit: 15 });
-      setAnalyses(updated.items || []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyMsg("");
-    }
-  }
 
   function applyFeedPreset(p: V2IntelPreset) {
     setFeedName(p.name);
@@ -569,20 +373,10 @@ export function AiIntelView({
             onClick={() => setTab("brain")}
           >
             <Cpu size={15} />
-            <span>{text(language, "自学习引擎", "Local Engine")}</span>
+            <span>{text(language, "离线引擎与隔离", "Local Engine")}</span>
             {activeQuarantineCount > 0 && (
               <span className="lg-ai-tab-pill danger">{activeQuarantineCount}</span>
             )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "advisor"}
-            className={`lg-ai-tab-btn${tab === "advisor" ? " active" : ""}`}
-            onClick={() => setTab("advisor")}
-          >
-            <Sparkles size={15} />
-            <span>{text(language, "策略与诊断", "Advisor")}</span>
           </button>
           <button
             type="button"
@@ -732,444 +526,6 @@ export function AiIntelView({
                   onDataChanged?.();
                 }}
               />
-            )}
-
-            {/* TAB 2: Advisor & Historical Reports */}
-            {tab === "advisor" && (
-              <>
-                <div className={`lg-ai-advisor-grid${!isAdmin ? " single" : ""}`}>
-                  {/* Left: Quick Guarded Security Ask */}
-                  <div className="lg-card">
-                    <div className="lg-card-head">
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <Bot size={16} style={{ color: "var(--lg-accent)" }} />
-                        <h3>{text(language, "快速安全问诊", "Guarded Security Ask")}</h3>
-                      </div>
-                      <span
-                        className="lg-badge pass"
-                        title={text(
-                          language,
-                          "禁止任意 Shell · 强制人工确认 · 双端防失联锁定 · 单次动作≤8 · 全可逆回滚 · 全流程审计",
-                          "No arbitrary shell · Human approval · Anti-lockout locked · Max 8 actions · Reversible · Full audit",
-                        )}
-                      >
-                        <ShieldCheck size={12} /> {text(language, "6 层防失联护栏", "6-Layer Guardrails")}
-                      </span>
-                    </div>
-                    <div className="lg-card-body" style={{ gap: 12 }}>
-                      {canOperate ? (
-                        <>
-                          <form
-                            className="lg-inline-input-row"
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              void runCopilotAsk();
-                            }}
-                          >
-                            <input
-                              className="lg-input"
-                              style={{ flex: 1, minWidth: 200 }}
-                              value={copilotQuestion}
-                              onChange={(e) => setCopilotQuestion(e.target.value)}
-                              placeholder={text(
-                                language,
-                                "描述要排查的问题，例如：哪些节点没开高危指令拦截、公网暴露了哪些端口...",
-                                "Ask about improper permissions, command guard, exposed ports, noisy alerts...",
-                              )}
-                            />
-                            <button
-                              type="submit"
-                              className="lg-btn primary"
-                              disabled={Boolean(busyMsg) || !copilotQuestion.trim()}
-                            >
-                              <Sparkles size={14} /> {text(language, "生成方案", "Generate")}
-                            </button>
-                            <button
-                              type="button"
-                              className="lg-btn"
-                              disabled={Boolean(busyMsg)}
-                              onClick={() => void runFleetAnalysis()}
-                            >
-                              {text(language, "全网诊断", "Fleet Check")}
-                            </button>
-                          </form>
-
-                          <div className="lg-ai-chip-grid">
-                            {[
-                              {
-                                label: text(language, "全面体检与修复", "Full Audit & Fix"),
-                                q: "对当前服务器进行全面体检，并给出按优先级排序的一键安全修复方案",
-                              },
-                              {
-                                label: text(language, "排查异常权限", "Audit Permissions"),
-                                q: "排查所有服务器的异常文件与目录权限，并生成安全收敛方案",
-                              },
-                              {
-                                label: text(language, "高危指令拦截覆盖", "Cmd Guard Rollout"),
-                                q: "检查所有节点的危险指令拦截覆盖状态，并为未开启节点生成部署方案",
-                              },
-                              {
-                                label: text(language, "公网端口与 SSH 风险", "Public Ports & SSH"),
-                                q: "排查各节点公网暴露端口与 SSH 登录风险，排除受保护管理端口",
-                              },
-                              {
-                                label: text(language, "常规告警批量降噪", "Batch Denoise"),
-                                q: "筛选常规低噪告警并生成批量降噪复核清单",
-                              },
-                              {
-                                label: text(language, "资源负载简报", "Resource Brief"),
-                                q: "生成全网服务器 CPU、内存、磁盘与容器资源健康简报",
-                              },
-                            ].map((chip) => (
-                              <button
-                                key={chip.label}
-                                type="button"
-                                className="lg-ai-preset-chip"
-                                disabled={Boolean(busyMsg)}
-                                onClick={() => void runCopilotAsk(chip.q)}
-                              >
-                                <Sparkles size={12} />
-                                <span>{chip.label}</span>
-                              </button>
-                            ))}
-                          </div>
-                        </>
-                      ) : (
-                        <div className="lg-notice">
-                          {text(language, "当前只读账号可查看下方历史研判报告；执行问诊与修复需操作员或管理员权限。", "Read-only account can inspect historical reports below.")}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Right: Anti-Lockout Policy Generator (Admin) */}
-                  {isAdmin && (
-                    <div className="lg-card">
-                      <div className="lg-card-head">
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <Shield size={16} style={{ color: "var(--lg-accent)" }} />
-                          <h3>{text(language, "防失联策略生成器", "Policy Generator")}</h3>
-                        </div>
-                        <span className="lg-badge info">{text(language, "草稿审核生效", "Draft-First")}</span>
-                      </div>
-                      <div className="lg-card-body" style={{ gap: 11 }}>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          {[
-                            {
-                              short: text(language, "均衡防护", "Balanced"),
-                              full: text(language, "均衡防护：防 SSH 爆破并保留容错", "Balanced SSH & Web defense"),
-                            },
-                            {
-                              short: text(language, "强化 Web 拦截", "Tight Web Block"),
-                              full: text(language, "强化 Web 扫描与漏洞攻击拦截", "Tighten web exploit blocking"),
-                            },
-                            {
-                              short: text(language, "仅观察不封禁", "Observe Only"),
-                              full: text(language, "观察模式：仅告警不自动封禁", "Observe-only mode"),
-                            },
-                          ].map((preset) => (
-                            <button
-                              key={preset.short}
-                              type="button"
-                              className={`lg-ai-preset-chip${policyGoal === preset.full ? " active" : ""}`}
-                              onClick={() => setPolicyGoal(preset.full)}
-                            >
-                              {preset.short}
-                            </button>
-                          ))}
-                        </div>
-                        <input
-                          className="lg-input"
-                          value={policyGoal}
-                          onChange={(e) => setPolicyGoal(e.target.value)}
-                          placeholder={text(language, "输入防护目标（留空按均衡防失联基线测算）", "Describe security policy goal...")}
-                        />
-                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                          <button
-                            type="button"
-                            className="lg-btn"
-                            disabled={Boolean(busyMsg)}
-                            onClick={() => void runPolicyRecommend(false)}
-                          >
-                            {text(language, "预览建议参数", "Preview")}
-                          </button>
-                          <button
-                            type="button"
-                            className="lg-btn primary"
-                            disabled={Boolean(busyMsg)}
-                            onClick={() => void runPolicyRecommend(true)}
-                          >
-                            <Plus size={14} /> {text(language, "生成并存为草稿", "Save as Draft")}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Current Selected Diagnosis Report + Historical Analyses Side-by-Side on Wide Screens */}
-                {(latestAnalysis || analyses.length > 0) && (
-                  <div className={`lg-ai-wide-split-report${!latestAnalysis || analyses.length === 0 ? " single" : ""}`}>
-                {latestAnalysis && (
-                  <div className="lg-card">
-                    <div className="lg-card-head">
-                      <div style={{ minWidth: 0 }}>
-                        <h3 style={{ margin: 0 }}>{latestAnalysis.title}</h3>
-                        <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
-                          {latestAnalysis.provider_name} ({latestAnalysis.model}) ·{" "}
-                          {text(language, `内部工具核查 ${latestAnalysis.tool_calls_count} 次`, `${latestAnalysis.tool_calls_count} tool checks`)} ·{" "}
-                          {formatTime(latestAnalysis.created_at, language)}
-                        </small>
-                      </div>
-                      <SeverityBadge severity={latestAnalysis.risk_level} language={language} />
-                    </div>
-                    <div className="lg-card-body" style={{ gap: 14 }}>
-                      <div className="lg-ai-report-summary">
-                        <RichMarkdown content={latestAnalysis.summary_plain} language={language} />
-                      </div>
-
-                      {latestAnalysis.evidence_chain?.length > 0 && (
-                        <details className="lg-bot-trace-box" open={latestAnalysis.evidence_chain.length <= 5}>
-                          <summary>
-                            {text(
-                              language,
-                              `核心依据链（${latestAnalysis.evidence_chain.length} 项）`,
-                              `Evidence Chain (${latestAnalysis.evidence_chain.length})`,
-                            )}
-                          </summary>
-                          <ul className="lg-evidence-list" style={{ marginTop: 8 }}>
-                            {latestAnalysis.evidence_chain.map((ev, i) => (
-                              <li className="lg-evidence-item" key={i}>
-                                {ev}
-                              </li>
-                            ))}
-                          </ul>
-                        </details>
-                      )}
-
-                      {latestAnalysis.recommendations?.length > 0 && (
-                        <div style={{ display: "grid", gap: 8 }}>
-                          <strong style={{ fontSize: 13 }}>{text(language, "推荐处理步骤", "Recommended Steps")}</strong>
-                          <div className="lg-ai-rec-grid">
-                            {latestAnalysis.recommendations.map((rec, i) => {
-                              const safeAction = (rec as { safe_action?: string }).safe_action;
-                              const prio = (rec.priority || "").toUpperCase();
-                              const badgeClass =
-                                prio === "P0" || prio === "URGENT"
-                                  ? "high"
-                                  : prio === "P1"
-                                    ? "medium"
-                                    : "low";
-                              return (
-                                <div className="lg-ai-rec-card" key={i}>
-                                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                                    <span className={`lg-badge ${badgeClass}`}>
-                                      {rec.priority || text(language, "建议", "Advice")}
-                                    </span>
-                                    <strong style={{ fontSize: 13 }}>{rec.title || text(language, "安全建议", "Recommendation")}</strong>
-                                  </div>
-                                  {rec.detail && <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--lg-muted)" }}>{rec.detail}</div>}
-                                  {safeAction && safeAction !== rec.detail && (
-                                    <div style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--lg-accent)" }}>
-                                      <strong>{text(language, "建议操作：", "Action: ")}</strong>
-                                      {safeAction}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                      {latestAnalysis.safety_notes && latestAnalysis.safety_notes.length > 0 && (
-                        <div className="lg-notice" style={{ fontSize: 12, lineHeight: 1.6 }}>
-                          {latestAnalysis.safety_notes.map((n, idx) => (
-                            <div key={idx}>• {n}</div>
-                          ))}
-                        </div>
-                      )}
-
-                      {guardrailBlocks.length > 0 && (
-                        <div className="lg-notice danger" style={{ display: "grid", gap: 6, fontSize: 12.5 }}>
-                          <strong>
-                            <ShieldAlert size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-                            {text(
-                              language,
-                              `AI 安全护栏已拦截 ${guardrailBlocks.length} 项高危或可能引发失联的操作建议：`,
-                              `Safety guardrails vetoed ${guardrailBlocks.length} unsafe action(s):`,
-                            )}
-                          </strong>
-                          {guardrailBlocks.map((b, i) => (
-                            <div key={i}>
-                              • [{b.command_type}] {b.reason}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {batchReviewPlan && batchReviewPlan.items.length > 0 && (
-                        <div className="lg-card" style={{ borderColor: "var(--lg-accent)", margin: 0 }}>
-                          <div className="lg-card-head">
-                            <h3 style={{ margin: 0, fontSize: 13.5 }}>
-                              {text(
-                                language,
-                                `常规告警批量降噪预览（共 ${batchReviewPlan.count} 条候选）`,
-                                `Routine Alert Batch Triage Preview (${batchReviewPlan.count} candidates)`,
-                              )}
-                            </h3>
-                            {canOperate && (
-                              <button
-                                type="button"
-                                className="lg-btn primary sm"
-                                disabled={batchReviewBusy}
-                                onClick={() => void applyBatchReviewPlan()}
-                              >
-                                <Check size={13} />{" "}
-                                {batchReviewBusy
-                                  ? text(language, "批量复核中...", "Applying...")
-                                  : text(language, `确认标记 ${batchReviewPlan.count} 条已接受`, `Mark ${batchReviewPlan.count} Accepted`)}
-                              </button>
-                            )}
-                          </div>
-                          <div className="lg-card-body" style={{ gap: 8 }}>
-                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                              {batchReviewPlan.breakdown.map((b) => (
-                                <span key={b.rule_id} className="lg-badge info">
-                                  {b.rule_id}: {b.count}
-                                </span>
-                              ))}
-                            </div>
-                            <div style={{ fontSize: 12, color: "var(--lg-muted)" }}>
-                              {batchReviewPlan.safety_notice ||
-                                text(
-                                  language,
-                                  "批量复核仅清理待办队列，绝不会关闭后台实时检测规则；严重入侵链与持久化告警已硬编码排除。",
-                                  "Batch review never disables detection rules; critical intrusion rules are hard-excluded.",
-                                )}
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {latestAnalysis.recommended_actions && latestAnalysis.recommended_actions.length > 0 && (
-                        <div style={{ borderTop: "1px solid var(--lg-border-soft)", paddingTop: 12 }}>
-                          <RecommendedActionsCard
-                            language={language}
-                            actions={latestAnalysis.recommended_actions}
-                            currentUser={currentUser}
-                            analysisId={latestAnalysis.id}
-                            defaultNodeId={selectedNode}
-                            title={text(language, "一键安全修复 / 双向包围处置", "Guarded Fix & Containment Actions")}
-                            onExecuted={loadAll}
-                            onRefreshUser={onRefreshUser}
-                          />
-                        </div>
-                      )}
-
-                      {latestAnalysis.suggested_policy && (
-                        <div style={{ borderTop: "1px solid var(--lg-border-soft)", paddingTop: 12, display: "grid", gap: 8 }}>
-                          <strong style={{ fontSize: 13 }}>
-                            {text(language, "AI 建议的安全策略参数（已通过防失联下限校验）", "Validated Policy Suggestions")}
-                          </strong>
-                          <div className="lg-ai-policy-grid">
-                            {Object.entries(latestAnalysis.suggested_policy as ControlPolicyBody)
-                              .filter(([, v]) => v !== undefined && v !== null)
-                              .map(([k, v]) => {
-                                const f = formatPolicyFieldZh(k, v, language);
-                                return (
-                                  <div className="lg-ai-policy-tile" key={k}>
-                                    <span>{f.label}</span>
-                                    <strong>{f.value}</strong>
-                                  </div>
-                                );
-                              })}
-                          </div>
-                          {createdDraft && (
-                            <div className="lg-notice success">
-                              {text(
-                                language,
-                                `已创建策略草稿 revision #${createdDraft.revision}，请前往左侧「策略管理」审核并点击「发布」生效。`,
-                                `Saved draft revision #${createdDraft.revision}. Open Policies to review & publish.`,
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* Historical Analyses Table */}
-                {analyses.length > 0 && (
-                  <div className="lg-card">
-                    <div className="lg-card-head">
-                      <h3>{text(language, "历史 AI 研判记录", "Recent AI Analyses")}</h3>
-                      <span className="lg-badge unknown mono">{analyses.length}</span>
-                    </div>
-                    <div className="lg-card-body" style={{ padding: 0 }}>
-                      <div className="lg-table-wrap">
-                        <table className="lg-table">
-                          <thead>
-                            <tr>
-                              <th>{text(language, "时间", "Time")}</th>
-                              <th>{text(language, "类型", "Scope")}</th>
-                              <th>{text(language, "风险", "Risk")}</th>
-                              <th>{text(language, "标题与模型", "Title & Model")}</th>
-                              <th>{text(language, "操作", "Action")}</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {analyses.map((a) => {
-                              const isSelected = latestAnalysis?.id === a.id;
-                              return (
-                                <tr
-                                  key={a.id}
-                                  className="clickable"
-                                  style={isSelected ? { background: "var(--lg-accent-soft)" } : undefined}
-                                  onClick={() => setLatestAnalysis(a)}
-                                >
-                                  <td className="mono" style={{ whiteSpace: "nowrap" }}>{formatTime(a.created_at, language)}</td>
-                                  <td>
-                                    <span className="lg-badge unknown">
-                                      {a.scope === "copilot"
-                                        ? text(language, "安全问诊", "Ask")
-                                        : a.scope === "fleet"
-                                          ? text(language, "全网诊断", "Fleet")
-                                          : a.scope === "policy"
-                                            ? text(language, "策略建议", "Policy")
-                                            : a.scope}
-                                    </span>
-                                  </td>
-                                  <td><SeverityBadge severity={a.risk_level} language={language} /></td>
-                                  <td>
-                                    <div style={{ fontWeight: isSelected ? 650 : 500 }}>{a.title}</div>
-                                    <small style={{ color: "var(--lg-muted)" }}>{a.provider_name} · {a.model}</small>
-                                  </td>
-                                  <td>
-                                    <button
-                                      type="button"
-                                      className={`lg-btn sm${isSelected ? " primary" : ""}`}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setLatestAnalysis(a);
-                                      }}
-                                    >
-                                      {isSelected ? text(language, "当前查看", "Viewing") : text(language, "查看", "View")}
-                                    </button>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  </div>
-                )}
-                  </div>
-                )}
-              </>
             )}
 
             {/* TAB 3: CrowdSec & Threat Intelligence Knowledge Base */}

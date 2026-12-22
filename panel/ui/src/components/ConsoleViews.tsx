@@ -1,24 +1,36 @@
 "use client";
 
 import {
+  Activity,
   ArrowUpCircle,
+  Ban,
+  BellRing,
+  Bot,
   Check,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Download,
+  FileSliders,
   FileText,
   FolderPlus,
   HelpCircle,
   LayoutGrid,
   List,
+  Lock,
+  Network,
   Package,
   Plus,
   RefreshCw,
   Server,
   Shield,
+  ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
+  Users,
 } from "lucide-react";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -66,7 +78,6 @@ import {
   fetchEnrollmentsV2,
   fetchEventsV2,
   fetchGroupsV2,
-  fetchHostSummaryV2,
   fetchNodesV2,
   fetchNotificationChannelsV2,
   fetchNotificationJobsV2,
@@ -95,6 +106,7 @@ import type {
   V2ChecksResponse,
   V2CommandRow,
   V2CreatedEnrollment,
+  V2DefenseTab,
   V2EnrollmentRow,
   V2EventItem,
   V2MenuId,
@@ -105,6 +117,7 @@ import type {
   V2PolicyDiffResponse,
   V2PolicyNodeState,
   V2PolicyVersion,
+  V2SettingsTab,
   V2SystemHealth,
   V2SystemSettings,
   V2WhitelistEntry,
@@ -256,7 +269,15 @@ export function OverviewConsoleView({
   selectedNodeId: string;
   range: string;
   refreshTick: number;
-  onNavigate: (menu: V2MenuId, presetStatus?: string) => void;
+  onNavigate: (
+    menu: V2MenuId,
+    options?: {
+      nodeId?: string | null;
+      presetStatus?: string;
+      defenseTab?: V2DefenseTab;
+      settingsTab?: V2SettingsTab;
+    },
+  ) => void;
   onSelectEvent: (target: { id: string; target_type: string }) => void;
   onSelectNode: (nodeId: string) => void;
   onOpenButler?: () => void;
@@ -293,92 +314,156 @@ export function OverviewConsoleView({
     : 1;
   const guideExpanded = showGuide ?? (data ? data.cards.total_nodes === 0 : false);
 
+  const hasCritical = Boolean(
+    data &&
+      ((data.cards.suspicious_offline_nodes ?? 0) > 0 ||
+        data.urgent_items.some((i) => i.severity === "critical")),
+  );
+  const hasAttention = Boolean(
+    data &&
+      (hasCritical ||
+        data.cards.pending_high > 0 ||
+        data.cards.offline_nodes > 0 ||
+        data.urgent_items.length > 0),
+  );
+  const heroTone = hasCritical ? "danger" : hasAttention ? "warn" : "ok";
+
   return (
     <div style={{ display: "grid", gap: 16 }}>
       <StatePanel loading={!data && loading} error={error} language={language} />
       {data && (
         <>
-          <section className="lg-card">
-            <div className="lg-card-head">
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <HelpCircle size={16} />
-                <h3>{text(language, "新手 3 步快速上手", "Quick Start Guide (3 Steps)")}</h3>
+          {/* Executive Posture Hero Banner */}
+          <section className={`lg-hero-banner ${heroTone}`}>
+            <div className="lg-hero-main">
+              <span className={`lg-hero-icon ${heroTone}`}>
+                {heroTone === "ok" ? (
+                  <ShieldCheck size={20} />
+                ) : (
+                  <ShieldAlert size={20} />
+                )}
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <div className="lg-hero-title">
+                  {heroTone === "danger"
+                    ? text(language, "发现紧急安全风险，建议立即处理", "Critical Risk Detected — Action Needed")
+                    : heroTone === "warn"
+                      ? text(
+                          language,
+                          `当前有 ${data.urgent_items.length || data.cards.pending_high} 项风险或节点状态待关注`,
+                          `${data.urgent_items.length || data.cards.pending_high} item(s) need your attention`,
+                        )
+                      : text(language, "全网运行正常 · 暂无紧急风险", "All Systems Healthy · No Urgent Risks")}
+                </div>
+                <div className="lg-hero-sub">
+                  {text(
+                    language,
+                    `在线服务器 ${data.cards.online_nodes}/${data.cards.total_nodes} 台 · 窗口拦截 ${number(data.cards.today_attacks)} 次 · 当前封禁 ${number(data.cards.active_bans)} 个攻击源`,
+                    `${data.cards.online_nodes}/${data.cards.total_nodes} servers online · ${number(data.cards.today_attacks)} alerts (${range}) · ${number(data.cards.active_bans)} active bans`,
+                  )}
+                </div>
               </div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button
-                  className="lg-btn sm primary"
-                  type="button"
-                  onClick={() => setShowReport(true)}
-                >
-                  <FileText size={13} /> {text(language, "一键安全体检报告", "Security Report")}
-                </button>
+            </div>
+            <div className="lg-hero-actions">
+              <button
+                className="lg-btn sm primary"
+                type="button"
+                onClick={() => setShowReport(true)}
+              >
+                <FileText size={13} /> {text(language, "一键体检报告", "Security Report")}
+              </button>
+              <button
+                className="lg-btn sm"
+                type="button"
+                onClick={() => (onOpenButler ? onOpenButler() : onNavigate("ai"))}
+              >
+                <Bot size={13} /> {text(language, "AI 管家巡检", "AI Patrol")}
+              </button>
+              <button
+                className="lg-btn sm"
+                type="button"
+                title={text(language, "新手 3 步接入指南", "Quick Start Guide")}
+                onClick={() => setShowGuide((prev) => !(prev ?? data.cards.total_nodes === 0))}
+              >
+                <HelpCircle size={13} />
+                {guideExpanded ? text(language, "收起引导", "Hide") : text(language, "引导", "Guide")}
+              </button>
+            </div>
+          </section>
+
+          {guideExpanded && (
+            <section className="lg-card">
+              <div className="lg-card-head">
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <HelpCircle size={15} style={{ color: "var(--lg-accent)" }} />
+                  <h3>{text(language, "快速上手（3 步完成守护）", "Quick Start (3 Steps)")}</h3>
+                </div>
                 <button
                   className="lg-btn sm"
                   type="button"
-                  onClick={() => setShowGuide((prev) => !(prev ?? data.cards.total_nodes === 0))}
+                  onClick={() => setShowGuide(false)}
                 >
-                  {guideExpanded ? text(language, "收起说明", "Hide Guide") : text(language, "展开说明", "Show Guide")}
+                  {text(language, "收起", "Dismiss")}
                 </button>
               </div>
-            </div>
-            {guideExpanded && (
               <div className="lg-card-body">
                 <div className="lg-guide-steps">
                   <div className="lg-guide-step">
-                    <strong>{text(language, "① 接入一台服务器", "1. Enroll a Server")}</strong>
+                    <strong>{text(language, "① 接入服务器", "1. Enroll a Server")}</strong>
                     <p>
                       {text(
                         language,
-                        "进入【服务器】点击“添加节点向导”，复制生成的一行命令到目标 VPS 执行，几秒后服务器即可自动上线。",
-                        "Open Servers -> Enroll Node, run the one-line command on your host, and it appears online within seconds.",
+                        "进入【服务器】点击“添加节点向导”，复制一行安装命令在目标 VPS 执行即可上线。",
+                        "Open Servers -> Enroll Node and run the one-line command on your host.",
                       )}
                     </p>
                     <div>
                       <button className="lg-btn sm primary" type="button" onClick={() => onNavigate("nodes")}>
-                        {text(language, "去接入服务器", "Open Servers")}
+                        {text(language, "前往服务器", "Open Servers")}
                       </button>
                     </div>
                   </div>
                   <div className="lg-guide-step">
-                    <strong>{text(language, "② 看懂告警与一键体检", "2. Review Alerts & Checks")}</strong>
+                    <strong>{text(language, "② 核查告警与体检加固", "2. Triage & Harden")}</strong>
                     <p>
                       {text(
                         language,
-                        "发现高危端口、异常进程或 SSH 爆破会自动预警和本地临时封禁。点开【安全检查】可照着步骤加固弱配置。",
-                        "Investigate alerts with guided impact notes and inspect failed checks for safe hardening commands.",
+                        "在【安全事件】一键归类清理误报；在【安全防护】开启 SSH/防火墙保护并修复体检项。",
+                        "Triage alerts in Events and apply SSH, firewall & check fixes in Protection.",
                       )}
                     </p>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       <button className="lg-btn sm" type="button" onClick={() => onNavigate("events")}>
-                        {text(language, "看安全事件", "View Events")}
+                        {text(language, "安全事件", "Events")}
                       </button>
-                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("checks")}>
-                        {text(language, "看体检建议", "Security Checks")}
+                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("defense", { defenseTab: "checks" })}>
+                        {text(language, "安全体检", "Checks")}
                       </button>
                     </div>
                   </div>
                   <div className="lg-guide-step">
-                    <strong>{text(language, "③ 防止误封与配告警通知", "3. Whitelist & Alerts")}</strong>
+                    <strong>{text(language, "③ 白名单与告警推送", "3. Whitelist & Alerts")}</strong>
                     <p>
                       {text(
                         language,
-                        "在【攻击防御】把自己的常用公网 IP 加入免封白名单；在【通知中心】绑定 Webhook / Telegram / 邮箱。",
-                        "Add your admin IP to the whitelist in Defense and connect Webhook / Telegram / SMTP alerts.",
+                        "把常用公网 IP 加入白名单防误封，并绑定 Telegram / Webhook / 邮箱接收高危提醒。",
+                        "Whitelist your admin IP in Protection and configure Telegram/Webhook/SMTP in Settings.",
                       )}
                     </p>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("defense")}>
-                        {text(language, "配白名单", "Defense & Whitelist")}
+                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("defense", { defenseTab: "bans" })}>
+                        {text(language, "白名单", "Whitelist")}
                       </button>
-                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("notifications")}>
-                        {text(language, "配通知渠道", "Notifications")}
+                      <button className="lg-btn sm" type="button" onClick={() => onNavigate("settings", { settingsTab: "notifications" })}>
+                        {text(language, "通知推送", "Notifications")}
                       </button>
                     </div>
                   </div>
                 </div>
               </div>
-            )}
-          </section>
+            </section>
+          )}
+
           {showReport && (
             <SecurityReportModal
               language={language}
@@ -388,24 +473,36 @@ export function OverviewConsoleView({
               onRefreshUser={onRefreshUser}
             />
           )}
+
+          {/* 4 Core KPIs */}
           <section className="lg-kpi-grid">
             <button
               className="lg-kpi-card clickable"
               type="button"
-              onClick={() => onNavigate("events", "needs_review")}
+              onClick={() => onNavigate("events", { presetStatus: "needs_review" })}
             >
-              <span className="lg-kpi-label">{text(language, "待处理高危", "Pending High Risk")}</span>
+              <span className="lg-kpi-label">
+                <span>{text(language, "待处理高危", "Pending High Risk")}</span>
+                <span className={`lg-kpi-icon ${data.cards.pending_high > 0 ? "danger" : "ok"}`}>
+                  <ShieldAlert size={14} />
+                </span>
+              </span>
               <strong className="lg-kpi-value">{number(data.cards.pending_high)}</strong>
-              <span className="lg-kpi-sub">{text(language, "点击查看未关闭高危/严重事件", "Click to triage high-risk events")}</span>
+              <span className="lg-kpi-sub">{text(language, "点击前往事件归类处置", "Click to triage events")}</span>
             </button>
             <button
               className="lg-kpi-card clickable"
               type="button"
               onClick={() => onNavigate("nodes")}
             >
-              <span className="lg-kpi-label">{text(language, "在线节点", "Online Nodes")}</span>
+              <span className="lg-kpi-label">
+                <span>{text(language, "在线服务器", "Online Servers")}</span>
+                <span className={`lg-kpi-icon ${data.cards.offline_nodes > 0 ? "warn" : "ok"}`}>
+                  <Server size={14} />
+                </span>
+              </span>
               <strong className="lg-kpi-value">
-                {data.cards.online_nodes} / {data.cards.total_nodes}
+                {data.cards.online_nodes} <small style={{ fontSize: 16, fontWeight: 500, color: "var(--lg-muted)" }}>/ {data.cards.total_nodes}</small>
               </strong>
               <span className="lg-kpi-sub">
                 {text(language, `延迟 ${data.cards.stale_nodes} · 离线 ${data.cards.offline_nodes}`, `Stale ${data.cards.stale_nodes} · Offline ${data.cards.offline_nodes}`)}
@@ -414,7 +511,7 @@ export function OverviewConsoleView({
                     {text(
                       language,
                       `高危失联 ${data.cards.suspicious_offline_nodes}`,
-                      `Suspicious Offline ${data.cards.suspicious_offline_nodes}`,
+                      `Suspicious ${data.cards.suspicious_offline_nodes}`,
                     )}
                   </span>
                 )}
@@ -425,21 +522,32 @@ export function OverviewConsoleView({
               type="button"
               onClick={() => onNavigate("events")}
             >
-              <span className="lg-kpi-label">{text(language, `窗口告警 (${range})`, `Alerts (${range})`)}</span>
+              <span className="lg-kpi-label">
+                <span>{text(language, `窗口告警 (${range})`, `Alerts (${range})`)}</span>
+                <span className="lg-kpi-icon accent">
+                  <Activity size={14} />
+                </span>
+              </span>
               <strong className="lg-kpi-value">{number(data.cards.today_attacks)}</strong>
-              <span className="lg-kpi-sub">{text(language, `独立攻击源 ${data.cards.unique_sources} 个`, `${data.cards.unique_sources} unique sources`)}</span>
+              <span className="lg-kpi-sub">{text(language, `涉及 ${data.cards.unique_sources} 个来源 IP`, `${data.cards.unique_sources} unique sources`)}</span>
             </button>
             <button
               className="lg-kpi-card clickable"
               type="button"
-              onClick={() => onNavigate("defense")}
+              onClick={() => onNavigate("defense", { defenseTab: "bans" })}
             >
-              <span className="lg-kpi-label">{text(language, "当前封禁中", "Active Bans")}</span>
+              <span className="lg-kpi-label">
+                <span>{text(language, "当前封禁 IP", "Active Bans")}</span>
+                <span className="lg-kpi-icon warn">
+                  <Ban size={14} />
+                </span>
+              </span>
               <strong className="lg-kpi-value">{number(data.cards.active_bans)}</strong>
-              <span className="lg-kpi-sub">{text(language, "查看防火墙封禁与白名单", "View bans and whitelist")}</span>
+              <span className="lg-kpi-sub">{text(language, "管理防火墙封禁与白名单", "Manage bans & whitelist")}</span>
             </button>
           </section>
 
+          {/* Single AI Security Butler Approval Card */}
           <AiButlerInboxCard
             language={language}
             currentUser={currentUser ?? null}
@@ -452,111 +560,232 @@ export function OverviewConsoleView({
             onDataChanged={() => void load()}
           />
 
-          <section className="lg-card">
-            <div className="lg-card-head">
-              <h2>
-                {text(language, "需要立即关注", "Immediate Attention")}
-                {data.urgent_items.length > 0 && (
-                  <span className="lg-badge high" style={{ marginLeft: 8 }}>{data.urgent_items.length}</span>
-                )}
-              </h2>
-              <small style={{ color: "var(--lg-muted)" }}>
-                {text(language, "按风险级别与离线状态置顶", "Prioritized high/critical & offline alerts")}
-              </small>
-            </div>
-            <div className="lg-card-body">
-              {data.urgent_items.length ? (
-                <div className="lg-table-scroll">
-                  <table className="lg-table">
-                    <thead>
-                      <tr>
-                        <th>{translate(language, "severity")}</th>
-                        <th>{text(language, "节点", "Node")}</th>
-                        <th>{text(language, "摘要", "Summary")}</th>
-                        <th>{translate(language, "timestamp")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {data.urgent_items.map((item, idx) => (
-                        <tr
-                          className="clickable"
-                          key={`${item.target_id}-${idx}`}
-                          onClick={() => {
-                            if (item.target_type === "node") {
-                              onSelectNode(item.node_id);
-                            } else {
-                              onSelectEvent({ id: item.target_id, target_type: item.target_type });
-                            }
-                          }}
-                        >
-                          <td><SeverityBadge severity={item.severity} language={language} /></td>
-                          <td className="mono">{item.node_name}</td>
-                          <td>
-                            {item.kind === "suspicious_offline" && (
-                              <span className="lg-badge critical" style={{ marginRight: 6 }}>
-                                {text(language, "高危失联", "Suspicious Offline")}
-                              </span>
-                            )}
-                            {item.rule_id === "CHAIN-001" && (
-                              <span className="lg-badge critical" style={{ marginRight: 6 }}>
-                                {text(language, "攻击链", "Kill-Chain")}
-                              </span>
-                            )}
-                            {localizeRuleTitle(item.rule_id, item.title, language)}
-                          </td>
-                          <td className="mono">{formatTime(item.timestamp, language)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+          {/* Primary 2-Column Workspace */}
+          <section className="lg-grid-2">
+            <div style={{ display: "grid", gap: 14, alignContent: "start" }}>
+              {/* Immediate Attention */}
+              <div className="lg-card">
+                <div className="lg-card-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <h2>{text(language, "需要立即关注", "Priority Attention")}</h2>
+                    {data.urgent_items.length > 0 && (
+                      <span className="lg-badge high">{data.urgent_items.length}</span>
+                    )}
+                  </div>
+                  <button className="lg-btn sm" type="button" onClick={() => onNavigate("events")}>
+                    {text(language, "去处理", "Triage")}
+                  </button>
                 </div>
-              ) : (
-                <div className="lg-empty">{text(language, "当前无待处理紧急风险或离线节点。", "No urgent high-risk events or offline nodes.")}</div>
-              )}
+                <div className="lg-card-body">
+                  {data.urgent_items.length ? (
+                    <div className="lg-table-scroll">
+                      <table className="lg-table">
+                        <thead>
+                          <tr>
+                            <th>{translate(language, "severity")}</th>
+                            <th>{text(language, "服务器", "Server")}</th>
+                            <th>{text(language, "风险说明", "Summary")}</th>
+                            <th>{translate(language, "timestamp")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {data.urgent_items.map((item, idx) => (
+                            <tr
+                              className="clickable"
+                              key={`${item.target_id}-${idx}`}
+                              onClick={() => {
+                                if (item.target_type === "node") {
+                                  onSelectNode(item.node_id);
+                                } else {
+                                  onSelectEvent({ id: item.target_id, target_type: item.target_type });
+                                }
+                              }}
+                            >
+                              <td><SeverityBadge severity={item.severity} language={language} /></td>
+                              <td className="mono">{item.node_name}</td>
+                              <td>
+                                {item.kind === "suspicious_offline" && (
+                                  <span className="lg-badge critical" style={{ marginRight: 6 }}>
+                                    {text(language, "高危失联", "Suspicious")}
+                                  </span>
+                                )}
+                                {item.rule_id === "CHAIN-001" && (
+                                  <span className="lg-badge critical" style={{ marginRight: 6 }}>
+                                    {text(language, "攻击链", "Kill-Chain")}
+                                  </span>
+                                )}
+                                {localizeRuleTitle(item.rule_id, item.title, language)}
+                              </td>
+                              <td className="mono">{formatTime(item.timestamp, language)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="lg-empty-calm">
+                      <ShieldCheck size={18} style={{ color: "var(--lg-ok)" }} />
+                      <span>{text(language, "当前无待处理紧急风险或离线服务器。", "No urgent high-risk events or offline servers.")}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Event Trend */}
+              <div className="lg-card">
+                <div className="lg-card-head">
+                  <h3>{text(language, `告警趋势 (${range})`, `Alert Trend (${range})`)}</h3>
+                  <div className="lg-trend-legend">
+                    <span><i style={{ background: "var(--lg-danger)" }} />{text(language, "严重", "Critical")}</span>
+                    <span><i style={{ background: "var(--lg-high)" }} />{text(language, "高危", "High")}</span>
+                    <span><i style={{ background: "var(--lg-warn)" }} />{text(language, "中危", "Medium")}</span>
+                    <span><i style={{ background: "var(--lg-accent)" }} />{text(language, "低危", "Low")}</span>
+                  </div>
+                </div>
+                <div className="lg-card-body">
+                  {data.trends.length ? (
+                    <div className="lg-trend-bars">
+                      {data.trends.map((point) => {
+                        const heightPct = Math.max(8, Math.round((point.total / maxTrend) * 100));
+                        const byHour = range === "24h" || point.bucket.includes("T");
+                        const shortLabel = formatTrendBucket(point.bucket, language, byHour);
+                        return (
+                          <div className="lg-trend-col" key={point.bucket} title={`${byHour ? formatTime(point.bucket, language) : point.bucket}: ${point.total}`}>
+                            <small className="mono" style={{ fontSize: 10.5, color: "var(--lg-muted)" }}>
+                              {point.total}
+                            </small>
+                            <div className="lg-trend-bar-track">
+                              <div className="lg-trend-stack" style={{ height: `${heightPct}%` }}>
+                                {point.critical > 0 && <div style={{ flex: point.critical, background: "var(--lg-danger)" }} />}
+                                {point.high > 0 && <div style={{ flex: point.high, background: "var(--lg-high)" }} />}
+                                {point.medium > 0 && <div style={{ flex: point.medium, background: "var(--lg-warn)" }} />}
+                                {point.low > 0 && <div style={{ flex: point.low, background: "var(--lg-accent)" }} />}
+                              </div>
+                            </div>
+                            <small className="mono" style={{ fontSize: 10.5, color: "var(--lg-muted)", whiteSpace: "nowrap" }}>
+                              {shortLabel}
+                            </small>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="lg-empty">{translate(language, "noTrendData")}</div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gap: 14, alignContent: "start" }}>
+              {/* Server Health Summary */}
+              <div className="lg-card">
+                <div className="lg-card-head">
+                  <h3>{text(language, "服务器状态一览", "Servers Overview")}</h3>
+                  <button className="lg-btn sm" type="button" onClick={() => onNavigate("nodes")}>
+                    {text(language, "全部服务器", "All Servers")}
+                  </button>
+                </div>
+                <div className="lg-card-body">
+                  {data.node_rankings.length ? (
+                    <div className="lg-table-wrap">
+                      <table className="lg-table">
+                        <thead>
+                          <tr>
+                            <th>{text(language, "服务器", "Server")}</th>
+                            <th>{translate(language, "status")}</th>
+                            <th>{text(language, "待处理 / 高危", "Pending / High")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {data.node_rankings.map((n) => (
+                            <tr className="clickable" key={n.node_id} onClick={() => onSelectNode(n.node_id)}>
+                              <td className="mono"><strong>{n.node_name}</strong></td>
+                              <td><NodeStatusBadge status={n.status} language={language} /></td>
+                              <td className="mono">
+                                {n.pending_count} /{" "}
+                                <span style={{ color: n.high_count > 0 ? "var(--lg-danger)" : "var(--lg-muted)", fontWeight: n.high_count > 0 ? 700 : 400 }}>
+                                  {n.high_count}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="lg-empty">{translate(language, "noData")}</div>
+                  )}
+                </div>
+              </div>
+
+              {/* Recent Events (Compact) */}
+              <div className="lg-card">
+                <div className="lg-card-head">
+                  <h3>{translate(language, "recentFindings")}</h3>
+                  <button className="lg-btn sm" type="button" onClick={() => onNavigate("events")}>
+                    {text(language, "查看全部", "View All")}
+                  </button>
+                </div>
+                <div className="lg-card-body">
+                  {data.recent_events.length ? (
+                    <div className="lg-compact-list">
+                      {data.recent_events.slice(0, 6).map((ev) => (
+                        <button
+                          key={ev.id}
+                          type="button"
+                          className="lg-compact-row"
+                          onClick={() => onSelectEvent({ id: ev.id, target_type: ev.target_type })}
+                        >
+                          <div className="lg-compact-row-top">
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                              <SeverityBadge severity={ev.severity} language={language} />
+                              <strong className="mono" style={{ fontSize: 12 }}>{ev.node_name}</strong>
+                            </span>
+                            <span className="mono" style={{ fontSize: 11.5, color: "var(--lg-muted)", flexShrink: 0 }}>
+                              {formatTime(ev.timestamp, language)}
+                            </span>
+                          </div>
+                          <div className="lg-compact-row-title">
+                            {localizeRuleTitle(ev.rule_id, ev.title, language)}
+                          </div>
+                          <div className="lg-compact-row-foot">
+                            <span className="mono" style={{ fontSize: 11.5, color: "var(--lg-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {ev.subject}
+                            </span>
+                            <EventStatusBadge status={ev.status} language={language} />
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="lg-empty">{translate(language, "noData")}</div>
+                  )}
+                </div>
+              </div>
             </div>
           </section>
 
-          <AiButlerInboxCard
-            language={language}
-            currentUser={currentUser ?? null}
-            selectedNodeId={selectedNodeId}
-            refreshTick={refreshTick}
-            onOpenButler={() => {
-              if (onOpenButler) onOpenButler();
-              else onNavigate("ai");
-            }}
-            onDataChanged={() => void load()}
-          />
-
-          <section className="lg-card">
-            <div className="lg-card-head">
-              <h2>
-                {text(language, "跨节点横向关联（密钥复用 / 跨机攻击源）", "Cross-Node Lateral Correlations")}
-                {(data.cross_node_correlations?.length ?? 0) > 0 && (
-                  <span className="lg-badge high" style={{ marginLeft: 8 }}>
-                    {data.cross_node_correlations?.length}
-                  </span>
-                )}
-              </h2>
-              <small style={{ color: "var(--lg-muted)" }}>
-                {text(
-                  language,
-                  "自动识别跨 2 台及以上节点出现的同一 SSH 公钥指纹或高危外部攻击源",
-                  "Detects shared SSH key fingerprints or high-risk external sources across 2+ nodes",
-                )}
-              </small>
-            </div>
-            <div className="lg-card-body">
-              {data.cross_node_correlations && data.cross_node_correlations.length > 0 ? (
+          {/* Conditional Cross-Node Correlations (only shown when real correlations exist) */}
+          {data.cross_node_correlations && data.cross_node_correlations.length > 0 && (
+            <section className="lg-card">
+              <div className="lg-card-head">
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <h2>{text(language, "跨节点横向关联告警", "Cross-Node Correlations")}</h2>
+                  <span className="lg-badge high">{data.cross_node_correlations.length}</span>
+                </div>
+                <small style={{ color: "var(--lg-muted)" }}>
+                  {text(language, "跨多台服务器出现的相同公钥或攻击源", "Shared SSH keys or multi-node attackers")}
+                </small>
+              </div>
+              <div className="lg-card-body">
                 <div className="lg-table-scroll">
                   <table className="lg-table">
                     <thead>
                       <tr>
                         <th>{translate(language, "severity")}</th>
-                        <th>{text(language, "关联类型", "Type")}</th>
+                        <th>{text(language, "类型", "Type")}</th>
                         <th>{text(language, "核心指标", "Indicator")}</th>
-                        <th>{text(language, "波及节点", "Nodes")}</th>
-                        <th>{text(language, "命中规则", "Rules")}</th>
+                        <th>{text(language, "波及服务器", "Servers")}</th>
                         <th>{translate(language, "timestamp")}</th>
                       </tr>
                     </thead>
@@ -566,190 +795,22 @@ export function OverviewConsoleView({
                           <td><SeverityBadge severity={corr.severity} language={language} /></td>
                           <td>
                             {corr.kind === "ssh_key_reuse"
-                              ? text(language, "跨节点公钥复用", "Shared SSH Key")
-                              : text(language, "跨节点高危攻击源", "Multi-Node Source")}
+                              ? text(language, "跨机公钥复用", "Shared SSH Key")
+                              : text(language, "跨机协同攻击源", "Multi-Node Source")}
                           </td>
                           <td className="mono" style={{ fontSize: 12 }}>{corr.indicator}</td>
                           <td className="mono" style={{ fontSize: 12 }}>
                             {corr.nodes.join(", ")} ({corr.node_count})
                           </td>
-                          <td className="mono" style={{ fontSize: 12 }}>{corr.rules.join(", ") || "-"}</td>
                           <td className="mono">{formatTime(corr.latest_at, language)}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-              ) : (
-                <div className="lg-empty">
-                  {text(
-                    language,
-                    "当前统计窗口内未发现跨节点公钥复用或跨机协同攻击。",
-                    "No cross-node SSH key reuse or multi-node attack indicators detected in this window.",
-                  )}
-                </div>
-              )}
-            </div>
-          </section>
-
-          <section className="lg-grid-2">
-            <div className="lg-card">
-              <div className="lg-card-head">
-                <h3>{text(language, `事件趋势：按风险级别 (${range})`, `Event Trend (${range})`)}</h3>
-                <div className="lg-trend-legend">
-                  <span><i style={{ background: "var(--lg-danger)" }} />{text(language, "严重", "Critical")}</span>
-                  <span><i style={{ background: "var(--lg-high)" }} />{text(language, "高危", "High")}</span>
-                  <span><i style={{ background: "var(--lg-warn)" }} />{text(language, "中危", "Medium")}</span>
-                  <span><i style={{ background: "var(--lg-accent)" }} />{text(language, "低危", "Low")}</span>
-                </div>
               </div>
-              <div className="lg-card-body">
-                {data.trends.length ? (
-                  <div className="lg-trend-bars">
-                    {data.trends.map((point) => {
-                      const heightPct = Math.max(8, Math.round((point.total / maxTrend) * 100));
-                      const byHour = range === "24h" || point.bucket.includes("T");
-                      const shortLabel = formatTrendBucket(point.bucket, language, byHour);
-                      return (
-                        <div className="lg-trend-col" key={point.bucket} title={`${byHour ? formatTime(point.bucket, language) : point.bucket}: ${point.total}`}>
-                          <small className="mono" style={{ fontSize: 10.5, color: "var(--lg-muted)" }}>
-                            {point.total}
-                          </small>
-                          <div className="lg-trend-bar-track">
-                            <div className="lg-trend-stack" style={{ height: `${heightPct}%` }}>
-                              {point.critical > 0 && <div style={{ flex: point.critical, background: "var(--lg-danger)" }} />}
-                              {point.high > 0 && <div style={{ flex: point.high, background: "var(--lg-high)" }} />}
-                              {point.medium > 0 && <div style={{ flex: point.medium, background: "var(--lg-warn)" }} />}
-                              {point.low > 0 && <div style={{ flex: point.low, background: "var(--lg-accent)" }} />}
-                            </div>
-                          </div>
-                          <small className="mono" style={{ fontSize: 10.5, color: "var(--lg-muted)", whiteSpace: "nowrap" }}>
-                            {shortLabel}
-                          </small>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="lg-empty">{translate(language, "noTrendData")}</div>
-                )}
-              </div>
-            </div>
-
-            <div className="lg-card">
-              <div className="lg-card-head">
-                <h3>{text(language, "服务器风险排行及检测覆盖", "Node Risk Ranking & Coverage")}</h3>
-              </div>
-              <div className="lg-card-body">
-                {data.node_rankings.length ? (
-                  <div className="lg-table-wrap">
-                    <table className="lg-table">
-                      <thead>
-                        <tr>
-                          <th>{text(language, "节点", "Node")}</th>
-                          <th>{translate(language, "status")}</th>
-                          <th>{text(language, "待处理/高危", "Pending / High")}</th>
-                          <th>{text(language, "启用模块", "Modules")}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {data.node_rankings.map((n) => (
-                          <tr className="clickable" key={n.node_id} onClick={() => onSelectNode(n.node_id)}>
-                            <td className="mono">{n.node_name}</td>
-                            <td><NodeStatusBadge status={n.status} language={language} /></td>
-                            <td className="mono">{n.pending_count} / {n.high_count}</td>
-                            <td className="mono">{n.enabled_features_count}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
-                  <div className="lg-empty">{translate(language, "noData")}</div>
-                )}
-              </div>
-            </div>
-          </section>
-
-          <AiButlerInboxCard
-            language={language}
-            currentUser={currentUser ?? null}
-            selectedNodeId={selectedNodeId}
-            refreshTick={refreshTick}
-            onOpenButler={() => {
-              if (onOpenButler) onOpenButler();
-              else onNavigate("ai");
-            }}
-            onDataChanged={() => void load()}
-          />
-
-          <section className="lg-card">
-            <div className="lg-card-head">
-              <h3>{translate(language, "recentFindings")}</h3>
-              <button className="lg-btn sm" type="button" onClick={() => onNavigate("events")}>
-                {text(language, "查看全部", "View All")}
-              </button>
-            </div>
-            <div className="lg-card-body">
-              {data.recent_events.length ? (
-                <div className="lg-table-scroll">
-                  <table className="lg-table">
-                    <thead>
-                      <tr>
-                        <th>{translate(language, "timestamp")}</th>
-                        <th>{text(language, "节点", "Node")}</th>
-                        <th>{translate(language, "severity")}</th>
-                        <th>{translate(language, "rule_id")}</th>
-                        <th>{text(language, "风险说明 / 对象", "Summary / Subject")}</th>
-                        <th>{translate(language, "status")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {data.recent_events.map((ev) => (
-                        <tr
-                          className="clickable"
-                          key={ev.id}
-                          onClick={() => onSelectEvent({ id: ev.id, target_type: ev.target_type })}
-                        >
-                          <td className="mono">{formatTime(ev.timestamp, language)}</td>
-                          <td className="mono">{ev.node_name}</td>
-                          <td><SeverityBadge severity={ev.severity} language={language} /></td>
-                          <td className="mono">{ev.rule_id}</td>
-                          <td>
-                            <div>{localizeRuleTitle(ev.rule_id, ev.title, language)}</div>
-                            <small className="mono" style={{ color: "var(--lg-muted)" }}>{ev.subject}</small>
-                          </td>
-                          <td><EventStatusBadge status={ev.status} language={language} /></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <div className="lg-empty">{translate(language, "noData")}</div>
-              )}
-            </div>
-          </section>
-
-          <section className="lg-grid-equal">
-            <div className="lg-card">
-              <div className="lg-card-head"><h3>{text(language, "攻击来源与封禁统计", "Sources & Defense Stats")}</h3></div>
-              <div className="lg-card-body" style={{ fontSize: 13 }}>
-                <div><strong>{text(language, "窗口唯一来源 IP：", "Window Unique Sources: ")}</strong><span className="mono">{data.source_stats.unique_sources}</span></div>
-                <div><strong>{text(language, "已纳入封禁源：", "Blocked Sources: ")}</strong><span className="mono">{data.source_stats.blocked_sources}</span></div>
-                <div><strong>{text(language, "当前活跃封禁数：", "Active Firewall Bans: ")}</strong><span className="mono">{data.source_stats.active_bans}</span></div>
-              </div>
-            </div>
-            <div className="lg-card">
-              <div className="lg-card-head"><h3>{text(language, "中心健康与数据更新时间", "Center Health & Freshness")}</h3></div>
-              <div className="lg-card-body" style={{ fontSize: 13 }}>
-                <div><strong>{text(language, "最近节点心跳：", "Latest Heartbeat: ")}</strong><span className="mono">{formatTime(data.center_health.latest_heartbeat_at, language)}</span></div>
-                <div><strong>{text(language, "近期采集器错误：", "Collector Errors: ")}</strong><span className="mono">{data.center_health.collector_errors}</span></div>
-                <div><strong>{text(language, "SQLite 数据 / WAL 大小：", "SQLite / WAL Size: ")}</strong><span className="mono">{bytes(data.center_health.db_size_bytes)} / {bytes(data.center_health.wal_size_bytes)}</span></div>
-                <div><strong>{text(language, "面板刷新时间：", "Updated At: ")}</strong><span className="mono">{formatTime(data.center_health.updated_at, language)}</span></div>
-              </div>
-            </div>
-          </section>
+            </section>
+          )}
         </>
       )}
     </div>
@@ -1909,16 +1970,21 @@ export function DefenseConsoleView({
   language,
   currentUser,
   selectedNodeId,
+  initialTab = "protection",
+  onTabChange,
   refreshTick,
   onRefreshUser,
 }: {
   language: Language;
   currentUser: AuthUser | null;
   selectedNodeId: string;
+  initialTab?: V2DefenseTab;
+  onTabChange?: (next: V2DefenseTab) => void;
   refreshTick: number;
   onRefreshUser?: () => Promise<void> | void;
 }) {
-  const [tab, setTab] = useState<"bans" | "whitelist" | "rules" | "commands">("bans");
+  const [tab, setTab] = useState<V2DefenseTab>(initialTab);
+  const [banView, setBanView] = useState<"bans" | "whitelist">("bans");
   const [bans, setBans] = useState<V2BanRow[]>([]);
   const [bansTotal, setBansTotal] = useState(0);
   const [banStatus, setBanStatus] = useState("active");
@@ -1930,6 +1996,7 @@ export function DefenseConsoleView({
   const [wlTarget, setWlTarget] = useState("");
   const [wlReason, setWlReason] = useState("");
   const [conflictMsg, setConflictMsg] = useState("");
+  const [showRemoteQueue, setShowRemoteQueue] = useState(false);
   const [commands, setCommands] = useState<V2CommandRow[]>([]);
   const [cmdNodes, setCmdNodes] = useState<V2NodeRow[]>([]);
   const [wlGroups, setWlGroups] = useState<V2NodeGroup[]>([]);
@@ -1944,18 +2011,31 @@ export function DefenseConsoleView({
   const [reauthPassword, setReauthPassword] = useState("");
   const [reauthMfaCode, setReauthMfaCode] = useState("");
   const [reauthBusy, setReauthBusy] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
 
   useEffect(() => {
     setBanOffset(0);
   }, [selectedNodeId]);
 
+  const switchTab = (next: V2DefenseTab) => {
+    setTab(next);
+    onTabChange?.(next);
+  };
+
   const load = useCallback(async () => {
+    if (tab !== "bans" && !(tab === "policy" && showRemoteQueue)) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError("");
     try {
-      if (tab === "bans") {
+      if (tab === "bans" && banView === "bans") {
         const res = await fetchBansV2({
           node_id: selectedNodeId || undefined,
           status: banStatus,
@@ -1965,7 +2045,7 @@ export function DefenseConsoleView({
         });
         setBans(res.items || []);
         setBansTotal(res.total || 0);
-      } else if (tab === "whitelist") {
+      } else if (tab === "bans" && banView === "whitelist") {
         const [res, grpRes, nodesRes] = await Promise.all([
           fetchWhitelistV2(),
           fetchGroupsV2().catch(() => ({ items: [] as V2NodeGroup[] })),
@@ -1974,7 +2054,7 @@ export function DefenseConsoleView({
         setWhitelist(res.items || []);
         setWlGroups(grpRes.items || []);
         setCmdNodes(nodesRes.items || []);
-      } else if (tab === "commands") {
+      } else if (tab === "policy" && showRemoteQueue) {
         if (!currentUser || currentUser.role === "viewer") {
           setCommands([]);
           setCmdNodes([]);
@@ -1995,7 +2075,7 @@ export function DefenseConsoleView({
     } finally {
       setLoading(false);
     }
-  }, [tab, selectedNodeId, banStatus, banQuery, banOffset, cmdNodeId, currentUser]);
+  }, [tab, banView, showRemoteQueue, selectedNodeId, banStatus, banQuery, banOffset, cmdNodeId, currentUser]);
 
   useEffect(() => {
     void load();
@@ -2018,7 +2098,7 @@ export function DefenseConsoleView({
         setConflictMsg(
           text(
             language,
-            `提示：当前存在 ${res.conflicting_active_bans} 条活跃封禁与该白名单匹配，请按本地授权或 M5 解封流程核实。`,
+            `提示：当前存在 ${res.conflicting_active_bans} 条活跃封禁与该白名单匹配。`,
             `Conflict notice: ${res.conflicting_active_bans} active bans match this whitelist CIDR.`,
           ),
         );
@@ -2061,13 +2141,7 @@ export function DefenseConsoleView({
     });
     setCmdIp("");
     setReauthNeeded(false);
-    setCmdNotice(
-      text(
-        language,
-        "签名远控指令已入队（Ed25519 签名校验 + 等待目标节点主动拉取）",
-        "Signed command queued (waiting for node pull)",
-      ),
-    );
+    setCmdNotice(text(language, "签名远控指令已入队，等待目标服务器拉取执行。", "Signed command queued for node pull."));
     await load();
   }
 
@@ -2122,492 +2196,25 @@ export function DefenseConsoleView({
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
-      <div className="lg-tabs">
-        <button className={`lg-tab-btn ${tab === "bans" ? "active" : ""}`} type="button" onClick={() => setTab("bans")}>
-          {text(language, "封禁中心", "Ban Center")}
+      <div className="lg-tabs" role="tablist">
+        <button className={`lg-tab-btn ${tab === "protection" ? "active" : ""}`} type="button" onClick={() => switchTab("protection")}>
+          <Lock size={14} /> {text(language, "防护开关", "Controls")}
         </button>
-        <button className={`lg-tab-btn ${tab === "whitelist" ? "active" : ""}`} type="button" onClick={() => setTab("whitelist")}>
-          {text(language, "白名单与救援免封", "Whitelist")}
+        <button className={`lg-tab-btn ${tab === "bans" ? "active" : ""}`} type="button" onClick={() => switchTab("bans")}>
+          <Ban size={14} /> {text(language, "封禁与白名单", "Bans & Allowlist")}
         </button>
-        <button className={`lg-tab-btn ${tab === "rules" ? "active" : ""}`} type="button" onClick={() => setTab("rules")}>
-          {text(language, "响应阈值与边界", "Defense Rules & Bounds")}
+        <button className={`lg-tab-btn ${tab === "checks" ? "active" : ""}`} type="button" onClick={() => switchTab("checks")}>
+          <CheckSquare size={14} /> {text(language, "安全体检", "Security Checks")}
         </button>
-        {canViewCommands && (
-          <button className={`lg-tab-btn ${tab === "commands" ? "active" : ""}`} type="button" onClick={() => setTab("commands")}>
-            {text(language, "受限远控队列", "Constrained Commands")}
-          </button>
-        )}
+        <button className={`lg-tab-btn ${tab === "network" ? "active" : ""}`} type="button" onClick={() => switchTab("network")}>
+          <Network size={14} /> {text(language, "实时连接", "Live Network")}
+        </button>
+        <button className={`lg-tab-btn ${tab === "policy" ? "active" : ""}`} type="button" onClick={() => switchTab("policy")}>
+          <FileSliders size={14} /> {text(language, "防御策略", "Policies")}
+        </button>
       </div>
 
-      {tab === "bans" && (
-        <>
-          <div className="lg-notice">
-            {text(
-              language,
-              "Agent 防火墙封禁在被保护主机本地独立执行（nftables/iptables 自有集合，绝不 flush 用户原规则）；未授权中心远控的节点处于只读查看模式。",
-              "Firewall bans execute autonomously on each agent host without flushing existing user rules. Read-only view unless constrained remote control is locally authorized.",
-            )}
-          </div>
-          <div className="lg-filter-bar">
-            <select className="lg-select" value={banStatus} onChange={(e) => { setBanOffset(0); setBanStatus(e.target.value); }}>
-              <option value="active">{text(language, "当前活跃", "Active")}</option>
-              <option value="expired">{text(language, "已过期历史", "Expired")}</option>
-              <option value="all">{text(language, "全部记录", "All")}</option>
-            </select>
-            <input
-              className="lg-input"
-              value={banQuery}
-              onChange={(e) => { setBanOffset(0); setBanQuery(e.target.value); }}
-              placeholder={text(language, "搜索 IP / 规则 / 原因", "Filter IP, rule or reason")}
-            />
-          </div>
-          <StatePanel loading={!bans.length && loading} error={error} empty={!loading && !bans.length} language={language} />
-          {bans.length > 0 && (
-            <div className="lg-card">
-              <div className="lg-card-body">
-                <div className="lg-table-wrap">
-                  <table className="lg-table">
-                    <thead>
-                      <tr>
-                        <th>IP / CIDR</th>
-                        <th>{text(language, "节点", "Node")}</th>
-                        <th>{translate(language, "rule_id")}</th>
-                        <th>{translate(language, "reason")}</th>
-                        <th>{text(language, "来源", "Origin")}</th>
-                        <th>{text(language, "执行状态", "Firewall")}</th>
-                        <th>{translate(language, "blocked_at")}</th>
-                        <th>{translate(language, "expires_at")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {bans.map((b) => (
-                        <tr key={b.id}>
-                          <td className="mono">{b.ip}</td>
-                          <td className="mono">{b.node_name || b.node_id}</td>
-                          <td className="mono">{b.rule_id}</td>
-                          <td>{b.reason}</td>
-                          <td>{b.origin === "remote" ? text(language, "中心授权", "Remote") : text(language, "本地自动", "Local")}</td>
-                          <td>
-                            <span className={`lg-badge ${b.expired ? "closed" : b.firewall_present === false ? "unknown" : "pass"}`}>
-                              {b.expired
-                                ? text(language, "已过期", "Expired")
-                                : b.firewall_present === false
-                                  ? text(language, "未确认内核规则", "Unverified")
-                                  : b.backend}
-                            </span>
-                          </td>
-                          <td className="mono">{formatTime(b.blocked_at, language)}</td>
-                          <td className="mono">{b.expires_at ? formatTime(b.expires_at, language) : text(language, "永久(本地)", "Permanent")}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <small style={{ color: "var(--lg-muted)" }}>{banOffset + 1}-{banOffset + bans.length} / {bansTotal}</small>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <button className="lg-btn sm" type="button" disabled={banOffset === 0} onClick={() => setBanOffset(Math.max(0, banOffset - 50))}>{translate(language, "prevPage")}</button>
-                    <button className="lg-btn sm" type="button" disabled={banOffset + 50 >= bansTotal} onClick={() => setBanOffset(banOffset + 50)}>{translate(language, "nextPage")}</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-        </>
-      )}
-
-      {tab === "whitelist" && (
-        <>
-          <div className="lg-notice">
-            {text(
-              language,
-              "白名单会保留各节点本地救援地址不被覆盖；不自动将整个私网或代理网关加入免封名单。",
-              "Local host rescue allowlists always take precedence; private/proxy subnets are never implicitly trusted.",
-            )}
-          </div>
-          {conflictMsg && <div className="lg-notice warn">{conflictMsg}</div>}
-          {isAdmin && (
-            <form className="lg-filter-bar" onSubmit={submitWhitelist}>
-              <input className="lg-input mono" value={cidr} onChange={(e) => setCidr(e.target.value)} placeholder={text(language, "输入免封 IP 或网段（如 203.0.113.10）", "IP or CIDR (e.g. 203.0.113.10)")} required />
-              <select className="lg-select" value={wlScope} onChange={(e) => { setWlScope(e.target.value as "global" | "group" | "node"); setWlTarget(""); }}>
-                <option value="global">{text(language, "全部服务器生效", "Global")}</option>
-                <option value="group">{text(language, "按服务器分组", "Group")}</option>
-                <option value="node">{text(language, "仅单台服务器", "Single Node")}</option>
-              </select>
-              {wlScope === "group" && (
-                wlGroups.length > 0 ? (
-                  <select className="lg-select" value={wlTarget} onChange={(e) => setWlTarget(e.target.value)} required>
-                    <option value="">{text(language, "请选择目标分组", "Select group")}</option>
-                    {wlGroups.map((g) => (
-                      <option key={g.id} value={g.id}>{g.name} ({g.node_count})</option>
-                    ))}
-                  </select>
-                ) : (
-                  <input className="lg-input mono" value={wlTarget} onChange={(e) => setWlTarget(e.target.value)} placeholder={text(language, "输入分组 ID", "Group ID")} required />
-                )
-              )}
-              {wlScope === "node" && (
-                cmdNodes.length > 0 ? (
-                  <select className="lg-select" value={wlTarget} onChange={(e) => setWlTarget(e.target.value)} required>
-                    <option value="">{text(language, "请选择目标服务器", "Select server")}</option>
-                    {cmdNodes.map((n) => (
-                      <option key={n.node_id} value={n.node_id}>{n.node_name}</option>
-                    ))}
-                  </select>
-                ) : (
-                  <input className="lg-input mono" value={wlTarget} onChange={(e) => setWlTarget(e.target.value)} placeholder={text(language, "输入服务器 node_id", "Node ID")} required />
-                )
-              )}
-              <input className="lg-input" value={wlReason} onChange={(e) => setWlReason(e.target.value)} placeholder={text(language, "备注原因（如 公司固定出口 IP）", "Reason (e.g. Office static IP)")} />
-              <button className="lg-btn primary" type="submit" disabled={!cidr.trim() || (wlScope !== "global" && !wlTarget.trim())}>{text(language, "添加白名单", "Add Whitelist")}</button>
-            </form>
-          )}
-          <StatePanel loading={!whitelist.length && loading} error={error} empty={!loading && !whitelist.length} language={language} />
-          {whitelist.length > 0 && (
-            <div className="lg-card">
-              <div className="lg-card-body">
-                <div className="lg-table-wrap">
-                  <table className="lg-table">
-                    <thead>
-                      <tr>
-                        <th>IP / CIDR</th>
-                        <th>{text(language, "作用范围", "Scope")}</th>
-                        <th>{translate(language, "reason")}</th>
-                        <th>{text(language, "创建人", "By")}</th>
-                        <th>{translate(language, "updated_at")}</th>
-                        {isAdmin && <th>{translate(language, "actions")}</th>}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {whitelist.map((w) => {
-                        const targetLabel = w.scope === "global"
-                          ? text(language, "全部服务器", "Global")
-                          : w.scope === "group"
-                            ? `${text(language, "分组", "Group")}: ${wlGroups.find((g) => g.id === w.target_id)?.name || w.target_id}`
-                            : `${text(language, "服务器", "Node")}: ${cmdNodes.find((n) => n.node_id === w.target_id)?.node_name || w.target_id}`;
-                        return (
-                        <tr key={w.id}>
-                          <td className="mono">{w.cidr}</td>
-                          <td>{targetLabel}</td>
-                          <td>{w.reason || "-"}</td>
-                          <td>{w.created_by}</td>
-                          <td className="mono">{formatTime(w.updated_at, language)}</td>
-                          {isAdmin && (
-                            <td>
-                              <button className="lg-btn danger sm" type="button" onClick={() => void handleDeleteWl(w.id)}>
-                                <Trash2 size={13} /> {text(language, "移除", "Remove")}
-                              </button>
-                            </td>
-                          )}
-                        </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          )}
-        </>
-      )}
-
-      {tab === "rules" && (
-        <div className="lg-card">
-          <div className="lg-card-head"><h3>{text(language, "默认防御策略与硬性安全边界", "Default Response Bounds")}</h3></div>
-          <div className="lg-card-body">
-            <div className="lg-table-wrap">
-              <table className="lg-table">
-                <thead>
-                  <tr>
-                    <th>{text(language, "规则参数", "Rule Parameter")}</th>
-                    <th>{text(language, "默认建议", "Default")}</th>
-                    <th>{text(language, "允许边界", "Enforced Bounds")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr><td>SSH 爆破窗口</td><td className="mono">300s</td><td className="mono">60–3600s</td></tr>
-                  <tr><td>SSH 失败阈值</td><td className="mono">10 次</td><td className="mono">3–1000 次</td></tr>
-                  <tr><td>临时封禁时长</td><td className="mono">900s</td><td className="mono">60–86400s（远程封禁上限 24h）</td></tr>
-                  <tr><td>永久封禁</td><td className="mono">默认关闭</td><td>仅本机配置显式开启，禁止中心触发永久封禁</td></tr>
-                  <tr><td>单节点最大有效封禁</td><td className="mono">4096 条</td><td>超限保留现有并告警，禁止无限扩张内核表</td></tr>
-                  <tr><td>免封地址保护</td><td className="mono">Loopback/Multicast/Unspecified/救援白名单</td><td>本地硬拦截，中心策略与命令不可覆盖</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {tab === "commands" && canViewCommands && (
-        <div style={{ display: "grid", gap: 14 }}>
-          <div className="lg-notice">
-            {text(
-              language,
-              "独立安全闸门：默认仅监控关闭远控；仅限已在节点本地 CLI 明确授权（控制公钥固定 + 本地白名单/救援边界 + TOTP 近期确认）后方可下发 4 类白名单动作。",
-              "Constrained Remote Control Gate: disabled by default until locally opted in via `vps-sentinel control enable`; requires TOTP + recent reauth.",
-            )}
-          </div>
-          {cmdNotice && <div className="lg-notice">{cmdNotice}</div>}
-          <StatePanel loading={!commands.length && loading} error={error} empty={false} language={language} />
-
-          {reauthNeeded && canIssueCommand && (
-            <form className="lg-card" onSubmit={submitReauthAndRetry}>
-              <div className="lg-card-head">
-                <h3>{text(language, "敏感操作近期二次验证 (Re-auth)", "Security Re-authentication Required")}</h3>
-              </div>
-              <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
-                <small style={{ color: "var(--lg-muted)" }}>
-                  {text(
-                    language,
-                    "下发签名远控指令前需确认当前账户密码（若已开启 TOTP 还需输入动态码），确认后 5 分钟内有效。",
-                    "Verify your current password (and TOTP if enabled) before queuing a remote command. Valid for 5 minutes.",
-                  )}
-                </small>
-                <div className="lg-filter-bar">
-                  <input
-                    className="lg-input"
-                    type="password"
-                    autoComplete="current-password"
-                    value={reauthPassword}
-                    onChange={(e) => setReauthPassword(e.target.value)}
-                    placeholder={translate(language, "currentPasswordLabel")}
-                    required
-                  />
-                  {currentUser?.totp_enabled && (
-                    <input
-                      className="lg-input mono"
-                      value={reauthMfaCode}
-                      onChange={(e) => setReauthMfaCode(e.target.value)}
-                      placeholder={translate(language, "totpCodePlaceholder")}
-                      required
-                    />
-                  )}
-                  <button className="lg-btn primary" type="submit" disabled={reauthBusy}>
-                    {text(language, "确认验证并下发", "Verify & Dispatch")}
-                  </button>
-                  <button className="lg-btn" type="button" onClick={() => setReauthNeeded(false)}>
-                    {translate(language, "cancelBtn")}
-                  </button>
-                </div>
-              </div>
-            </form>
-          )}
-
-          {canIssueCommand && (
-            <form className="lg-card" onSubmit={submitRemoteCommand}>
-              <div className="lg-card-head">
-                <h3>{text(language, "发起签名受限控制指令（Ed25519）", "Dispatch Signed Constrained Command")}</h3>
-              </div>
-              <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
-                <div className="lg-filter-bar">
-                  <select className="lg-select" value={effectiveCmdNode} onChange={(e) => setCmdNodeId(e.target.value)}>
-                    {cmdNodes.map((n) => (
-                      <option key={n.node_id} value={n.node_id}>
-                        {n.node_name} {n.remote_control_enabled ? "✅ [已授权]" : "🔒 [仅本地监控]"}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    className="lg-select"
-                    value={cmdType}
-                    onChange={(e) => setCmdType(e.target.value as "temp_ban_ip" | "contain_ip" | "remediate_risk" | "unban_ip" | "run_checks" | "apply_policy")}
-                  >
-                    <option value="temp_ban_ip">{text(language, "临时封禁入站 IP (<=24h)", "Temp Ban IP")}</option>
-                    <option value="contain_ip">{text(language, "双向包围阻断 IP (INPUT+OUTPUT)", "Contain IP Bidirectionally")}</option>
-                    <option value="remediate_risk">{text(language, "一键安全加固修复（闭环白名单）", "Remediate Security Risk")}</option>
-                    <option value="unban_ip">{text(language, "解除临时封禁/包围", "Unban IP")}</option>
-                    <option value="run_checks">{text(language, "触发安全基线全面体检", "Run Checks")}</option>
-                    <option value="apply_policy">{text(language, "拉取同步已发布策略", "Sync Policy")}</option>
-                  </select>
-                  {(cmdType === "temp_ban_ip" || cmdType === "contain_ip" || cmdType === "unban_ip") && (
-                    <input
-                      className="lg-input mono"
-                      value={cmdIp}
-                      onChange={(e) => setCmdIp(e.target.value)}
-                      placeholder="198.51.100.25 / 100.64.0.99"
-                      required
-                    />
-                  )}
-                  {(cmdType === "temp_ban_ip" || cmdType === "contain_ip") && (
-                    <input
-                      className="lg-input"
-                      style={{ width: 130 }}
-                      type="number"
-                      min={60}
-                      max={86400}
-                      value={cmdTtl}
-                      onChange={(e) => setCmdTtl(e.target.value)}
-                      placeholder="TTL(60-86400s)"
-                    />
-                  )}
-                  {cmdType === "remediate_risk" && (
-                    <select className="lg-select" value={remedAction} onChange={(e) => setRemedAction(e.target.value)}>
-                      <option value="fix_ssh_key_permissions">{text(language, "收紧 SSH 目录与私钥权限 (700/600)", "Fix SSH Key Permissions")}</option>
-                      <option value="harden_ssh_root_login">{text(language, "按防失联规则收紧 Root SSH 登录", "Harden SSH Root Login")}</option>
-                      <option value="harden_ssh_password_auth">{text(language, "确认公钥存在后关闭密码登录", "Disable SSH Password Auth")}</option>
-                      <option value="isolate_mesh_ports">{text(language, "隔离 Tailscale/组网高危内网端口", "Isolate Mesh Lateral Ports")}</option>
-                      <option value="unisolate_mesh_ports">{text(language, "解除 Tailscale/组网端口隔离", "Remove Mesh Port Isolation")}</option>
-                    </select>
-                  )}
-                  <button
-                    className="lg-btn primary"
-                    type="submit"
-                    disabled={cmdBusy || !selectedTargetNode || !selectedTargetNode.remote_control_enabled}
-                  >
-                    {text(language, "签名下发指令", "Sign & Queue")}
-                  </button>
-                </div>
-                {selectedTargetNode && !selectedTargetNode.remote_control_enabled && (
-                  <small style={{ color: "var(--lg-warn)" }}>
-                    {text(
-                      language,
-                      `节点 ${selectedTargetNode.node_name} 未开启本地控制授权（AT-17）。请先在“集中策略”复制中心 Ed25519 公钥并在该节点执行 vps-sentinel control enable。`,
-                      `Node ${selectedTargetNode.node_name} has remote_control_enabled=false; enable explicitly via CLI first.`,
-                    )}
-                  </small>
-                )}
-              </div>
-            </form>
-          )}
-
-          <div className="lg-card">
-            <div className="lg-card-head">
-              <h3>{text(language, "最近 100 条远控队列与节点回执", "Command Queue & Execution Receipts")}</h3>
-            </div>
-            <div className="lg-table-wrap">
-              {commands.length === 0 ? (
-                <div className="lg-empty">{translate(language, "noData")}</div>
-              ) : (
-                <table className="lg-table">
-                  <thead>
-                    <tr>
-                      <th>{translate(language, "timestamp")}</th>
-                      <th>{text(language, "节点", "Node")}</th>
-                      <th>{text(language, "动作", "Action")}</th>
-                      <th>{text(language, "参数", "Args")}</th>
-                      <th>{text(language, "状态", "State")}</th>
-                      <th>{text(language, "执行回执与防火墙确认", "Receipt")}</th>
-                      <th>{text(language, "发起人", "By")}</th>
-                      <th>{translate(language, "actions")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {commands.map((c) => (
-                      <tr key={c.id}>
-                        <td className="mono">{formatTime(c.created_at, language)}</td>
-                        <td>{c.node_name || c.node_id}</td>
-                        <td className="mono">{c.command_type}</td>
-                        <td style={{ fontSize: 12.5 }}>{formatCommandSummary(c.command_type, c.args, language)}</td>
-                        <td>
-                          <span className={`lg-badge ${c.state === "succeeded" ? "ok" : c.state === "rejected" || c.state === "failed" ? "high" : "info"}`}>
-                            {friendlyStatusLabel("cmd", c.state, language)}
-                          </span>
-                        </td>
-                        <td style={{ fontSize: 12 }}>{c.detail || c.actual_firewall_state || "-"}</td>
-                        <td>{c.requested_by}</td>
-                        <td>
-                          {(c.state === "queued" || c.state === "delivered") && canIssueCommand && (
-                            <button className="lg-btn sm danger" type="button" onClick={() => void handleCancelCmd(c.id)}>
-                              {text(language, "取消", "Cancel")}
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-export function HostConsoleView({
-  language,
-  currentUser,
-  selectedNodeId,
-  refreshTick,
-  onSelectEvent,
-  onRefreshUser,
-}: {
-  language: Language;
-  currentUser?: AuthUser | null;
-  selectedNodeId: string;
-  refreshTick: number;
-  onSelectEvent: (target: { id: string; target_type: string }) => void;
-  onRefreshUser?: () => Promise<void> | void;
-}) {
-  const [section, setSection] = useState("ssh_firewall");
-  const [items, setItems] = useState<V2EventItem[]>([]);
-  const [total, setTotal] = useState(0);
-  const [offset, setOffset] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    setOffset(0);
-  }, [selectedNodeId]);
-
-  const sections = [
-    { id: "ssh_firewall", label: text(language, "安全防护中心 (SSH/防火墙/拦截/权限)", "Protection Center") },
-    { id: "live_network", label: text(language, "实时连接与端口", "Live Connections & Ports") },
-    { id: "ssh", label: text(language, "SSH 审计", "SSH Audit") },
-    { id: "accounts", label: text(language, "账号与权限", "Accounts") },
-    { id: "integrity", label: text(language, "文件完整性", "Integrity") },
-    { id: "persistence", label: text(language, "持久化项", "Persistence") },
-    { id: "processes", label: text(language, "进程安全", "Processes") },
-    { id: "network", label: text(language, "网络风险告警", "Network Alerts") },
-  ];
-
-  const load = useCallback(async () => {
-    if (section === "live_network" || section === "ssh_firewall") {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError("");
-    try {
-      const res = await fetchHostSummaryV2({
-        section,
-        node_id: selectedNodeId || undefined,
-        limit: 50,
-        offset,
-      });
-      setItems(res.items || []);
-      setTotal(res.total || 0);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [section, selectedNodeId, offset]);
-
-  useEffect(() => {
-    void load();
-  }, [load, refreshTick]);
-
-  return (
-    <div style={{ display: "grid", gap: 14 }}>
-      <div className="lg-tabs">
-        {sections.map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            className={`lg-tab-btn ${section === s.id ? "active" : ""}`}
-            onClick={() => {
-              setOffset(0);
-              setSection(s.id);
-            }}
-          >
-            {s.label}
-          </button>
-        ))}
-      </div>
-
-      {section === "ssh_firewall" ? (
+      {tab === "protection" && (
         <SshFirewallControlPanel
           language={language}
           selectedNodeId={selectedNodeId}
@@ -2615,7 +2222,201 @@ export function HostConsoleView({
           currentUser={currentUser}
           onRefreshUser={onRefreshUser}
         />
-      ) : section === "live_network" ? (
+      )}
+
+      {tab === "bans" && (
+        <>
+          <div className="lg-filter-bar" style={{ justifyContent: "space-between" }}>
+            <div className="lg-probe-pill-bar">
+              <button
+                type="button"
+                className={`lg-probe-pill ${banView === "bans" ? "active" : ""}`}
+                onClick={() => setBanView("bans")}
+              >
+                {text(language, "封禁记录", "IP Bans")}
+              </button>
+              <button
+                type="button"
+                className={`lg-probe-pill ${banView === "whitelist" ? "active" : ""}`}
+                onClick={() => setBanView("whitelist")}
+              >
+                {text(language, "免封白名单", "Whitelist")}
+              </button>
+            </div>
+            {banView === "bans" && (
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <select className="lg-select" value={banStatus} onChange={(e) => { setBanOffset(0); setBanStatus(e.target.value); }}>
+                  <option value="active">{text(language, "当前活跃", "Active")}</option>
+                  <option value="expired">{text(language, "已过期历史", "Expired")}</option>
+                  <option value="all">{text(language, "全部记录", "All")}</option>
+                </select>
+                <input
+                  className="lg-input"
+                  style={{ width: 220 }}
+                  value={banQuery}
+                  onChange={(e) => { setBanOffset(0); setBanQuery(e.target.value); }}
+                  placeholder={text(language, "搜索 IP / 规则 / 原因", "Filter IP, rule or reason")}
+                />
+              </div>
+            )}
+          </div>
+
+          {banView === "bans" ? (
+            <>
+              <StatePanel loading={!bans.length && loading} error={error} empty={!loading && !bans.length} language={language} />
+              {bans.length > 0 && (
+                <div className="lg-card">
+                  <div className="lg-card-body">
+                    <div className="lg-table-wrap">
+                      <table className="lg-table">
+                        <thead>
+                          <tr>
+                            <th>IP / CIDR</th>
+                            <th>{text(language, "服务器", "Server")}</th>
+                            <th>{translate(language, "rule_id")}</th>
+                            <th>{translate(language, "reason")}</th>
+                            <th>{text(language, "来源", "Origin")}</th>
+                            <th>{text(language, "防火墙", "Firewall")}</th>
+                            <th>{translate(language, "blocked_at")}</th>
+                            <th>{translate(language, "expires_at")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {bans.map((b) => (
+                            <tr key={b.id}>
+                              <td className="mono">{b.ip}</td>
+                              <td className="mono">{b.node_name || b.node_id}</td>
+                              <td className="mono">{b.rule_id}</td>
+                              <td>{b.reason}</td>
+                              <td>{b.origin === "remote" ? text(language, "中心下发", "Remote") : text(language, "本机自动", "Local")}</td>
+                              <td>
+                                <span className={`lg-badge ${b.expired ? "closed" : b.firewall_present === false ? "unknown" : "pass"}`}>
+                                  {b.expired
+                                    ? text(language, "已过期", "Expired")
+                                    : b.firewall_present === false
+                                      ? text(language, "待核验", "Unverified")
+                                      : b.backend}
+                                </span>
+                              </td>
+                              <td className="mono">{formatTime(b.blocked_at, language)}</td>
+                              <td className="mono">{b.expires_at ? formatTime(b.expires_at, language) : text(language, "永久", "Permanent")}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <small style={{ color: "var(--lg-muted)" }}>{banOffset + 1}-{banOffset + bans.length} / {bansTotal}</small>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button className="lg-btn sm" type="button" disabled={banOffset === 0} onClick={() => setBanOffset(Math.max(0, banOffset - 50))}>{translate(language, "prevPage")}</button>
+                        <button className="lg-btn sm" type="button" disabled={banOffset + 50 >= bansTotal} onClick={() => setBanOffset(banOffset + 50)}>{translate(language, "nextPage")}</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {conflictMsg && <div className="lg-notice warn">{conflictMsg}</div>}
+              {isAdmin && (
+                <form className="lg-filter-bar" onSubmit={submitWhitelist}>
+                  <input className="lg-input mono" value={cidr} onChange={(e) => setCidr(e.target.value)} placeholder={text(language, "输入免封 IP 或网段（如 203.0.113.10）", "IP or CIDR (e.g. 203.0.113.10)")} required />
+                  <select className="lg-select" value={wlScope} onChange={(e) => { setWlScope(e.target.value as "global" | "group" | "node"); setWlTarget(""); }}>
+                    <option value="global">{text(language, "全部服务器生效", "Global")}</option>
+                    <option value="group">{text(language, "按服务器分组", "Group")}</option>
+                    <option value="node">{text(language, "仅单台服务器", "Single Node")}</option>
+                  </select>
+                  {wlScope === "group" && (
+                    wlGroups.length > 0 ? (
+                      <select className="lg-select" value={wlTarget} onChange={(e) => setWlTarget(e.target.value)} required>
+                        <option value="">{text(language, "请选择目标分组", "Select group")}</option>
+                        {wlGroups.map((g) => (
+                          <option key={g.id} value={g.id}>{g.name} ({g.node_count})</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input className="lg-input mono" value={wlTarget} onChange={(e) => setWlTarget(e.target.value)} placeholder={text(language, "输入分组 ID", "Group ID")} required />
+                    )
+                  )}
+                  {wlScope === "node" && (
+                    cmdNodes.length > 0 ? (
+                      <select className="lg-select" value={wlTarget} onChange={(e) => setWlTarget(e.target.value)} required>
+                        <option value="">{text(language, "请选择目标服务器", "Select server")}</option>
+                        {cmdNodes.map((n) => (
+                          <option key={n.node_id} value={n.node_id}>{n.node_name}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input className="lg-input mono" value={wlTarget} onChange={(e) => setWlTarget(e.target.value)} placeholder={text(language, "输入服务器 node_id", "Node ID")} required />
+                    )
+                  )}
+                  <input className="lg-input" value={wlReason} onChange={(e) => setWlReason(e.target.value)} placeholder={text(language, "备注（如 公司固定出口 IP）", "Reason (e.g. Office IP)")} />
+                  <button className="lg-btn primary" type="submit" disabled={!cidr.trim() || (wlScope !== "global" && !wlTarget.trim())}>{text(language, "添加白名单", "Add")}</button>
+                </form>
+              )}
+              <StatePanel loading={!whitelist.length && loading} error={error} empty={!loading && !whitelist.length} language={language} />
+              {whitelist.length > 0 && (
+                <div className="lg-card">
+                  <div className="lg-card-body">
+                    <div className="lg-table-wrap">
+                      <table className="lg-table">
+                        <thead>
+                          <tr>
+                            <th>IP / CIDR</th>
+                            <th>{text(language, "作用范围", "Scope")}</th>
+                            <th>{translate(language, "reason")}</th>
+                            <th>{text(language, "创建人", "By")}</th>
+                            <th>{translate(language, "updated_at")}</th>
+                            {isAdmin && <th>{translate(language, "actions")}</th>}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {whitelist.map((w) => {
+                            const targetLabel = w.scope === "global"
+                              ? text(language, "全部服务器", "Global")
+                              : w.scope === "group"
+                                ? `${text(language, "分组", "Group")}: ${wlGroups.find((g) => g.id === w.target_id)?.name || w.target_id}`
+                                : `${text(language, "服务器", "Node")}: ${cmdNodes.find((n) => n.node_id === w.target_id)?.node_name || w.target_id}`;
+                            return (
+                              <tr key={w.id}>
+                                <td className="mono">{w.cidr}</td>
+                                <td>{targetLabel}</td>
+                                <td>{w.reason || "-"}</td>
+                                <td>{w.created_by}</td>
+                                <td className="mono">{formatTime(w.updated_at, language)}</td>
+                                {isAdmin && (
+                                  <td>
+                                    <button className="lg-btn danger sm" type="button" onClick={() => void handleDeleteWl(w.id)}>
+                                      <Trash2 size={13} /> {text(language, "移除", "Remove")}
+                                    </button>
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {tab === "checks" && (
+        <ChecksConsoleView
+          language={language}
+          currentUser={currentUser}
+          selectedNodeId={selectedNodeId}
+          refreshTick={refreshTick}
+          onRefreshUser={onRefreshUser}
+        />
+      )}
+
+      {tab === "network" && (
         <LiveNetworkPanel
           language={language}
           selectedNodeId={selectedNodeId}
@@ -2623,66 +2424,176 @@ export function HostConsoleView({
           currentUser={currentUser}
           onRefreshUser={onRefreshUser}
         />
-      ) : (
-        <>
-          <div className="lg-notice">
-            {section === "ssh" && text(language, "展示 SSH 认证趋势与 authorized_keys 公钥指纹漂移；严禁读取或上传用户私钥原文，普通成功登录不触发自动封禁。", "Displays SSH logins and key fingerprints; private keys are never collected.")}
-            {section === "accounts" && text(language, "监控 /etc/passwd、UID 0 与 sudoers 权限变化，不读取 /etc/shadow 口令摘要。", "Monitors account/UID 0/sudo drift without reading shadow hashes.")}
-            {section === "integrity" && text(language, "展示关键系统文件摘要、属主及权限漂移；严禁通过管理端直接读取或修改服务器任意文件内容。", "Shows file digest/permission drift only; arbitrary file editing is forbidden.")}
-            {section === "persistence" && text(language, "监控 cron、systemd、ld.so.preload 等持久化变更；基线刷新须在本机确认后执行。", "Monitors persistence units and cron entries; trusted baseline refresh stays local.")}
-            {section === "processes" && text(language, "结合 procfs、包归属与多重行为特征评分；单一高 CPU 不会被判定为挖矿。", "Uses multi-signal procfs behavioral scoring to reduce false positives.")}
-            {section === "network" && text(language, "对比新公网监听端口、归属进程与可信代理来源，无法解析客户端 IP 时不误封代理。", "Tracks new listeners and service ownership with trusted proxy isolation.")}
-          </div>
-
-          <StatePanel loading={!items.length && loading} error={error} empty={!loading && !items.length} language={language} />
-
-          {items.length > 0 && (
-        <div className="lg-card">
-          <div className="lg-card-body">
-            <div className="lg-table-wrap">
-              <table className="lg-table">
-                <thead>
-                  <tr>
-                    <th>{translate(language, "timestamp")}</th>
-                    <th>{text(language, "节点", "Node")}</th>
-                    <th>{translate(language, "severity")}</th>
-                    <th>{translate(language, "rule_id")}</th>
-                    <th>{text(language, "对象与摘要", "Subject")}</th>
-                    <th>{translate(language, "status")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((item) => (
-                    <tr
-                      className="clickable"
-                      key={item.id}
-                      onClick={() => onSelectEvent({ id: item.id, target_type: item.target_type })}
-                    >
-                      <td className="mono">{formatTime(item.timestamp, language)}</td>
-                      <td className="mono">{item.node_name}</td>
-                      <td><SeverityBadge severity={item.severity} language={language} /></td>
-                      <td className="mono">{item.rule_id}</td>
-                      <td>
-                        <div>{localizeRuleTitle(item.rule_id, item.title, language)}</div>
-                        <small className="mono" style={{ color: "var(--lg-muted)" }}>{localizeEventSubject(item.subject, language)}</small>
-                      </td>
-                      <td><EventStatusBadge status={item.status} language={language} /></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <small style={{ color: "var(--lg-muted)" }}>{offset + 1}-{offset + items.length} / {total}</small>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button className="lg-btn sm" type="button" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>{translate(language, "prevPage")}</button>
-                <button className="lg-btn sm" type="button" disabled={offset + 50 >= total} onClick={() => setOffset(offset + 50)}>{translate(language, "nextPage")}</button>
-              </div>
-            </div>
-          </div>
-        </div>
       )}
-        </>
+
+      {tab === "policy" && (
+        <div style={{ display: "grid", gap: 14 }}>
+          <PoliciesConsoleView language={language} currentUser={currentUser} refreshTick={refreshTick} />
+
+          {canViewCommands && (
+            <div className="lg-card">
+              <div className="lg-card-head">
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <h3>{text(language, "高级：手动签名远控队列", "Advanced: Signed Remote Command Queue")}</h3>
+                  <span className="lg-badge muted">Ed25519</span>
+                </div>
+                <button
+                  type="button"
+                  className="lg-btn sm"
+                  onClick={() => setShowRemoteQueue((v) => !v)}
+                >
+                  {showRemoteQueue ? text(language, "收起队列", "Collapse") : text(language, "展开查看/下发", "Expand")}
+                </button>
+              </div>
+              {showRemoteQueue && (
+                <div className="lg-card-body" style={{ display: "grid", gap: 12 }}>
+                  {cmdNotice && <div className="lg-notice success">{cmdNotice}</div>}
+                  <StatePanel loading={!commands.length && loading} error={error} empty={false} language={language} />
+
+                  {reauthNeeded && canIssueCommand && (
+                    <form className="lg-card" onSubmit={submitReauthAndRetry}>
+                      <div className="lg-card-head">
+                        <h3>{text(language, "敏感操作二次验证", "Security Re-authentication")}</h3>
+                      </div>
+                      <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
+                        <div className="lg-filter-bar">
+                          <input
+                            className="lg-input"
+                            type="password"
+                            autoComplete="current-password"
+                            value={reauthPassword}
+                            onChange={(e) => setReauthPassword(e.target.value)}
+                            placeholder={translate(language, "currentPasswordLabel")}
+                            required
+                          />
+                          {currentUser?.totp_enabled && (
+                            <input
+                              className="lg-input mono"
+                              value={reauthMfaCode}
+                              onChange={(e) => setReauthMfaCode(e.target.value)}
+                              placeholder={translate(language, "totpCodePlaceholder")}
+                              required
+                            />
+                          )}
+                          <button className="lg-btn primary" type="submit" disabled={reauthBusy}>
+                            {text(language, "验证并下发", "Verify & Dispatch")}
+                          </button>
+                          <button className="lg-btn" type="button" onClick={() => setReauthNeeded(false)}>
+                            {translate(language, "cancelBtn")}
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+                  )}
+
+                  {canIssueCommand && (
+                    <form className="lg-filter-bar" onSubmit={submitRemoteCommand}>
+                      <select className="lg-select" value={effectiveCmdNode} onChange={(e) => setCmdNodeId(e.target.value)}>
+                        {cmdNodes.map((n) => (
+                          <option key={n.node_id} value={n.node_id}>
+                            {n.node_name} {n.remote_control_enabled ? "✅" : "🔒"}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        className="lg-select"
+                        value={cmdType}
+                        onChange={(e) => setCmdType(e.target.value as "temp_ban_ip" | "contain_ip" | "remediate_risk" | "unban_ip" | "run_checks" | "apply_policy")}
+                      >
+                        <option value="temp_ban_ip">{text(language, "临时封禁 IP", "Temp Ban IP")}</option>
+                        <option value="contain_ip">{text(language, "双向阻断 IP", "Contain IP")}</option>
+                        <option value="remediate_risk">{text(language, "一键安全加固", "Remediate Risk")}</option>
+                        <option value="unban_ip">{text(language, "解除封禁", "Unban IP")}</option>
+                        <option value="run_checks">{text(language, "立即执行体检", "Run Checks")}</option>
+                        <option value="apply_policy">{text(language, "同步策略", "Sync Policy")}</option>
+                      </select>
+                      {(cmdType === "temp_ban_ip" || cmdType === "contain_ip" || cmdType === "unban_ip") && (
+                        <input
+                          className="lg-input mono"
+                          value={cmdIp}
+                          onChange={(e) => setCmdIp(e.target.value)}
+                          placeholder="198.51.100.25"
+                          required
+                        />
+                      )}
+                      {(cmdType === "temp_ban_ip" || cmdType === "contain_ip") && (
+                        <input
+                          className="lg-input"
+                          style={{ width: 110 }}
+                          type="number"
+                          min={60}
+                          max={86400}
+                          value={cmdTtl}
+                          onChange={(e) => setCmdTtl(e.target.value)}
+                          placeholder="900s"
+                        />
+                      )}
+                      {cmdType === "remediate_risk" && (
+                        <select className="lg-select" value={remedAction} onChange={(e) => setRemedAction(e.target.value)}>
+                          <option value="fix_ssh_key_permissions">{text(language, "收紧 SSH 目录权限", "Fix SSH Permissions")}</option>
+                          <option value="harden_ssh_root_login">{text(language, "收紧 Root SSH 登录", "Harden Root Login")}</option>
+                          <option value="harden_ssh_password_auth">{text(language, "关闭 SSH 密码登录", "Disable Password Auth")}</option>
+                          <option value="isolate_mesh_ports">{text(language, "隔离组网高危端口", "Isolate Mesh Ports")}</option>
+                          <option value="unisolate_mesh_ports">{text(language, "解除组网端口隔离", "Unisolate Mesh Ports")}</option>
+                        </select>
+                      )}
+                      <button
+                        className="lg-btn primary"
+                        type="submit"
+                        disabled={cmdBusy || !selectedTargetNode || !selectedTargetNode.remote_control_enabled}
+                      >
+                        {text(language, "下发指令", "Queue")}
+                      </button>
+                    </form>
+                  )}
+
+                  <div className="lg-table-wrap">
+                    {commands.length === 0 ? (
+                      <div className="lg-empty">{translate(language, "noData")}</div>
+                    ) : (
+                      <table className="lg-table">
+                        <thead>
+                          <tr>
+                            <th>{translate(language, "timestamp")}</th>
+                            <th>{text(language, "服务器", "Server")}</th>
+                            <th>{text(language, "动作", "Action")}</th>
+                            <th>{text(language, "摘要", "Summary")}</th>
+                            <th>{text(language, "状态", "State")}</th>
+                            <th>{text(language, "回执", "Receipt")}</th>
+                            <th>{translate(language, "actions")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {commands.map((c) => (
+                            <tr key={c.id}>
+                              <td className="mono">{formatTime(c.created_at, language)}</td>
+                              <td>{c.node_name || c.node_id}</td>
+                              <td className="mono">{c.command_type}</td>
+                              <td style={{ fontSize: 12.5 }}>{formatCommandSummary(c.command_type, c.args, language)}</td>
+                              <td>
+                                <span className={`lg-badge ${c.state === "succeeded" ? "ok" : c.state === "rejected" || c.state === "failed" ? "high" : "info"}`}>
+                                  {friendlyStatusLabel("cmd", c.state, language)}
+                                </span>
+                              </td>
+                              <td style={{ fontSize: 12 }}>{c.detail || c.actual_firewall_state || "-"}</td>
+                              <td>
+                                {(c.state === "queued" || c.state === "delivered") && canIssueCommand && (
+                                  <button className="lg-btn sm danger" type="button" onClick={() => void handleCancelCmd(c.id)}>
+                                    {text(language, "取消", "Cancel")}
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
@@ -2773,16 +2684,25 @@ export function ChecksConsoleView({
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
-      <div className="lg-notice" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-        <span>
-          {text(
-            language,
-            "覆盖主机、Tailscale 防连锁、防失联、Docker 容器、SSH 审计与虚拟化快照共 24 项安全体检（SCA-001 至 SCA-024）。失败项支持闭环安全加固或复制本机一键修复命令。",
-            "24 baseline security checks (SCA-001..024) including Docker, credential metadata, mesh isolation, SSH audit, and anti-lockout verification.",
-          )}
-        </span>
+      <div className="lg-filter-bar" style={{ justifyContent: "space-between" }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <select className="lg-select" value={statusFilter} onChange={(e) => { setOffset(0); setStatusFilter(e.target.value); }}>
+            <option value="all">{text(language, "全部结果", "All Statuses")}</option>
+            <option value="fail">{text(language, "仅看失败项", "Fail Only")}</option>
+            <option value="unknown">{text(language, "未知", "Unknown")}</option>
+            <option value="pass">{text(language, "已通过", "Pass")}</option>
+            <option value="not_applicable">{text(language, "不适用", "Not Applicable")}</option>
+          </select>
+          <select className="lg-select" value={sevFilter} onChange={(e) => { setOffset(0); setSevFilter(e.target.value); }}>
+            <option value="all">{text(language, "全部风险", "All Severities")}</option>
+            <option value="critical">{text(language, "严重", "Critical")}</option>
+            <option value="high">{text(language, "高危", "High")}</option>
+            <option value="medium">{text(language, "中危", "Medium")}</option>
+            <option value="low">{text(language, "低危", "Low")}</option>
+          </select>
+        </div>
         <button className="lg-btn sm primary" type="button" onClick={() => setShowReport(true)}>
-          <FileText size={13} /> {text(language, "生成完整体检报告", "Open Full Report")}
+          <FileText size={13} /> {text(language, "生成完整体检报告", "Full Report")}
         </button>
       </div>
       {showReport && (
@@ -2801,45 +2721,30 @@ export function ChecksConsoleView({
         <>
           <section className="lg-kpi-grid">
             <div className="lg-kpi-card">
-              <span className="lg-kpi-label">{text(language, "加权通过率", "Weighted Pass Rate")}</span>
+              <span className="lg-kpi-label">{text(language, "综合体检评分", "Security Score")}</span>
               <strong className="lg-kpi-value">{data.summary.score !== null ? `${data.summary.score}%` : "-"}</strong>
-              <span className="lg-kpi-sub">{text(language, "权重：严重5/高危3/中危2/低危1", "Weights: Crit 5/High 3/Med 2/Low 1")}</span>
+              <span className="lg-kpi-sub">{text(language, "按严重程度加权计算", "Severity-weighted pass rate")}</span>
             </div>
             <div className="lg-kpi-card">
-              <span className="lg-kpi-label">{text(language, "检查覆盖率", "Check Coverage")}</span>
+              <span className="lg-kpi-label">{text(language, "检查覆盖率", "Coverage")}</span>
               <strong className="lg-kpi-value">
                 {data.summary.coverage_percent !== null ? `${data.summary.coverage_percent}%` : "-"}
               </strong>
-              <span className="lg-kpi-sub">{data.summary.determined} / {data.summary.applicable} {text(language, "已判定/适用", "determined / applicable")}</span>
+              <span className="lg-kpi-sub">{data.summary.determined} / {data.summary.applicable} {text(language, "项已完成", "checked")}</span>
             </div>
             <div className="lg-kpi-card">
-              <span className="lg-kpi-label">{text(language, "不合规失败项", "Failed Checks")}</span>
-              <strong className="lg-kpi-value">{data.summary.counts.fail || 0}</strong>
-              <span className="lg-kpi-sub">{text(language, "高危失败项强制置顶", "Critical/high failures pinned on top")}</span>
+              <span className="lg-kpi-label">{text(language, "待加固失败项", "Failed Checks")}</span>
+              <strong className="lg-kpi-value" style={{ color: (data.summary.counts.fail || 0) > 0 ? "var(--lg-danger)" : "var(--lg-ok)" }}>
+                {data.summary.counts.fail || 0}
+              </strong>
+              <span className="lg-kpi-sub">{text(language, "点击行展开一键修复", "Expand any row to fix")}</span>
             </div>
             <div className="lg-kpi-card">
               <span className="lg-kpi-label">{text(language, "未知 / 不适用", "Unknown / N/A")}</span>
               <strong className="lg-kpi-value">{(data.summary.counts.unknown || 0)} / {(data.summary.counts.not_applicable || 0)}</strong>
-              <span className="lg-kpi-sub">{text(language, "不隐藏盲区", "Blind spots remain explicit")}</span>
+              <span className="lg-kpi-sub">{text(language, "显式标记盲区", "Explicit visibility")}</span>
             </div>
           </section>
-
-          <div className="lg-filter-bar">
-            <select className="lg-select" value={statusFilter} onChange={(e) => { setOffset(0); setStatusFilter(e.target.value); }}>
-              <option value="all">{text(language, "全部结果", "All Statuses")}</option>
-              <option value="fail">{text(language, "失败", "Fail")}</option>
-              <option value="unknown">{text(language, "未知", "Unknown")}</option>
-              <option value="pass">{text(language, "通过", "Pass")}</option>
-              <option value="not_applicable">{text(language, "不适用", "Not Applicable")}</option>
-            </select>
-            <select className="lg-select" value={sevFilter} onChange={(e) => { setOffset(0); setSevFilter(e.target.value); }}>
-              <option value="all">{text(language, "全部风险", "All Severities")}</option>
-              <option value="critical">{text(language, "严重", "Critical")}</option>
-              <option value="high">{text(language, "高危", "High")}</option>
-              <option value="medium">{text(language, "中危", "Medium")}</option>
-              <option value="low">{text(language, "低危", "Low")}</option>
-            </select>
-          </div>
 
           {(data.items.length || offset > 0) ? (
             <div className="lg-card">
@@ -3074,33 +2979,25 @@ export function PoliciesConsoleView({
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
-      <div className="lg-notice">
-        <div>
-          <strong>{text(language, "四层白名单策略合并模型", "Four-Layer Whitelisted Policy Engine")}:</strong>{" "}
-          {text(
-            language,
-            "全局默认 -> 分组覆盖 -> 节点覆盖 -> 本地不可覆盖安全下限（禁止任意 TOML/Shell 透传）。无远控节点支持导出校验配置并由本地 CLI 应用。",
-            "Global -> Group -> Node -> Local Safety Floor. Non-remote-control nodes export verified configs cleanly.",
-          )}
-        </div>
-        {pubKeyHex && (
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
-            <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
-              {text(language, "中心 Ed25519 验签公钥（仅开启受限远程控制时才需要）：", "Control Ed25519 PubKey (optional, only for local control opt-in): ")}
-              {pubKeyHex}
+      {pubKeyHex && (
+        <div className="lg-filter-bar" style={{ justifyContent: "space-between" }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 12, color: "var(--lg-muted)", marginBottom: 2 }}>
+              {text(language, "中心 Ed25519 验签公钥（用于节点开启远程控制授权）", "Control Ed25519 Public Key")}
             </div>
-            <button
-              className="lg-btn sm"
-              type="button"
-              onClick={() => void copyTextToClipboard(pubKeyHex).then((ok) => { if (ok) setNotice(text(language, "已复制中心 Ed25519 公钥", "Copied Ed25519 public key")); })}
-            >
-              <Copy size={12} /> {text(language, "复制公钥", "Copy Key")}
-            </button>
+            <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{pubKeyHex}</div>
           </div>
-        )}
-      </div>
+          <button
+            className="lg-btn sm"
+            type="button"
+            onClick={() => void copyTextToClipboard(pubKeyHex).then((ok) => { if (ok) setNotice(text(language, "已复制中心 Ed25519 公钥", "Copied Ed25519 public key")); })}
+          >
+            <Copy size={12} /> {text(language, "复制公钥", "Copy Key")}
+          </button>
+        </div>
+      )}
 
-      {notice && <div className="lg-notice">{notice}</div>}
+      {notice && <div className="lg-notice success">{notice}</div>}
       <StatePanel loading={!versions.length && loading} error={error} empty={false} language={language} />
 
       {isAdmin && (
@@ -3466,12 +3363,14 @@ export function NotificationsConsoleView({
   return (
     <div style={{ display: "grid", gap: 14 }}>
       <div className="lg-filter-bar" style={{ justifyContent: "space-between" }}>
-        <div style={{ display: "flex", gap: 6 }}>
-          <button className={`lg-btn sm ${tab === "channels" ? "primary" : ""}`} type="button" onClick={() => setTab("channels")}>
-            {text(language, "通知渠道与脱敏配置", "Channels")} ({channels.length})
+        <div className="lg-probe-pill-bar">
+          <button className={`lg-probe-pill ${tab === "channels" ? "active" : ""}`} type="button" onClick={() => setTab("channels")}>
+            <span>{text(language, "通知渠道", "Channels")}</span>
+            <span className="lg-probe-pill-count">{channels.length}</span>
           </button>
-          <button className={`lg-btn sm ${tab === "jobs" ? "primary" : ""}`} type="button" onClick={() => setTab("jobs")}>
-            {text(language, "投递队列与历史", "Delivery History")} ({jobs.length})
+          <button className={`lg-probe-pill ${tab === "jobs" ? "active" : ""}`} type="button" onClick={() => setTab("jobs")}>
+            <span>{text(language, "投递记录", "Delivery History")}</span>
+            <span className="lg-probe-pill-count">{jobs.length}</span>
           </button>
         </div>
         <button className="lg-btn sm" type="button" onClick={() => void load()}>
@@ -3690,6 +3589,8 @@ export function SettingsConsoleView({
   language,
   currentUser,
   initialTab = "general",
+  onTabChange,
+  refreshTick = 0,
   displayTimezone = "Asia/Shanghai",
   onTimezoneChanged,
   onOpenSecurityModal,
@@ -3697,14 +3598,16 @@ export function SettingsConsoleView({
 }: {
   language: Language;
   currentUser: AuthUser | null;
-  initialTab?: "general" | "models" | "account" | "audit" | "health";
+  initialTab?: V2SettingsTab;
+  onTabChange?: (next: V2SettingsTab) => void;
+  refreshTick?: number;
   displayTimezone?: string;
   onTimezoneChanged?: (tz: string) => void;
   onOpenSecurityModal: () => void;
   onOpenAdminModal: () => void;
 }) {
   const isAdmin = currentUser?.role === "admin";
-  const [tab, setTab] = useState<"general" | "models" | "account" | "audit" | "health">(initialTab);
+  const [tab, setTab] = useState<V2SettingsTab>(initialTab);
   const [systemSettings, setSystemSettings] = useState<V2SystemSettings | null>(null);
   const [tzInput, setTzInput] = useState(displayTimezone);
   const [customTzMode, setCustomTzMode] = useState(false);
@@ -3720,6 +3623,11 @@ export function SettingsConsoleView({
   const [health, setHealth] = useState<V2SystemHealth | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+
+  const switchTab = (next: V2SettingsTab) => {
+    setTab(next);
+    onTabChange?.(next);
+  };
 
   useEffect(() => {
     if (initialTab && (isAdmin || initialTab === "general" || initialTab === "account")) {
@@ -3744,9 +3652,26 @@ export function SettingsConsoleView({
     }
   }, []);
 
+  const loadHealth = useCallback(async () => {
+    if (!isAdmin) return;
+    setLoading(true);
+    setError("");
+    try {
+      const res = await fetchSystemHealthV2();
+      setHealth(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [isAdmin]);
+
   useEffect(() => {
-    if (tab === "general") void loadSystemSettings();
-  }, [tab, loadSystemSettings]);
+    if (tab === "general") {
+      void loadSystemSettings();
+      if (isAdmin) void loadHealth();
+    }
+  }, [tab, isAdmin, loadSystemSettings, loadHealth, refreshTick]);
 
   async function saveTimezone(nextTimezone: string) {
     setSavingTz(true);
@@ -3762,7 +3687,7 @@ export function SettingsConsoleView({
       setTzNotice(
         text(
           language,
-          `系统显示时区已更新为 ${res.display_timezone}，全站时间与趋势统计已同步刷新。`,
+          `系统显示时区已更新为 ${res.display_timezone}，全站时间已同步刷新。`,
           `Display timezone saved as ${res.display_timezone}.`,
         ),
       );
@@ -3788,24 +3713,9 @@ export function SettingsConsoleView({
     }
   }, [isAdmin, auditOffset, actionFilter]);
 
-  const loadHealth = useCallback(async () => {
-    if (!isAdmin) return;
-    setLoading(true);
-    setError("");
-    try {
-      const res = await fetchSystemHealthV2();
-      setHealth(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [isAdmin]);
-
   useEffect(() => {
     if (tab === "audit") void loadAudit();
-    if (tab === "health") void loadHealth();
-  }, [tab, loadAudit, loadHealth]);
+  }, [tab, loadAudit, refreshTick]);
 
   const activeOptions = systemSettings?.timezone_options || [
     {
@@ -3819,61 +3729,48 @@ export function SettingsConsoleView({
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
-      <div className="lg-tabs">
-        <button className={`lg-tab-btn ${tab === "general" ? "active" : ""}`} type="button" onClick={() => setTab("general")}>
-          {text(language, "基础参数与时区", "General & Timezone")}
+      <div className="lg-tabs" role="tablist">
+        <button className={`lg-tab-btn ${tab === "general" ? "active" : ""}`} type="button" onClick={() => switchTab("general")}>
+          <Clock size={14} /> {text(language, "基础与健康", "General & Health")}
         </button>
         {isAdmin && (
-          <button className={`lg-tab-btn ${tab === "models" ? "active" : ""}`} type="button" onClick={() => setTab("models")}>
-            {text(language, "大模型接入", "AI Models")}
+          <button className={`lg-tab-btn ${tab === "notifications" ? "active" : ""}`} type="button" onClick={() => switchTab("notifications")}>
+            <BellRing size={14} /> {text(language, "通知推送", "Notifications")}
           </button>
         )}
-        <button className={`lg-tab-btn ${tab === "account" ? "active" : ""}`} type="button" onClick={() => setTab("account")}>
-          {text(language, "账户与权限", "Account & Users")}
+        {isAdmin && (
+          <button className={`lg-tab-btn ${tab === "models" ? "active" : ""}`} type="button" onClick={() => switchTab("models")}>
+            <Bot size={14} /> {text(language, "AI 大模型", "AI Models")}
+          </button>
+        )}
+        <button className={`lg-tab-btn ${tab === "account" ? "active" : ""}`} type="button" onClick={() => switchTab("account")}>
+          <Users size={14} /> {text(language, "账号与权限", "Account & Users")}
         </button>
         {isAdmin && (
-          <>
-            <button className={`lg-tab-btn ${tab === "audit" ? "active" : ""}`} type="button" onClick={() => setTab("audit")}>
-              {text(language, "操作审计", "Audit Log")}
-            </button>
-            <button className={`lg-tab-btn ${tab === "health" ? "active" : ""}`} type="button" onClick={() => setTab("health")}>
-              {text(language, "系统健康", "System Health")}
-            </button>
-          </>
+          <button className={`lg-tab-btn ${tab === "audit" ? "active" : ""}`} type="button" onClick={() => switchTab("audit")}>
+            <FileText size={14} /> {text(language, "操作审计", "Audit Log")}
+          </button>
         )}
       </div>
 
       {tab === "general" && (
-        <div className="lg-card">
-          <div className="lg-card-head">
-            <h3>{text(language, "时间与显示时区参数", "Time & Display Timezone")}</h3>
-            <span className="lg-badge low mono">{systemSettings?.display_timezone || displayTimezone}</span>
-          </div>
-          <div className="lg-card-body" style={{ display: "grid", gap: 14 }}>
-            <div className="lg-notice">
-              {text(
-                language,
-                `当前预览时间（按所选时区实时渲染）：`,
-                `Live preview in selected timezone: `,
-              )}
-              <strong className="mono">{formatClockNow(nowTick, language, tzInput)}</strong>
-              {" · "}
-              <small style={{ color: "var(--lg-muted)" }}>
-                {text(
-                  language,
-                  `默认出厂参数：${systemSettings?.default_timezone || "Asia/Shanghai"}（中国标准时间），可随时在此调整为其他时区或自定义偏移。`,
-                  `Default parameter: ${systemSettings?.default_timezone || "Asia/Shanghai"}.`,
-                )}
-              </small>
+        <div style={{ display: "grid", gap: 14 }}>
+          <div className="lg-card">
+            <div className="lg-card-head">
+              <h3>{text(language, "显示时区", "Display Timezone")}</h3>
+              <span className="lg-badge low mono">{systemSettings?.display_timezone || displayTimezone}</span>
             </div>
+            <div className="lg-card-body" style={{ display: "grid", gap: 12 }}>
+              <div style={{ fontSize: 13, color: "var(--lg-muted)" }}>
+                {text(language, "当前实时时间：", "Live preview: ")}
+                <strong className="mono" style={{ color: "var(--lg-text)" }}>{formatClockNow(nowTick, language, tzInput)}</strong>
+              </div>
 
-            {tzError && <div className="lg-notice danger">{tzError}</div>}
-            {tzNotice && <div className="lg-notice success">{tzNotice}</div>}
+              {tzError && <div className="lg-notice danger">{tzError}</div>}
+              {tzNotice && <div className="lg-notice success">{tzNotice}</div>}
 
-            {isAdmin ? (
-              <div style={{ display: "grid", gap: 12, maxWidth: 640 }}>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  <span>{text(language, "选择控制台统一显示与统计时区", "Panel Display & Trend Bucket Timezone")}</span>
+              {isAdmin ? (
+                <div style={{ display: "grid", gap: 10, maxWidth: 560 }}>
                   <select
                     className="lg-select"
                     value={customTzMode ? "__custom__" : tzInput}
@@ -3893,53 +3790,98 @@ export function SettingsConsoleView({
                       </option>
                     ))}
                     <option value="__custom__">
-                      {text(language, "自定义 IANA 时区或固定偏移 (如 Asia/Chongqing / UTC+08:00)", "Custom IANA Zone or UTC Offset")}
+                      {text(language, "自定义 IANA 时区或固定偏移", "Custom IANA Zone or UTC Offset")}
                     </option>
                   </select>
-                </label>
 
-                {customTzMode && (
-                  <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                    <span>{text(language, "自定义时区参数", "Custom Timezone Value")}</span>
+                  {customTzMode && (
                     <input
                       className="lg-input mono"
                       value={tzInput}
                       onChange={(e) => setTzInput(e.target.value)}
-                      placeholder="Asia/Shanghai 或 UTC+08:00"
+                      placeholder="Asia/Shanghai / UTC+08:00"
                     />
-                  </label>
-                )}
+                  )}
 
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    className="lg-btn primary"
-                    type="button"
-                    disabled={savingTz || !tzInput.trim()}
-                    onClick={() => void saveTimezone(tzInput)}
-                  >
-                    <Check size={14} /> {savingTz ? text(language, "保存中...", "Saving...") : text(language, "保存时区参数", "Save Timezone")}
-                  </button>
-                  <button
-                    className="lg-btn"
-                    type="button"
-                    disabled={savingTz}
-                    onClick={() => void saveTimezone(systemSettings?.default_timezone || "Asia/Shanghai")}
-                  >
-                    {text(language, "恢复默认中国时区 (Asia/Shanghai)", "Reset to Asia/Shanghai")}
-                  </button>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      className="lg-btn primary"
+                      type="button"
+                      disabled={savingTz || !tzInput.trim()}
+                      onClick={() => void saveTimezone(tzInput)}
+                    >
+                      <Check size={14} /> {savingTz ? text(language, "保存中...", "Saving...") : text(language, "保存时区", "Save")}
+                    </button>
+                    <button
+                      className="lg-btn"
+                      type="button"
+                      disabled={savingTz}
+                      onClick={() => void saveTimezone(systemSettings?.default_timezone || "Asia/Shanghai")}
+                    >
+                      {text(language, "恢复中国标准时间", "Reset to Asia/Shanghai")}
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                <div style={{ fontSize: 13, color: "var(--lg-muted)" }}>
+                  {text(language, `当前时区：${systemSettings?.display_timezone || displayTimezone}`, `Timezone: ${systemSettings?.display_timezone || displayTimezone}`)}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {isAdmin && (
+            <div className="lg-card">
+              <div className="lg-card-head">
+                <h3>{text(language, "控制中心运行健康", "Center Health & Storage")}</h3>
+                <button className="lg-btn sm" type="button" onClick={() => void loadHealth()}>
+                  <RefreshCw size={13} /> {translate(language, "refresh")}
+                </button>
               </div>
-            ) : (
-              <div style={{ fontSize: 13, color: "var(--lg-muted)" }}>
-                {text(
-                  language,
-                  `当前控制台统一使用参数时区「${systemSettings?.display_timezone || displayTimezone}」显示全部事件与统计时间（仅管理员可更改系统参数）。`,
-                  `All timestamps follow panel timezone "${systemSettings?.display_timezone || displayTimezone}" (Admin required to change).`,
+              <div className="lg-card-body">
+                <StatePanel loading={!health && loading} error={error} language={language} />
+                {health && (
+                  <>
+                    <section className="lg-kpi-grid">
+                      <div className="lg-kpi-card">
+                        <span className="lg-kpi-label">{text(language, "数据库状态", "Storage")}</span>
+                        <strong className="lg-kpi-value">{health.status.toUpperCase()}</strong>
+                        <span className="lg-kpi-sub">DB {bytes(health.database.db_bytes)} + WAL {bytes(health.database.wal_bytes)}</span>
+                      </div>
+                      <div className="lg-kpi-card">
+                        <span className="lg-kpi-label">{text(language, "容量上限", "Capacity")}</span>
+                        <strong className="lg-kpi-value">512 MiB / 1 GiB</strong>
+                        <span className="lg-kpi-sub">{text(language, "软上限 / 硬上限", "Soft / Hard cap")}</span>
+                      </div>
+                      <div className="lg-kpi-card">
+                        <span className="lg-kpi-label">{text(language, "节点连通", "Nodes")}</span>
+                        <strong className="lg-kpi-value">{health.nodes.online} / {health.nodes.total}</strong>
+                        <span className="lg-kpi-sub">Stale {health.nodes.stale} · Offline {health.nodes.offline}</span>
+                      </div>
+                      <div className="lg-kpi-card">
+                        <span className="lg-kpi-label">{text(language, "最大时钟偏差", "Clock Skew")}</span>
+                        <strong className="lg-kpi-value">{health.nodes.max_clock_skew_seconds}s</strong>
+                        <span className="lg-kpi-sub">HTTPS: {health.security.https_required ? "Enforced" : "Allow HTTP"}</span>
+                      </div>
+                    </section>
+                    <div className="lg-kpi-grid">
+                      {Object.entries(health.counts || {}).map(([key, count]) => (
+                        <div className="lg-kpi-card" key={key}>
+                          <span className="lg-kpi-label">{healthCountLabel(key, language)}</span>
+                          <strong className="lg-kpi-value">{number(count)}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  </>
                 )}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
+      )}
+
+      {tab === "notifications" && isAdmin && (
+        <NotificationsConsoleView language={language} currentUser={currentUser} refreshTick={refreshTick} />
       )}
 
       {tab === "models" && isAdmin && <AiModelSettingsPanel language={language} />}
@@ -3966,7 +3908,7 @@ export function SettingsConsoleView({
                   <div><strong>{text(language, "节点权限：", "Node Scope: ")}</strong>{currentUser.all_nodes ? translate(language, "scopeAllNodes") : currentUser.node_ids.join(", ") || "-"}</div>
                   <div>
                     <button className="lg-btn primary" type="button" onClick={onOpenSecurityModal}>
-                      <ShieldCheck size={14} /> {text(language, "打开密码、TOTP 与会话管理", "Manage Password, TOTP & Sessions")}
+                      <ShieldCheck size={14} /> {text(language, "密码、TOTP 与会话管理", "Manage Password, TOTP & Sessions")}
                     </button>
                   </div>
                 </>
@@ -3983,13 +3925,13 @@ export function SettingsConsoleView({
                 <p style={{ margin: 0, color: "var(--lg-muted)" }}>
                   {text(
                     language,
-                    "创建、启用/禁用运维或只读账号，分配限定节点访问作用域与导出授权。",
-                    "Manage admin/operator/viewer users, scoped node access and export permissions.",
+                    "创建或启停运维/只读账号，分配可访问服务器范围与导出权限。",
+                    "Manage admin/operator/viewer accounts and node access scopes.",
                   )}
                 </p>
                 <div>
                   <button className="lg-btn" type="button" onClick={onOpenAdminModal}>
-                    {text(language, "打开用户与节点作用域管理器", "Open User & Scope Manager")}
+                    {text(language, "管理用户与权限", "Manage Users & Scopes")}
                   </button>
                 </div>
               </div>
@@ -4061,54 +4003,6 @@ export function SettingsConsoleView({
                     <button className="lg-btn sm" type="button" disabled={auditOffset === 0} onClick={() => setAuditOffset(Math.max(0, auditOffset - 50))}>{translate(language, "prevPage")}</button>
                     <button className="lg-btn sm" type="button" disabled={auditOffset + 50 >= auditTotal} onClick={() => setAuditOffset(auditOffset + 50)}>{translate(language, "nextPage")}</button>
                   </div>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
-      {tab === "health" && isAdmin && (
-        <div className="lg-card">
-          <div className="lg-card-head">
-            <h3>{text(language, "中心运行与容量健康", "Center Health & Capacity")}</h3>
-            <button className="lg-btn sm" type="button" onClick={() => void loadHealth()}>
-              <RefreshCw size={13} /> {translate(language, "refresh")}
-            </button>
-          </div>
-          <div className="lg-card-body">
-            <StatePanel loading={!health && loading} error={error} language={language} />
-            {health && (
-              <>
-                <section className="lg-kpi-grid">
-                  <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "数据库容量状态", "Storage Status")}</span>
-                    <strong className="lg-kpi-value">{health.status.toUpperCase()}</strong>
-                    <span className="lg-kpi-sub">DB {bytes(health.database.db_bytes)} + WAL {bytes(health.database.wal_bytes)}</span>
-                  </div>
-                  <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "预算阈值", "Storage Caps")}</span>
-                    <strong className="lg-kpi-value">512 MiB / 1 GiB</strong>
-                    <span className="lg-kpi-sub">{text(language, "软上限 / 目录硬上限", "Soft / Hard cap")}</span>
-                  </div>
-                  <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "在线节点分布", "Node Connectivity")}</span>
-                    <strong className="lg-kpi-value">{health.nodes.online} / {health.nodes.total}</strong>
-                    <span className="lg-kpi-sub">Stale {health.nodes.stale} · Offline {health.nodes.offline}</span>
-                  </div>
-                  <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "最大节点时钟偏差", "Max Clock Skew")}</span>
-                    <strong className="lg-kpi-value">{health.nodes.max_clock_skew_seconds}s</strong>
-                    <span className="lg-kpi-sub">HTTPS: {health.security.https_required ? "Enforced" : "Allow HTTP"}</span>
-                  </div>
-                </section>
-                <div className="lg-kpi-grid">
-                  {Object.entries(health.counts || {}).map(([key, count]) => (
-                    <div className="lg-kpi-card" key={key}>
-                      <span className="lg-kpi-label">{healthCountLabel(key, language)}</span>
-                      <strong className="lg-kpi-value">{number(count)}</strong>
-                    </div>
-                  ))}
                 </div>
               </>
             )}

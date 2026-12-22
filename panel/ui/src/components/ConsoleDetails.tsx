@@ -6,12 +6,14 @@ import {
   ArrowLeft,
   ArrowUpCircle,
   Bot,
+  CheckSquare,
   Cpu,
   Database,
   HardDrive,
   Info,
   Lock,
   MemoryStick,
+  Network,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -32,6 +34,7 @@ import {
 } from "@/components/ConsoleCommon";
 import { NodeProcessesPanel } from "@/components/NodeProcessesPanel";
 import { LiveNetworkPanel, RecommendedActionsCard } from "@/components/SecurityActions";
+import { SshFirewallControlPanel } from "@/components/SshFirewallControlPanel";
 import {
   analyzeEventAiV2,
   fetchAiAnalysesV2,
@@ -743,17 +746,13 @@ export function EventDetailDrawer({
 
 type NodeTabId =
   | "summary"
-  | "live_network"
-  | "ssh"
-  | "accounts"
-  | "files"
-  | "persistence"
   | "processes"
-  | "network"
-  | "bans"
-  | "checks"
-  | "policy"
-  | "logs";
+  | "network_defense"
+  | "events"
+  | "checks_policy";
+
+type NodeEventCat = "all" | "ssh" | "accounts" | "files" | "persistence" | "network";
+type NodeNetSubTab = "connections" | "controls" | "bans";
 
 export function NodeDetailPanel({
   nodeId,
@@ -775,6 +774,8 @@ export function NodeDetailPanel({
   onUpdated: () => void | Promise<void>;
 }) {
   const [tab, setTab] = useState<NodeTabId>("summary");
+  const [eventCat, setEventCat] = useState<NodeEventCat>("all");
+  const [netSubTab, setNetSubTab] = useState<NodeNetSubTab>("connections");
   const [detail, setDetail] = useState<V2NodeDetail | null>(null);
   const [procSnap, setProcSnap] = useState<V2NodeProcessesResponse | null>(null);
   const [probingLive, setProbingLive] = useState(false);
@@ -933,19 +934,20 @@ export function NodeDetailPanel({
   }
 
   const procCount = procSnap?.summary?.total_count ?? procSnap?.items?.length ?? 0;
-  const tabs: Array<{ id: NodeTabId; label: string }> = [
-    { id: "summary", label: text(language, "总览与资源", "Overview & Resources") },
-    { id: "processes", label: procCount > 0 ? text(language, `进程 (${procCount})`, `Processes (${procCount})`) : text(language, "进程", "Processes") },
-    { id: "live_network", label: text(language, "实时连接", "Live Network") },
-    { id: "ssh", label: "SSH" },
-    { id: "accounts", label: text(language, "账号", "Accounts") },
-    { id: "files", label: text(language, "文件", "Files") },
-    { id: "persistence", label: text(language, "持久化", "Persistence") },
-    { id: "network", label: text(language, "网络", "Network") },
-    { id: "bans", label: text(language, "封禁", "Bans") },
-    { id: "checks", label: text(language, "安全检查", "Checks") },
-    { id: "policy", label: text(language, "策略", "Policy") },
-    { id: "logs", label: text(language, "日志摘要", "Logs Summary") },
+  const totalNodeEvents = detail
+    ? detail.ssh_events.length +
+      detail.account_events.length +
+      detail.integrity_events.length +
+      detail.persistence_events.length +
+      (detail.network_events ?? detail.process_network_events).length +
+      detail.baseline_drifts.length
+    : 0;
+  const tabs: Array<{ id: NodeTabId; icon: React.ReactNode; label: string; count?: number }> = [
+    { id: "summary", icon: <Cpu size={14} />, label: text(language, "概览与资源", "Overview") },
+    { id: "processes", icon: <Terminal size={14} />, label: text(language, "实时进程", "Processes"), count: procCount || undefined },
+    { id: "network_defense", icon: <Network size={14} />, label: text(language, "网络与防护", "Network & Controls") },
+    { id: "events", icon: <ShieldAlert size={14} />, label: text(language, "安全事件", "Events"), count: totalNodeEvents || undefined },
+    { id: "checks_policy", icon: <CheckSquare size={14} />, label: text(language, "体检与配置", "Checks & Policy") },
   ];
 
   const isAdmin = currentUser?.role === "admin";
@@ -959,15 +961,19 @@ export function NodeDetailPanel({
     <div style={{ display: "grid", gap: 14 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <button className="lg-btn" type="button" onClick={onBack}>
-          <ArrowLeft size={15} /> {text(language, "返回节点列表", "Back to Nodes")}
+          <ArrowLeft size={15} /> {text(language, "返回服务器列表", "Back to Servers")}
         </button>
         {detail && (
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <NodeStatusBadge status={detail.node.status} language={language} />
-            <span className="mono" style={{ fontSize: 12.5 }}>
-              Agent v{detail.node.agent_version}
-              {detail.node.arch ? ` (${detail.node.arch})` : ""} · {text(language, "最后上报：", "Last Seen: ")}
-              {formatTime(detail.node.last_seen_at, language)}
+            <span className={`lg-badge ${detail.node.remote_control_enabled ? "pass" : "unknown"}`}>
+              {detail.node.remote_control_enabled
+                ? text(language, "可控模式已开启", "Remote Control ON")
+                : text(language, "仅监控模式", "Monitor Only")}
+            </span>
+            <span className="mono" style={{ fontSize: 12, color: "var(--lg-muted)" }}>
+              v{detail.node.agent_version}
+              {detail.node.arch ? ` (${detail.node.arch})` : ""} · {formatTime(detail.node.last_seen_at, language)}
             </span>
             {detail.node.upgrade_available && detail.node.latest_agent_version && isAdmin && (
               <button
@@ -992,21 +998,7 @@ export function NodeDetailPanel({
 
       {detail && (
         <>
-          <div className="lg-notice">
-            {detail.node.remote_control_enabled
-              ? text(
-                  language,
-                  `当前节点已开启受限远程控制（最长封禁 ${detail.node.max_ban_seconds}s）。`,
-                  `Constrained remote control is enabled on this node (max ban ${detail.node.max_ban_seconds}s).`,
-                )
-              : text(
-                  language,
-                  "当前节点处于只读监控与本地自治防御模式，未授权中心端远程写操作；策略/封禁管理仅本地 CLI 生效。",
-                  "Node runs in read-only monitoring + local autonomous defense mode; remote write actions require explicit local CLI authorization.",
-                )}
-          </div>
-
-          <div className="lg-tabs">
+          <div className="lg-tabs" role="tablist">
             {tabs.map((t) => (
               <button
                 key={t.id}
@@ -1014,7 +1006,11 @@ export function NodeDetailPanel({
                 className={`lg-tab-btn ${tab === t.id ? "active" : ""}`}
                 onClick={() => setTab(t.id)}
               >
-                {t.label}
+                {t.icon}
+                <span>{t.label}</span>
+                {typeof t.count === "number" && t.count > 0 && (
+                  <span className="lg-tab-pill">{t.count > 999 ? "999+" : t.count}</span>
+                )}
               </button>
             ))}
           </div>
@@ -1374,185 +1370,248 @@ export function NodeDetailPanel({
             />
           )}
 
-          {tab === "live_network" && (
-            <LiveNetworkPanel
-              language={language}
-              selectedNodeId={nodeId}
-              refreshTick={refreshTick}
-              currentUser={currentUser}
-            />
+          {tab === "network_defense" && (
+            <div style={{ display: "grid", gap: 14 }}>
+              <div className="lg-probe-pill-bar">
+                <button
+                  type="button"
+                  className={`lg-probe-pill ${netSubTab === "connections" ? "active" : ""}`}
+                  onClick={() => setNetSubTab("connections")}
+                >
+                  {text(language, "实时连接与端口", "Live Connections")}
+                </button>
+                <button
+                  type="button"
+                  className={`lg-probe-pill ${netSubTab === "controls" ? "active" : ""}`}
+                  onClick={() => setNetSubTab("controls")}
+                >
+                  {text(language, "SSH 与防火墙控制", "SSH & Firewall")}
+                </button>
+                <button
+                  type="button"
+                  className={`lg-probe-pill ${netSubTab === "bans" ? "active" : ""}`}
+                  onClick={() => setNetSubTab("bans")}
+                >
+                  <span>{text(language, "本机封禁记录", "Node Bans")}</span>
+                  <span className="lg-probe-pill-count">{detail.blocks.length}</span>
+                </button>
+              </div>
+
+              {netSubTab === "connections" && (
+                <LiveNetworkPanel
+                  language={language}
+                  selectedNodeId={nodeId}
+                  refreshTick={refreshTick}
+                  currentUser={currentUser}
+                />
+              )}
+
+              {netSubTab === "controls" && (
+                <SshFirewallControlPanel
+                  language={language}
+                  selectedNodeId={nodeId}
+                  refreshTick={refreshTick}
+                  currentUser={currentUser}
+                />
+              )}
+
+              {netSubTab === "bans" && (
+                <div className="lg-card">
+                  <div className="lg-card-head"><h3>{text(language, "本机封禁记录", "Node Active & Historical Bans")}</h3></div>
+                  <div className="lg-card-body">
+                    {detail.blocks.length ? (
+                      <div className="lg-table-wrap">
+                        <table className="lg-table">
+                          <thead>
+                            <tr>
+                              <th>IP</th>
+                              <th>{translate(language, "rule_id")}</th>
+                              <th>{translate(language, "reason")}</th>
+                              <th>{text(language, "防火墙", "Firewall")}</th>
+                              <th>{translate(language, "blocked_at")}</th>
+                              <th>{translate(language, "expires_at")}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {detail.blocks.map((b) => (
+                              <tr key={b.id}>
+                                <td className="mono">{b.ip}</td>
+                                <td className="mono">{b.rule_id}</td>
+                                <td>{b.reason}</td>
+                                <td>
+                                  <span className={`lg-badge ${b.expired ? "closed" : b.firewall_present ? "pass" : "unknown"}`}>
+                                    {b.expired
+                                      ? text(language, "已过期", "Expired")
+                                      : b.firewall_present === false
+                                        ? text(language, "待核验", "Unverified")
+                                        : b.backend}
+                                  </span>
+                                </td>
+                                <td className="mono">{formatTime(b.blocked_at, language)}</td>
+                                <td className="mono">{b.expires_at ? formatTime(b.expires_at, language) : text(language, "永久", "Permanent")}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <div className="lg-empty">{translate(language, "noData")}</div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
-          {(tab === "ssh" || tab === "accounts" || tab === "files" || tab === "persistence" || tab === "network") && (
-            <div className="lg-card">
-              <div className="lg-card-head">
-                <h3>{tabs.find((t) => t.id === tab)?.label}</h3>
-                <small style={{ color: "var(--lg-muted)" }}>
-                  {text(language, "最近同步：", "Collected at: ")}
-                  <span className="mono">{formatTime(detail.node.last_seen_at, language)}</span>
-                </small>
+          {tab === "events" && (() => {
+            const catMap: Record<Exclude<NodeEventCat, "all">, Array<{ id: string; target_type: string; timestamp: string; severity: string; rule_id: string; subject: string; status: string; title?: string }>> = {
+              ssh: detail.ssh_events,
+              accounts: detail.account_events,
+              files: [...detail.integrity_events, ...detail.baseline_drifts.filter((d) => d.category !== "persistence")],
+              persistence: [...detail.persistence_events, ...detail.baseline_drifts.filter((d) => d.category === "persistence")],
+              network: detail.network_events ?? detail.process_network_events,
+            };
+            const allRows = [
+              ...catMap.ssh,
+              ...catMap.accounts,
+              ...catMap.files,
+              ...catMap.persistence,
+              ...catMap.network,
+            ].sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
+            const rows = eventCat === "all" ? allRows : catMap[eventCat];
+            const catPills: Array<{ id: NodeEventCat; label: string; count: number }> = [
+              { id: "all", label: text(language, "全部", "All"), count: allRows.length },
+              { id: "ssh", label: "SSH", count: catMap.ssh.length },
+              { id: "accounts", label: text(language, "账号", "Accounts"), count: catMap.accounts.length },
+              { id: "files", label: text(language, "文件", "Files"), count: catMap.files.length },
+              { id: "persistence", label: text(language, "持久化", "Persistence"), count: catMap.persistence.length },
+              { id: "network", label: text(language, "网络", "Network"), count: catMap.network.length },
+            ];
+            return (
+              <div style={{ display: "grid", gap: 12 }}>
+                <div className="lg-probe-pill-bar">
+                  {catPills.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={`lg-probe-pill ${eventCat === p.id ? "active" : ""}`}
+                      onClick={() => setEventCat(p.id)}
+                    >
+                      <span>{p.label}</span>
+                      <span className="lg-probe-pill-count">{p.count}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="lg-card">
+                  <div className="lg-card-body">
+                    {!rows.length ? (
+                      <div className="lg-empty">{translate(language, "noData")}</div>
+                    ) : (
+                      <div className="lg-table-wrap">
+                        <table className="lg-table">
+                          <thead>
+                            <tr>
+                              <th>{translate(language, "timestamp")}</th>
+                              <th>{translate(language, "severity")}</th>
+                              <th>{translate(language, "rule_id")}</th>
+                              <th>{text(language, "风险说明 / 对象", "Summary / Subject")}</th>
+                              <th>{translate(language, "status")}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rows.map((item) => (
+                              <tr
+                                className="clickable"
+                                key={`${item.target_type}-${item.id}`}
+                                onClick={() => onSelectEvent({ id: item.id, target_type: item.target_type })}
+                              >
+                                <td className="mono">{formatTime(item.timestamp, language)}</td>
+                                <td><SeverityBadge severity={item.severity} language={language} /></td>
+                                <td className="mono">{item.rule_id}</td>
+                                <td>
+                                  <div>{localizeRuleTitle(item.rule_id, item.title || item.subject, language)}</div>
+                                  <small className="mono" style={{ color: "var(--lg-muted)" }}>{item.subject}</small>
+                                </td>
+                                <td><EventStatusBadge status={item.status} language={language} /></td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
-              <div className="lg-card-body">
-                {(() => {
-                  const rows = tab === "ssh"
-                    ? detail.ssh_events
-                    : tab === "accounts"
-                      ? detail.account_events
-                      : tab === "files"
-                        ? [...detail.integrity_events, ...detail.baseline_drifts.filter((d) => d.category !== "persistence")]
-                        : tab === "persistence"
-                          ? [...detail.persistence_events, ...detail.baseline_drifts.filter((d) => d.category === "persistence")]
-                          : (detail.network_events ?? detail.process_network_events);
-                  if (!rows.length) {
-                    return <div className="lg-empty">{translate(language, "noData")}</div>;
-                  }
-                  return (
+            );
+          })()}
+
+          {tab === "checks_policy" && (
+            <div style={{ display: "grid", gap: 14 }}>
+              <div className="lg-card">
+                <div className="lg-card-head">
+                  <h3>{text(language, "安全基线体检结果", "Security Checks")}</h3>
+                  <span className="lg-badge muted">{detail.checks.length} {text(language, "项", "items")}</span>
+                </div>
+                <div className="lg-card-body">
+                  {detail.checks.length ? (
                     <div className="lg-table-wrap">
                       <table className="lg-table">
                         <thead>
                           <tr>
-                            <th>{translate(language, "timestamp")}</th>
+                            <th>ID</th>
+                            <th>{text(language, "检查项", "Check")}</th>
                             <th>{translate(language, "severity")}</th>
-                            <th>{translate(language, "rule_id")}</th>
-                            <th>{text(language, "风险说明 / 对象", "Summary / Subject")}</th>
                             <th>{translate(language, "status")}</th>
+                            <th>{text(language, "证据摘要", "Evidence")}</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {rows.map((item) => (
-                            <tr
-                              className="clickable"
-                              key={item.id}
-                              onClick={() => onSelectEvent({ id: item.id, target_type: item.target_type })}
-                            >
-                              <td className="mono">{formatTime(item.timestamp, language)}</td>
-                              <td><SeverityBadge severity={item.severity} language={language} /></td>
-                              <td className="mono">{item.rule_id}</td>
-                              <td>
-                                <div>{localizeRuleTitle(item.rule_id, "title" in item ? item.title : item.subject, language)}</div>
-                                <small className="mono" style={{ color: "var(--lg-muted)" }}>{item.subject}</small>
-                              </td>
-                              <td><EventStatusBadge status={item.status} language={language} /></td>
+                          {detail.checks.map((c) => (
+                            <tr key={c.check_id}>
+                              <td className="mono">{c.check_id}</td>
+                              <td>{c.title}</td>
+                              <td><SeverityBadge severity={c.severity} language={language} /></td>
+                              <td><CheckStatusBadge status={c.status} language={language} /></td>
+                              <td className="mono">{c.evidence_summary || "-"}</td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
                     </div>
-                  );
-                })()}
+                  ) : (
+                    <div className="lg-empty">{text(language, "该服务器尚未上报基线检查结果。", "No check results reported yet.")}</div>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
 
-          {tab === "bans" && (
-            <div className="lg-card">
-              <div className="lg-card-head"><h3>{text(language, "节点封禁记录", "Node Active & Historical Bans")}</h3></div>
-              <div className="lg-card-body">
-                {detail.blocks.length ? (
-                  <div className="lg-table-wrap">
-                    <table className="lg-table">
-                      <thead>
-                        <tr>
-                          <th>IP</th>
-                          <th>{translate(language, "rule_id")}</th>
-                          <th>{translate(language, "reason")}</th>
-                          <th>{text(language, "执行状态", "Firewall")}</th>
-                          <th>{translate(language, "blocked_at")}</th>
-                          <th>{translate(language, "expires_at")}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {detail.blocks.map((b) => (
-                          <tr key={b.id}>
-                            <td className="mono">{b.ip}</td>
-                            <td className="mono">{b.rule_id}</td>
-                            <td>{b.reason}</td>
-                            <td>
-                              <span className={`lg-badge ${b.expired ? "closed" : b.firewall_present ? "pass" : "unknown"}`}>
-                                {b.expired
-                                  ? text(language, "已过期", "Expired")
-                                  : b.firewall_present === false
-                                    ? text(language, "未确认规则", "Unverified")
-                                    : b.backend}
-                              </span>
-                            </td>
-                            <td className="mono">{formatTime(b.blocked_at, language)}</td>
-                            <td className="mono">{b.expires_at ? formatTime(b.expires_at, language) : text(language, "永久/本地", "Permanent")}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+              <div className="lg-grid-equal">
+                <div className="lg-card">
+                  <div className="lg-card-head"><h3>{text(language, "当前生效策略", "Applied Policy")}</h3></div>
+                  <div className="lg-card-body">
+                    {detail.policy_state ? (
+                      <div className="lg-evidence-item mono">{JSON.stringify(detail.policy_state, null, 2)}</div>
+                    ) : (
+                      <div className="lg-empty" style={{ padding: "14px 8px" }}>
+                        {text(language, "使用本地默认安全基线策略（revision 0）。", "Using local default baseline policy (revision 0).")}
+                      </div>
+                    )}
                   </div>
-                ) : (
-                  <div className="lg-empty">{translate(language, "noData")}</div>
-                )}
-              </div>
-            </div>
-          )}
+                </div>
 
-          {tab === "checks" && (
-            <div className="lg-card">
-              <div className="lg-card-head"><h3>{text(language, "节点基线检查结果", "Node Security Checks")}</h3></div>
-              <div className="lg-card-body">
-                {detail.checks.length ? (
-                  <div className="lg-table-wrap">
-                    <table className="lg-table">
-                      <thead>
-                        <tr>
-                          <th>ID</th>
-                          <th>{text(language, "检查项", "Check")}</th>
-                          <th>{translate(language, "severity")}</th>
-                          <th>{translate(language, "status")}</th>
-                          <th>{text(language, "证据摘要", "Evidence")}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {detail.checks.map((c) => (
-                          <tr key={c.check_id}>
-                            <td className="mono">{c.check_id}</td>
-                            <td>{c.title}</td>
-                            <td><SeverityBadge severity={c.severity} language={language} /></td>
-                            <td><CheckStatusBadge status={c.status} language={language} /></td>
-                            <td className="mono">{c.evidence_summary || "-"}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                <div className="lg-card">
+                  <div className="lg-card-head"><h3>{text(language, "最近扫描健康摘要", "Latest Scan Health")}</h3></div>
+                  <div className="lg-card-body">
+                    {detail.latest_scan ? (
+                      <div style={{ display: "grid", gap: 8, fontSize: 13 }}>
+                        <div><strong>{text(language, "最近扫描：", "Last Scan: ")}</strong><span className="mono">{formatTime(detail.latest_scan.finished_at, language)}</span></div>
+                        <div><strong>{text(language, "事件 / 差分 / 告警：", "Raw / Diff / Findings: ")}</strong><span className="mono">{number(detail.latest_scan.raw_events)} / {number(detail.latest_scan.diff_events)} / {number(detail.latest_scan.findings)}</span></div>
+                        <div><strong>{text(language, "采集器错误：", "Collector Errors: ")}</strong><span className="mono">{number(detail.latest_scan.collector_errors)}</span></div>
+                      </div>
+                    ) : (
+                      <div className="lg-empty" style={{ padding: "14px 8px" }}>{translate(language, "noData")}</div>
+                    )}
                   </div>
-                ) : (
-                  <div className="lg-empty">{text(language, "该节点尚未上报基线配置检查结果（未知不等同通过）。", "No check results reported yet (unknown is never treated as pass).")}</div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {tab === "policy" && (
-            <div className="lg-card">
-              <div className="lg-card-head"><h3>{text(language, "节点生效策略状态", "Node Policy State")}</h3></div>
-              <div className="lg-card-body">
-                {detail.policy_state ? (
-                  <div className="lg-evidence-item mono">{JSON.stringify(detail.policy_state, null, 2)}</div>
-                ) : (
-                  <div className="lg-notice">{text(language, "当前使用节点本地默认配置（revision 0）。", "Node is currently using local baseline defaults (revision 0).")}</div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {tab === "logs" && (
-            <div className="lg-card">
-              <div className="lg-card-head"><h3>{text(language, "采集健康与最近扫描摘要", "Collector Health & Latest Scan")}</h3></div>
-              <div className="lg-card-body">
-                {detail.latest_scan ? (
-                  <div style={{ display: "grid", gap: 8, fontSize: 13 }}>
-                    <div><strong>{text(language, "最近扫描完成：", "Last Scan Finished: ")}</strong><span className="mono">{formatTime(detail.latest_scan.finished_at, language)}</span></div>
-                    <div><strong>{text(language, "原始事件 / 差分 / 告警：", "Raw / Diff / Findings: ")}</strong><span className="mono">{number(detail.latest_scan.raw_events)} / {number(detail.latest_scan.diff_events)} / {number(detail.latest_scan.findings)}</span></div>
-                    <div><strong>{text(language, "采集器错误数：", "Collector Errors: ")}</strong><span className="mono">{number(detail.latest_scan.collector_errors)}</span></div>
-                    <div className="lg-evidence-item mono">{JSON.stringify(detail.latest_scan.stage_durations_ms || {}, null, 2)}</div>
-                  </div>
-                ) : (
-                  <div className="lg-empty">{translate(language, "noData")}</div>
-                )}
+                </div>
               </div>
             </div>
           )}
