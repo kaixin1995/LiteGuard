@@ -6442,3 +6442,175 @@ async fn at_v092_event_badge_reconciliation_and_live_process_manager_e2e() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(err_sshd["code"], json!("command_validation_failed"));
 }
+
+#[tokio::test]
+async fn at_v098_configurable_retention_cleanup_preserves_open_high_alerts_and_memories() {
+    use rusqlite::params;
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let app = build_router(state.clone(), Path::new(crate::DEFAULT_WEB_DIR), 64 * 1024, 1024 * 1024);
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let (st, init_headers, init_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "admin",
+            "password": "StrongPassword!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie = extract_session_cookie(&init_headers);
+    let csrf = init_body["csrf_token"].as_str().unwrap().to_string();
+
+    let old_45d = (Utc::now() - chrono::Duration::days(45)).to_rfc3339();
+    let old_100d = (Utc::now() - chrono::Duration::days(100)).to_rfc3339();
+    let old_3d = (Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+    let fresh = Utc::now().to_rfc3339();
+
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        // Heartbeats: 1 stale (3d > 1d) + 1 fresh
+        conn.execute(
+            "INSERT INTO heartbeats (message_id, node_id, sent_at, received_at, scan_json) VALUES ('hb-old', 'n1', ?1, ?1, '{}')",
+            params![old_3d],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO heartbeats (message_id, node_id, sent_at, received_at, scan_json) VALUES ('hb-new', 'n1', ?1, ?1, '{}')",
+            params![fresh],
+        ).unwrap();
+
+        // Findings:
+        // 1) Old low severity -> SHOULD BE PRUNED
+        conn.execute(
+            "INSERT INTO findings (id, node_id, rule_id, title, severity, confidence, category, subject, review_signature, timestamp, dedup_key, evidence_json, impact_json, recommendations_json, received_at)
+             VALUES ('f-old-low', 'n1', 'TEST-LOW', 'old low', 'low', 'medium', 'system', 'sub1', 'sig1', ?1, 'd1', '[]', '[]', '[]', ?1)",
+            params![old_45d],
+        ).unwrap();
+        // 2) Old high severity ALREADY RESOLVED -> SHOULD BE PRUNED
+        conn.execute(
+            "INSERT INTO findings (id, node_id, rule_id, title, severity, confidence, category, subject, review_signature, timestamp, dedup_key, evidence_json, impact_json, recommendations_json, received_at)
+             VALUES ('f-old-high-resolved', 'n1', 'TEST-HIGH', 'old high resolved', 'high', 'high', 'system', 'sub2', 'sig2', ?1, 'd2', '[]', '[]', '[]', ?1)",
+            params![old_45d],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO event_reviews (id, target_type, target_id, node_id, state, reason, reviewer_name, created_at)
+             VALUES ('rev-old', 'finding', 'f-old-high-resolved', 'n1', 'accepted', 'verified safe', 'admin', ?1)",
+            params![old_45d],
+        ).unwrap();
+        // 3) Old high severity STILL UNRESOLVED -> MUST BE PRESERVED!
+        conn.execute(
+            "INSERT INTO findings (id, node_id, rule_id, title, severity, confidence, category, subject, review_signature, timestamp, dedup_key, evidence_json, impact_json, recommendations_json, received_at)
+             VALUES ('f-old-high-open', 'n1', 'TEST-OPEN', 'old high open', 'high', 'high', 'system', 'sub3', 'sig3', ?1, 'd3', '[]', '[]', '[]', ?1)",
+            params![old_45d],
+        ).unwrap();
+
+        // Commands: 1 old succeeded -> PRUNED, 1 queued -> PRESERVED
+        conn.execute(
+            "INSERT INTO commands (id, node_id, command_type, args_json, state, requested_by, expires_at, created_at, updated_at)
+             VALUES ('cmd-old-done', 'n1', 'run_checks', '{}', 'succeeded', 'admin', ?1, ?1, ?1)",
+            params![old_45d],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO commands (id, node_id, command_type, args_json, state, requested_by, expires_at, created_at, updated_at)
+             VALUES ('cmd-queued', 'n1', 'run_checks', '{}', 'queued', 'admin', ?1, ?1, ?1)",
+            params![fresh],
+        ).unwrap();
+
+        // AI proposals & memories: 1 old executed -> PRUNED, 1 old pending -> PRESERVED, memory -> PRESERVED
+        conn.execute(
+            "INSERT INTO ai_bot_sessions (id, title, node_scope, owner_username, created_at, updated_at)
+             VALUES ('sess-1', 't', '', 'admin', ?1, ?1)",
+            params![old_45d],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO ai_bot_proposals (id, session_id, message_id, source, node_id, node_name, title, plain_reason, impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json, status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+             VALUES ('prop-done', 'sess-1', 'm1', 'chat', 'n1', 'n1', 'done', '', '', '', 'L1', 'node_command', 'run_checks', '{}', 'executed', '', '', 'admin', ?1, ?1, ?1)",
+            params![old_45d],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO ai_bot_proposals (id, session_id, message_id, source, node_id, node_name, title, plain_reason, impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json, status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+             VALUES ('prop-pending', 'sess-1', 'm2', 'chat', 'n1', 'n1', 'pending', '', '', '', 'L2', 'node_command', 'run_checks', '{}', 'pending', '', '', '', '', ?1, ?1)",
+            params![old_45d],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO ai_bot_memories (id, node_id, category, fact_text, source, created_by, created_at, updated_at)
+             VALUES ('mem-1', 'n1', 'business_port', 'mail port 25 is safe', 'user', 'admin', ?1, ?1)",
+            params![old_100d],
+        ).unwrap();
+
+        // Audit logs: 1 old (100d > 90d) -> PRUNED
+        conn.execute(
+            "INSERT INTO audit_log (id, actor_user_id, actor, action, target_type, target_id, result, detail_json, source_ip, request_id, created_at)
+             VALUES ('aud-old', NULL, 'admin', 'login', 'user', 'u1', 'success', '{}', '127.0.0.1', 'r1', ?1)",
+            params![old_100d],
+        ).unwrap();
+    }
+
+    // 1. GET retention settings
+    let (st, _, get_body) = send_req(&app, "GET", "/api/v2/system/retention", Some(&cookie), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(get_body["policy"]["auto_enabled"], json!(true));
+    assert_eq!(get_body["policy"]["heartbeats_days"], json!(1));
+    assert_eq!(get_body["policy"]["resolved_events_days"], json!(30));
+    assert_eq!(get_body["policy"]["audit_days"], json!(90));
+
+    // 2. PUT retention settings (verify clamping & persistence)
+    let (st, _, put_body) = send_req(
+        &app,
+        "PUT",
+        "/api/v2/system/retention",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "auto_enabled": true,
+            "heartbeats_days": 2,
+            "resolved_events_days": 30,
+            "commands_and_ai_days": 30,
+            "audit_days": 90
+        })),
+    ).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(put_body["policy"]["heartbeats_days"], json!(2));
+
+    // 3. POST run cleanup immediately
+    let (st, _, run_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/system/retention/run",
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    ).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(run_body["report"]["heartbeats_deleted"], json!(1));
+    assert_eq!(run_body["report"]["findings_deleted"], json!(2));
+    assert_eq!(run_body["report"]["commands_deleted"], json!(1));
+    assert_eq!(run_body["report"]["ai_records_deleted"], json!(1));
+    assert_eq!(run_body["report"]["audit_logs_deleted"], json!(1));
+
+    // 4. Verify critical items were strictly preserved
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        let open_high_exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM findings WHERE id = 'f-old-high-open'", [], |r| r.get(0))
+            .unwrap();
+        let pending_prop_exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_bot_proposals WHERE id = 'prop-pending'", [], |r| r.get(0))
+            .unwrap();
+        let memory_exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_bot_memories WHERE id = 'mem-1'", [], |r| r.get(0))
+            .unwrap();
+        let fresh_hb_exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM heartbeats WHERE message_id = 'hb-new'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(open_high_exists, 1, "unresolved high finding must never be auto-deleted");
+        assert_eq!(pending_prop_exists, 1, "pending AI proposal must never be auto-deleted");
+        assert_eq!(memory_exists, 1, "security memory must never be auto-deleted");
+        assert_eq!(fresh_hb_exists, 1, "fresh heartbeat must remain");
+    }
+}

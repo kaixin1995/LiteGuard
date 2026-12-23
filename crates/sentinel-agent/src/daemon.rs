@@ -61,6 +61,8 @@ pub async fn run_daemon(
     reconcile_runtime_probe(&mut runtime_probe, &config);
     let mut pending_upgrade_active = crate::upgrade::has_pending_upgrade(&config);
     let mut healthy_upgrade_ticks: u8 = 0;
+    let mut next_storage_maintenance =
+        tokio::time::Instant::now() + Duration::from_secs(10 * 60);
 
     loop {
         reconcile_runtime_probe(&mut runtime_probe, &config);
@@ -112,6 +114,11 @@ pub async fn run_daemon(
                         crate::upgrade::confirm_pending_upgrade_healthy(&config);
                         pending_upgrade_active = false;
                     }
+                }
+                if tokio::time::Instant::now() >= next_storage_maintenance {
+                    run_periodic_storage_maintenance(&config, &store);
+                    next_storage_maintenance =
+                        tokio::time::Instant::now() + Duration::from_secs(24 * 3600);
                 }
             }
             Err(err) => {
@@ -167,6 +174,34 @@ pub async fn run_daemon(
         }
     }
     Ok(())
+}
+
+fn run_periodic_storage_maintenance(config: &SentinelConfig, store: &SqliteStore) {
+    let raw_days = config.storage.retention_days.clamp(1, 7);
+    let retain_days = config.storage.retention_days.max(7);
+    let raw_deleted = store.prune_raw_events_older_than(raw_days).unwrap_or(0);
+    let aged_deleted = store.prune_older_than(retain_days).unwrap_or(0);
+    let fp_deleted = store
+        .prune_attack_fingerprints(retain_days.max(30))
+        .unwrap_or(0);
+    let size_report = store
+        .enforce_size_limit(config.storage.max_database_size_mb.max(16))
+        .unwrap_or(None);
+    let total_deleted = raw_deleted + aged_deleted + fp_deleted;
+    let mut vacuumed = size_report.as_ref().is_some_and(|r| r.vacuumed);
+    if !vacuumed && total_deleted >= 200 && store.vacuum().is_ok() {
+        vacuumed = true;
+    }
+    if total_deleted > 0 || size_report.is_some() {
+        info!(
+            raw_deleted,
+            aged_deleted,
+            fp_deleted,
+            size_pruned_rows = size_report.as_ref().map(|r| r.deleted_rows).unwrap_or(0),
+            vacuumed,
+            "agent periodic storage maintenance completed"
+        );
+    }
 }
 
 fn reconcile_runtime_probe(

@@ -782,6 +782,14 @@ impl SqliteStore {
         Ok(count.max(0) as usize)
     }
 
+    pub fn prune_raw_events_older_than(&self, retention_days: u32) -> SentinelResult<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::days(retention_days.max(1) as i64))
+            .to_rfc3339();
+        let conn = self.connection()?;
+        conn.execute("DELETE FROM raw_events WHERE timestamp < ?1", [&cutoff])
+            .map_err(|err| SentinelError::Storage(err.to_string()))
+    }
+
     pub fn prune_older_than(&self, retention_days: u32) -> SentinelResult<usize> {
         let cutoff = Utc::now() - chrono::Duration::days(retention_days as i64);
         let cutoff = cutoff.to_rfc3339();

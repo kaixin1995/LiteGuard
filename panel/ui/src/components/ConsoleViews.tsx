@@ -85,12 +85,15 @@ import {
   fetchPoliciesV2,
   fetchPolicyDiffV2,
   fetchSystemHealthV2,
+  fetchSystemRetentionV2,
   fetchSystemSettingsV2,
   fetchWhitelistV2,
   publishPolicyV2,
   reauthSession,
+  runSystemRetentionCleanupV2,
   testNotificationChannelV2,
   updateNotificationChannelV2,
+  updateSystemRetentionV2,
   updateSystemSettingsV2,
 } from "@/lib/api";
 import { bytes, formatClockNow, formatTime, formatTrendBucket, number } from "@/lib/format";
@@ -119,6 +122,8 @@ import type {
   V2PolicyVersion,
   V2SettingsTab,
   V2SystemHealth,
+  V2RetentionPolicy,
+  V2RetentionStatus,
   V2SystemSettings,
   V2WhitelistEntry,
 } from "@/types";
@@ -3611,6 +3616,18 @@ export function SettingsConsoleView({
   const [auditOffset, setAuditOffset] = useState(0);
   const [actionFilter, setActionFilter] = useState("");
   const [health, setHealth] = useState<V2SystemHealth | null>(null);
+  const [retention, setRetention] = useState<V2RetentionStatus | null>(null);
+  const [retentionForm, setRetentionForm] = useState<V2RetentionPolicy>({
+    auto_enabled: true,
+    heartbeats_days: 1,
+    resolved_events_days: 30,
+    commands_and_ai_days: 30,
+    audit_days: 90,
+  });
+  const [savingRetention, setSavingRetention] = useState(false);
+  const [runningCleanup, setRunningCleanup] = useState(false);
+  const [retentionNotice, setRetentionNotice] = useState("");
+  const [retentionError, setRetentionError] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -3656,12 +3673,72 @@ export function SettingsConsoleView({
     }
   }, [isAdmin]);
 
+  const loadRetention = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const res = await fetchSystemRetentionV2();
+      setRetention(res);
+      setRetentionForm(res.policy);
+    } catch (err) {
+      setRetentionError(err instanceof Error ? err.message : String(err));
+    }
+  }, [isAdmin]);
+
   useEffect(() => {
     if (tab === "general") {
       void loadSystemSettings();
-      if (isAdmin) void loadHealth();
+      if (isAdmin) {
+        void loadHealth();
+        void loadRetention();
+      }
     }
-  }, [tab, isAdmin, loadSystemSettings, loadHealth, refreshTick]);
+  }, [tab, isAdmin, loadSystemSettings, loadHealth, loadRetention, refreshTick]);
+
+  async function saveRetentionPolicy() {
+    setSavingRetention(true);
+    setRetentionError("");
+    setRetentionNotice("");
+    try {
+      const res = await updateSystemRetentionV2(retentionForm);
+      setRetention(res);
+      setRetentionForm(res.policy);
+      setRetentionNotice(
+        text(
+          language,
+          "数据自动清理与留存策略已保存，服务端将按周期自动滚动清理。",
+          "Data retention policy saved.",
+        ),
+      );
+    } catch (err) {
+      setRetentionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingRetention(false);
+    }
+  }
+
+  async function handleRunRetentionCleanup() {
+    setRunningCleanup(true);
+    setRetentionError("");
+    setRetentionNotice("");
+    try {
+      const res = await runSystemRetentionCleanupV2();
+      setRetention(res.retention);
+      setRetentionForm(res.retention.policy);
+      const r = res.report;
+      setRetentionNotice(
+        text(
+          language,
+          `清理完成：共清理 ${number(r.total_deleted)} 条过期记录（心跳 ${number(r.heartbeats_deleted)}、已处理告警 ${number(r.findings_deleted + r.incidents_deleted + r.drifts_deleted)}、命令/AI ${number(r.commands_deleted + r.ai_records_deleted)}、审计 ${number(r.audit_logs_deleted)}），数据库 ${bytes(r.db_bytes_before)} → ${bytes(r.db_bytes_after)}${r.vacuumed ? "（已压缩回收磁盘）" : ""}。`,
+          `Cleanup complete: removed ${number(r.total_deleted)} rows, DB ${bytes(r.db_bytes_before)} -> ${bytes(r.db_bytes_after)}.`,
+        ),
+      );
+      void loadHealth();
+    } catch (err) {
+      setRetentionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunningCleanup(false);
+    }
+  }
 
   async function saveTimezone(nextTimezone: string) {
     setSavingTz(true);
@@ -3859,6 +3936,144 @@ export function SettingsConsoleView({
                     </div>
                   </>
                 )}
+              </div>
+            </div>
+          )}
+
+          {isAdmin && (
+            <div className="lg-card">
+              <div className="lg-card-head">
+                <div>
+                  <h3>{text(language, "数据自动清理与留存策略", "Automatic Data Retention & Cleanup")}</h3>
+                  <div style={{ fontSize: 12, color: "var(--lg-muted)", marginTop: 2 }}>
+                    {text(
+                      language,
+                      "服务端每 6 小时自动滚动清理过期日志与已归档记录，采集端每 24 小时自动清理本地事件并压缩；未处理的中高危告警、待拍板提案、静默规则、白名单与 AI 长期记忆永不自动删除。",
+                      "Panel rolls old telemetry every 6h and Agents self-prune every 24h; open high/critical alerts, pending proposals, memories, and rules are never auto-deleted.",
+                    )}
+                  </div>
+                </div>
+                <span className={`lg-badge ${retentionForm.auto_enabled ? "pass" : "warn"}`}>
+                  {retentionForm.auto_enabled ? text(language, "自动清理已开启", "Auto ON") : text(language, "已暂停自动清理", "Auto OFF")}
+                </span>
+              </div>
+              <div className="lg-card-body" style={{ display: "grid", gap: 14 }}>
+                {retentionError && <div className="lg-notice danger">{retentionError}</div>}
+                {retentionNotice && <div className="lg-notice success">{retentionNotice}</div>}
+
+                {retention && (
+                  <div className="lg-kpi-grid">
+                    <div className="lg-kpi-card">
+                      <span className="lg-kpi-label">{text(language, "主库 + WAL", "DB + WAL")}</span>
+                      <strong className="lg-kpi-value">{bytes(retention.storage.db_bytes + retention.storage.wal_bytes)}</strong>
+                      <span className="lg-kpi-sub">
+                        {text(language, `可回收空闲页 ${bytes(retention.storage.reclaimable_bytes)}`, `Reclaimable ${bytes(retention.storage.reclaimable_bytes)}`)}
+                      </span>
+                    </div>
+                    <div className="lg-kpi-card">
+                      <span className="lg-kpi-label">{text(language, "安装包仓库", "Agent Releases")}</span>
+                      <strong className="lg-kpi-value">{bytes(retention.storage.agent_releases_bytes)}</strong>
+                      <span className="lg-kpi-sub">{text(language, "每架构自动留最近 3 版", "Keeps latest 3 per arch")}</span>
+                    </div>
+                    <div className="lg-kpi-card">
+                      <span className="lg-kpi-label">{text(language, "心跳 / 告警", "Heartbeats / Findings")}</span>
+                      <strong className="lg-kpi-value">{number(retention.storage.heartbeats_count)} / {number(retention.storage.findings_count)}</strong>
+                      <span className="lg-kpi-sub">
+                        {text(language, `命令 ${number(retention.storage.commands_count)} · 审计 ${number(retention.storage.audit_log_count)}`, `Cmds ${number(retention.storage.commands_count)} · Audit ${number(retention.storage.audit_log_count)}`)}
+                      </span>
+                    </div>
+                    <div className="lg-kpi-card">
+                      <span className="lg-kpi-label">{text(language, "上次自动/手动清理", "Last Cleanup")}</span>
+                      <strong className="lg-kpi-value" style={{ fontSize: 14 }}>
+                        {retention.last_run_at ? formatTime(retention.last_run_at, language) : text(language, "尚未执行", "Not yet")}
+                      </strong>
+                      <span className="lg-kpi-sub">
+                        {retention.last_summary
+                          ? text(
+                              language,
+                              `上次清理 ${number(retention.last_summary.total_deleted)} 条`,
+                              `Removed ${number(retention.last_summary.total_deleted)} rows`,
+                            )
+                          : text(language, "启动 5 分钟后将自动首轮检查", "Runs 5m after boot")}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 500, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={retentionForm.auto_enabled}
+                    onChange={(e) => setRetentionForm((prev) => ({ ...prev, auto_enabled: e.target.checked }))}
+                  />
+                  {text(language, "启用后台每 6 小时自动清理与空闲页压缩（推荐）", "Enable automatic 6-hour rolling cleanup & compaction (Recommended)")}
+                </label>
+
+                <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))" }}>
+                  <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                    <span style={{ color: "var(--lg-muted)" }}>{text(language, "心跳明细保留天数（1–30 天）", "Heartbeat Logs (1–30d)")}</span>
+                    <input
+                      className="lg-input mono"
+                      type="number"
+                      min={1}
+                      max={30}
+                      value={retentionForm.heartbeats_days}
+                      onChange={(e) => setRetentionForm((prev) => ({ ...prev, heartbeats_days: Number(e.target.value) || 1 }))}
+                    />
+                  </label>
+                  <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                    <span style={{ color: "var(--lg-muted)" }}>{text(language, "已处理/低危告警保留天数（7–365 天）", "Resolved/Low Alerts (7–365d)")}</span>
+                    <input
+                      className="lg-input mono"
+                      type="number"
+                      min={7}
+                      max={365}
+                      value={retentionForm.resolved_events_days}
+                      onChange={(e) => setRetentionForm((prev) => ({ ...prev, resolved_events_days: Number(e.target.value) || 30 }))}
+                    />
+                  </label>
+                  <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                    <span style={{ color: "var(--lg-muted)" }}>{text(language, "命令回执与 AI 历史报告（7–365 天）", "Commands & AI Reports (7–365d)")}</span>
+                    <input
+                      className="lg-input mono"
+                      type="number"
+                      min={7}
+                      max={365}
+                      value={retentionForm.commands_and_ai_days}
+                      onChange={(e) => setRetentionForm((prev) => ({ ...prev, commands_and_ai_days: Number(e.target.value) || 30 }))}
+                    />
+                  </label>
+                  <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                    <span style={{ color: "var(--lg-muted)" }}>{text(language, "安全操作审计日志（30–3650 天）", "Audit Logs (30–3650d)")}</span>
+                    <input
+                      className="lg-input mono"
+                      type="number"
+                      min={30}
+                      max={3650}
+                      value={retentionForm.audit_days}
+                      onChange={(e) => setRetentionForm((prev) => ({ ...prev, audit_days: Number(e.target.value) || 90 }))}
+                    />
+                  </label>
+                </div>
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    className="lg-btn primary"
+                    type="button"
+                    disabled={savingRetention || runningCleanup}
+                    onClick={() => void saveRetentionPolicy()}
+                  >
+                    <Check size={14} /> {savingRetention ? text(language, "保存中...", "Saving...") : text(language, "保存留存策略", "Save Retention Policy")}
+                  </button>
+                  <button
+                    className="lg-btn"
+                    type="button"
+                    disabled={runningCleanup || savingRetention}
+                    onClick={() => void handleRunRetentionCleanup()}
+                  >
+                    <Trash2 size={14} /> {runningCleanup ? text(language, "清理压缩中...", "Cleaning & Vacuuming...") : text(language, "立即清理并压缩数据库", "Run Cleanup & Compact Now")}
+                  </button>
+                </div>
               </div>
             </div>
           )}

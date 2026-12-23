@@ -959,8 +959,10 @@ async fn async_main() -> Result<()> {
 
 /// Periodic low-impact memory & telemetry housekeeper:
 /// - Every 5 minutes: shrinks SQLite's page cache and trims freed Linux heap arenas back to the OS.
-/// - Every 6 hours (plus once 2 min after boot): prunes expired auth tokens/nonces/jobs and keeps
-///   raw heartbeat history bounded to the latest 3 days so `panel.db` never bloats unboundedly.
+/// - Every 6 hours (plus once 5 min after boot): if auto-retention is enabled, runs configurable
+///   rolling cleanup of expired heartbeats, resolved/low historical alerts, completed commands,
+///   historical AI reports, and expired audit logs (while preserving all open high/critical alerts,
+///   pending proposals, security memories, suppression rules, and user accounts).
 fn spawn_memory_and_retention_housekeeper(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(300));
@@ -970,47 +972,37 @@ fn spawn_memory_and_retention_housekeeper(state: AppState) {
             ticker.tick().await;
             tick_count = tick_count.wrapping_add(1);
             let run_retention = tick_count == 1 || tick_count % 72 == 0; // boot+5m, then every 6h
+            let mut deleted_any = false;
             if let Ok(conn) = state.repo.connection.lock() {
                 if run_retention {
-                    let now = Utc::now();
-                    let now_str = now.to_rfc3339();
-                    let now_unix = now.timestamp();
-                    let hb_cutoff = (now - chrono::Duration::days(3)).to_rfc3339();
-                    let job_cutoff = (now - chrono::Duration::days(14)).to_rfc3339();
-                    let _ = conn.execute(
-                        "DELETE FROM sessions WHERE expires_at < ?1 OR (revoked_at IS NOT NULL AND revoked_at < ?2)",
-                        rusqlite::params![now_str, job_cutoff],
-                    );
-                    let _ = conn.execute(
-                        "DELETE FROM mfa_challenges WHERE expires_at < ?1",
-                        rusqlite::params![now_str],
-                    );
-                    let _ = conn.execute(
-                        "DELETE FROM ingest_nonces WHERE expires_at < ?1",
-                        rusqlite::params![now_unix],
-                    );
-                    let _ = conn.execute(
-                        "DELETE FROM notification_jobs WHERE state IN ('sent', 'suppressed', 'failed') AND updated_at < ?1",
-                        rusqlite::params![job_cutoff],
-                    );
-                    let deleted_hb = conn
-                        .execute(
-                            "DELETE FROM heartbeats WHERE received_at < ?1",
-                            rusqlite::params![hb_cutoff],
-                        )
-                        .unwrap_or(0);
-                    let _ = conn.execute_batch(
-                        "PRAGMA wal_checkpoint(TRUNCATE);
-                         PRAGMA optimize;",
-                    );
-                    if deleted_hb > 0 {
-                        info!(
-                            heartbeats_pruned = deleted_hb,
-                            "panel housekeeper pruned stale heartbeats and checkpointed WAL"
-                        );
+                    let policy = backup::load_retention_policy(&conn);
+                    if policy.auto_enabled {
+                        match backup::run_panel_retention_cleanup(&conn, &policy, "auto", false) {
+                            Ok(report) => {
+                                if report.total_deleted > 0 || report.vacuumed {
+                                    deleted_any = report.total_deleted > 0;
+                                    info!(
+                                        total_deleted = report.total_deleted,
+                                        heartbeats = report.heartbeats_deleted,
+                                        findings = report.findings_deleted,
+                                        commands = report.commands_deleted,
+                                        ai_records = report.ai_records_deleted,
+                                        audit_logs = report.audit_logs_deleted,
+                                        vacuumed = report.vacuumed,
+                                        "panel retention housekeeper completed"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "panel retention housekeeper failed");
+                            }
+                        }
                     }
                 }
                 let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+            if deleted_any {
+                invalidate_summary_cache(&state);
             }
             sentinel_core::mem_tune::trim_heap_to_os();
         }
@@ -1176,6 +1168,16 @@ fn build_router(
             get(v2_api::system_settings_get)
                 .put(v2_api::system_settings_update)
                 .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/system/retention",
+            get(v2_api::system_retention_get)
+                .put(v2_api::system_retention_update)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/system/retention/run",
+            post(v2_api::system_retention_run).layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route(
             "/api/v2/enrollments",

@@ -1117,6 +1117,55 @@ export interface V2SystemSettings {
   server_time: string;
 }
 
+export interface V2RetentionPolicy {
+  auto_enabled: boolean;
+  heartbeats_days: number;
+  resolved_events_days: number;
+  commands_and_ai_days: number;
+  audit_days: number;
+}
+
+export interface V2RetentionCleanupReport {
+  ran_at: string;
+  trigger: string;
+  sessions_deleted: number;
+  challenges_deleted: number;
+  nonces_deleted: number;
+  jobs_deleted: number;
+  heartbeats_deleted: number;
+  findings_deleted: number;
+  incidents_deleted: number;
+  drifts_deleted: number;
+  reviews_deleted: number;
+  commands_deleted: number;
+  ai_records_deleted: number;
+  audit_logs_deleted: number;
+  probe_sources_deleted: number;
+  total_deleted: number;
+  vacuumed: boolean;
+  db_bytes_before: number;
+  db_bytes_after: number;
+}
+
+export interface V2RetentionStatus {
+  policy: V2RetentionPolicy;
+  last_run_at: string;
+  last_summary: V2RetentionCleanupReport | null;
+  storage: {
+    db_bytes: number;
+    wal_bytes: number;
+    reclaimable_bytes: number;
+    agent_releases_bytes: number;
+    heartbeats_count: number;
+    findings_count: number;
+    incidents_count: number;
+    drifts_count: number;
+    commands_count: number;
+    audit_log_count: number;
+    ai_records_count: number;
+  };
+}
+
 export interface V2EventGroupItem {
   group_key: string;
   node_id: string;

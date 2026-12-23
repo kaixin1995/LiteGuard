@@ -38,6 +38,9 @@ import type {
   V2PolicyVersion,
   V2RotatedKeyResult,
   V2SystemHealth,
+  V2RetentionCleanupReport,
+  V2RetentionPolicy,
+  V2RetentionStatus,
   V2SystemSettings,
   V2WhitelistEntry,
   ControlPolicyBody,
@@ -1214,6 +1217,28 @@ export async function updateSystemSettingsV2(
   return fetchV2Json("/system/settings", {
     method: "PUT",
     body: JSON.stringify({ display_timezone }),
+  });
+}
+
+export async function fetchSystemRetentionV2(): Promise<V2RetentionStatus> {
+  return fetchV2Json("/system/retention");
+}
+
+export async function updateSystemRetentionV2(
+  policy: Partial<V2RetentionPolicy>,
+): Promise<V2RetentionStatus> {
+  return fetchV2Json("/system/retention", {
+    method: "PUT",
+    body: JSON.stringify(policy),
+  });
+}
+
+export async function runSystemRetentionCleanupV2(): Promise<{
+  report: V2RetentionCleanupReport;
+  retention: V2RetentionStatus;
+}> {
+  return fetchV2Json("/system/retention/run", {
+    method: "POST",
   });
 }
 

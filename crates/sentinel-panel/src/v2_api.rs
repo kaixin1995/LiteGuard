@@ -1256,3 +1256,194 @@ pub(super) async fn system_settings_update(
         serialize_system_settings(&updated_tz, &state.default_timezone),
     ))
 }
+
+#[derive(Debug, Deserialize)]
+pub(super) struct UpdateRetentionPolicyRequest {
+    auto_enabled: Option<bool>,
+    heartbeats_days: Option<i64>,
+    resolved_events_days: Option<i64>,
+    commands_and_ai_days: Option<i64>,
+    audit_days: Option<i64>,
+}
+
+pub(super) async fn system_retention_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) = require_session(&state, &headers, &request_id).await?;
+    if !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "仅管理员可查看数据清理策略",
+            &request_id,
+        ));
+    }
+    let payload = {
+        let conn = state.repo.connection.lock().map_err(|_| {
+            V2ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_lock_error",
+                "数据库连接锁异常",
+                &request_id,
+            )
+        })?;
+        crate::backup::build_retention_status_json(&conn, &state.agent_releases_dir)
+    };
+    Ok(json_with_request_id(&request_id, payload))
+}
+
+pub(super) async fn system_retention_update(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateRetentionPolicyRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    if !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "仅管理员可修改数据清理策略",
+            &request_id,
+        ));
+    }
+
+    let (saved, payload) = {
+        let conn = state.repo.connection.lock().map_err(|_| {
+            V2ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_lock_error",
+                "数据库连接锁异常",
+                &request_id,
+            )
+        })?;
+        let current = crate::backup::load_retention_policy(&conn);
+        let next = crate::backup::PanelRetentionPolicy {
+            auto_enabled: body.auto_enabled.unwrap_or(current.auto_enabled),
+            heartbeats_days: body.heartbeats_days.unwrap_or(current.heartbeats_days),
+            resolved_events_days: body
+                .resolved_events_days
+                .unwrap_or(current.resolved_events_days),
+            commands_and_ai_days: body
+                .commands_and_ai_days
+                .unwrap_or(current.commands_and_ai_days),
+            audit_days: body.audit_days.unwrap_or(current.audit_days),
+        };
+        let saved = crate::backup::save_retention_policy(&conn, next).map_err(|e| {
+            V2ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "retention_save_failed",
+                format!("保存清理策略失败: {e}"),
+                &request_id,
+            )
+        })?;
+        let status = crate::backup::build_retention_status_json(&conn, &state.agent_releases_dir);
+        (saved, status)
+    };
+
+    let client_ip =
+        effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&actor.id),
+            actor: &actor.username,
+            action: "retention_policy_updated",
+            target_type: "system_settings",
+            target_id: "retention_policy",
+            result: "success",
+            detail: json!(saved),
+            source_ip: &client_ip,
+            request_id: &request_id,
+        })
+        .await;
+
+    Ok(json_with_request_id(&request_id, payload))
+}
+
+pub(super) async fn system_retention_run(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, false).await?;
+    if !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "仅管理员可执行数据清理",
+            &request_id,
+        ));
+    }
+
+    let (report, status_payload) = {
+        let conn = state.repo.connection.lock().map_err(|_| {
+            V2ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_lock_error",
+                "数据库连接锁异常",
+                &request_id,
+            )
+        })?;
+        let policy = crate::backup::load_retention_policy(&conn);
+        let report = crate::backup::run_panel_retention_cleanup(&conn, &policy, "manual", true)
+            .map_err(|e| {
+                V2ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "retention_cleanup_failed",
+                    format!("执行数据清理失败: {e}"),
+                    &request_id,
+                )
+            })?;
+        let status = crate::backup::build_retention_status_json(&conn, &state.agent_releases_dir);
+        (report, status)
+    };
+    sentinel_core::mem_tune::trim_heap_to_os();
+
+    let client_ip =
+        effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&actor.id),
+            actor: &actor.username,
+            action: "retention_cleanup_executed",
+            target_type: "system_settings",
+            target_id: "retention_policy",
+            result: "success",
+            detail: json!({
+                "total_deleted": report.total_deleted,
+                "heartbeats_deleted": report.heartbeats_deleted,
+                "findings_deleted": report.findings_deleted,
+                "commands_deleted": report.commands_deleted,
+                "ai_records_deleted": report.ai_records_deleted,
+                "audit_logs_deleted": report.audit_logs_deleted,
+                "vacuumed": report.vacuumed,
+                "db_bytes_before": report.db_bytes_before,
+                "db_bytes_after": report.db_bytes_after,
+            }),
+            source_ip: &client_ip,
+            request_id: &request_id,
+        })
+        .await;
+
+    invalidate_summary_cache(&state);
+    let _ = state.events.send(PanelStreamEvent::refresh_datasets(
+        PanelRole::Public,
+        vec!["summary", "events"],
+    ));
+
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "report": report,
+            "retention": status_payload,
+        }),
+    ))
+}
