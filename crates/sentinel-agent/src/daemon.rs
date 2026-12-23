@@ -121,6 +121,7 @@ pub async fn run_daemon(
                 }
             }
         }
+        sentinel_core::mem_tune::trim_heap_to_os();
 
         let interval = Duration::from_secs(config.agent.effective_scan_interval_seconds());
         let deadline = tokio::time::Instant::now() + interval;

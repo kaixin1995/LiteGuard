@@ -401,21 +401,25 @@ fn argon2_instance() -> Argon2<'static> {
 
 pub(crate) fn hash_password_sync(password: &str) -> Result<String, super::PanelApiError> {
     let salt = SaltString::generate(&mut OsRng);
-    argon2_instance()
+    let result = argon2_instance()
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
         .map_err(|err| {
             super::PanelApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, "kdf_failed", err)
-        })
+        });
+    sentinel_core::mem_tune::trim_heap_to_os();
+    result
 }
 
 pub(crate) fn verify_password_sync(password: &str, stored_hash: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(stored_hash) else {
         return false;
     };
-    argon2_instance()
+    let ok = argon2_instance()
         .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
+        .is_ok();
+    sentinel_core::mem_tune::trim_heap_to_os();
+    ok
 }
 
 pub(crate) fn validate_username(raw: &str) -> Result<(String, String), super::PanelApiError> {

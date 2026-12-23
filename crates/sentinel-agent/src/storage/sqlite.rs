@@ -1044,6 +1044,13 @@ impl StorageClearTarget {
 fn configure_connection(conn: &Connection) -> SentinelResult<()> {
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
         .map_err(|err| SentinelError::Storage(err.to_string()))?;
+    conn.execute_batch(
+        "PRAGMA cache_size = -512;
+         PRAGMA temp_store = FILE;
+         PRAGMA journal_size_limit = 4194304;
+         PRAGMA mmap_size = 0;",
+    )
+    .map_err(|err| SentinelError::Storage(err.to_string()))?;
     Ok(())
 }
 

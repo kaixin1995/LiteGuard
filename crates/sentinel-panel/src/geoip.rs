@@ -29,10 +29,94 @@ pub(super) struct PanelGeoLocation {
     pub source: Option<String>,
 }
 
+#[derive(Debug)]
+enum GeoMmdbReader {
+    #[cfg(unix)]
+    Mmap(Reader<maxminddb::Mmap>),
+    ReadFile(Reader<Vec<u8>>),
+}
+
+impl GeoMmdbReader {
+    fn open(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            // SAFETY: MMDB updates use atomic write-to-temp + rename, so the mapped
+            // inode is never mutated in place while mapped. If mmap fails (e.g. virtual
+            // filesystem), fall back cleanly to heap read.
+            if let Ok(reader) = unsafe { Reader::open_mmap(path) } {
+                return Ok(Self::Mmap(reader));
+            }
+        }
+        let reader = Reader::open_readfile(path)?;
+        Ok(Self::ReadFile(reader))
+    }
+
+    fn lookup_city_or_country(&self, ip: IpAddr, location: &mut PanelGeoLocation) {
+        fn decode_city_or_country<S: AsRef<[u8]>>(
+            reader: &Reader<S>,
+            ip: IpAddr,
+            location: &mut PanelGeoLocation,
+        ) {
+            if let Ok(result) = reader.lookup(ip) {
+                if let Ok(Some(city)) = result.decode::<geoip2::City>() {
+                    location.country_code = city
+                        .country
+                        .iso_code
+                        .or(city.registered_country.iso_code)
+                        .and_then(normalize_country_code);
+                    location.country = pick_localized_name(&city.country.names)
+                        .or_else(|| pick_localized_name(&city.registered_country.names));
+                    location.region = city
+                        .subdivisions
+                        .first()
+                        .and_then(|item| pick_localized_name(&item.names));
+                    location.city = pick_localized_name(&city.city.names);
+                } else if let Ok(Some(country)) = result.decode::<geoip2::Country>() {
+                    location.country_code = country
+                        .country
+                        .iso_code
+                        .or(country.registered_country.iso_code)
+                        .and_then(normalize_country_code);
+                    location.country = pick_localized_name(&country.country.names)
+                        .or_else(|| pick_localized_name(&country.registered_country.names));
+                }
+            }
+        }
+        match self {
+            #[cfg(unix)]
+            Self::Mmap(r) => decode_city_or_country(r, ip, location),
+            Self::ReadFile(r) => decode_city_or_country(r, ip, location),
+        }
+    }
+
+    fn lookup_asn(&self, ip: IpAddr, location: &mut PanelGeoLocation) {
+        fn decode_asn<S: AsRef<[u8]>>(
+            reader: &Reader<S>,
+            ip: IpAddr,
+            location: &mut PanelGeoLocation,
+        ) {
+            if let Ok(result) = reader.lookup(ip) {
+                if let Ok(Some(asn)) = result.decode::<geoip2::Asn>() {
+                    location.asn = asn
+                        .autonomous_system_number
+                        .map(|number| format!("AS{number}"));
+                    location.organization =
+                        asn.autonomous_system_organization.and_then(safe_geo_text);
+                }
+            }
+        }
+        match self {
+            #[cfg(unix)]
+            Self::Mmap(r) => decode_asn(r, ip, location),
+            Self::ReadFile(r) => decode_asn(r, ip, location),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct PanelGeoIpResolver {
-    city: Option<Reader<Vec<u8>>>,
-    asn: Option<Reader<Vec<u8>>>,
+    city: Option<GeoMmdbReader>,
+    asn: Option<GeoMmdbReader>,
     city_path: Option<PathBuf>,
     asn_path: Option<PathBuf>,
 }
@@ -43,14 +127,14 @@ impl PanelGeoIpResolver {
         let clean_asn = asn_path.filter(|p| !p.as_os_str().is_empty());
         let city = match clean_city {
             Some(path) => Some(
-                Reader::open_readfile(path)
+                GeoMmdbReader::open(path)
                     .with_context(|| format!("open GeoIP city database {}", path.display()))?,
             ),
             None => None,
         };
         let asn = match clean_asn {
             Some(path) => Some(
-                Reader::open_readfile(path)
+                GeoMmdbReader::open(path)
                     .with_context(|| format!("open GeoIP ASN database {}", path.display()))?,
             ),
             None => None,
@@ -81,7 +165,7 @@ impl PanelGeoIpResolver {
                 "Country.mmdb",
             ];
             for path in find_existing_mmdb(&search_dirs, CITY_CANDIDATES) {
-                match Reader::open_readfile(&path) {
+                match GeoMmdbReader::open(&path) {
                     Ok(reader) => {
                         resolver.city = Some(reader);
                         resolver.city_path = Some(path);
@@ -98,7 +182,7 @@ impl PanelGeoIpResolver {
             const ASN_CANDIDATES: &[&str] =
                 &["GeoLite2-ASN.mmdb", "dbip-asn-lite.mmdb", "ASN.mmdb"];
             for path in find_existing_mmdb(&search_dirs, ASN_CANDIDATES) {
-                match Reader::open_readfile(&path) {
+                match GeoMmdbReader::open(&path) {
                     Ok(reader) => {
                         resolver.asn = Some(reader);
                         resolver.asn_path = Some(path);
@@ -142,41 +226,10 @@ impl PanelGeoIpResolver {
         }
         let mut location = PanelGeoLocation::default();
         if let Some(reader) = &self.city {
-            if let Ok(result) = reader.lookup(norm) {
-                if let Ok(Some(city)) = result.decode::<geoip2::City>() {
-                    location.country_code = city
-                        .country
-                        .iso_code
-                        .or(city.registered_country.iso_code)
-                        .and_then(normalize_country_code);
-                    location.country = pick_localized_name(&city.country.names)
-                        .or_else(|| pick_localized_name(&city.registered_country.names));
-                    location.region = city
-                        .subdivisions
-                        .first()
-                        .and_then(|item| pick_localized_name(&item.names));
-                    location.city = pick_localized_name(&city.city.names);
-                } else if let Ok(Some(country)) = result.decode::<geoip2::Country>() {
-                    location.country_code = country
-                        .country
-                        .iso_code
-                        .or(country.registered_country.iso_code)
-                        .and_then(normalize_country_code);
-                    location.country = pick_localized_name(&country.country.names)
-                        .or_else(|| pick_localized_name(&country.registered_country.names));
-                }
-            }
+            reader.lookup_city_or_country(norm, &mut location);
         }
         if let Some(reader) = &self.asn {
-            if let Ok(result) = reader.lookup(norm) {
-                if let Ok(Some(asn)) = result.decode::<geoip2::Asn>() {
-                    location.asn = asn
-                        .autonomous_system_number
-                        .map(|number| format!("AS{number}"));
-                    location.organization =
-                        asn.autonomous_system_organization.and_then(safe_geo_text);
-                }
-            }
+            reader.lookup_asn(norm, &mut location);
         }
         if location.has_location() {
             location.source = Some("mmdb".to_string());
@@ -725,11 +778,13 @@ pub(super) async fn sync_default_country_mmdb(
     }
     let bytes = read_bounded_bytes(resp, MAX_MMDB_DOWNLOAD_BYTES).await?;
     let size = bytes.len();
-    Reader::from_source(bytes.clone())
+    Reader::from_source(bytes.as_slice())
         .map_err(|e| format!("downloaded file is not a valid MaxMind MMDB: {e}"))?;
     let dest = geoip_dir.join("Country.mmdb");
     let tmp = geoip_dir.join("Country.mmdb.tmp");
     std::fs::write(&tmp, &bytes).map_err(|e| format!("write MMDB temp file: {e}"))?;
+    drop(bytes);
+    sentinel_core::mem_tune::trim_heap_to_os();
     std::fs::rename(&tmp, &dest).map_err(|e| format!("activate Country.mmdb: {e}"))?;
     Ok((dest, size))
 }

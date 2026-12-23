@@ -665,7 +665,7 @@ export function PanelApp() {
         <div className="lg-sidebar-foot">
           <div className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span>{text(language, "服务端版本", "Server")}</span>
-            <strong>v{String((settings as unknown as { version?: string })?.version || "0.9.6")}</strong>
+            <strong>v{String((settings as unknown as { version?: string })?.version || "0.9.7")}</strong>
           </div>
         </div>
       </aside>

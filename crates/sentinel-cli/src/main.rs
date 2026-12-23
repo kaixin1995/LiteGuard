@@ -174,9 +174,18 @@ enum Command {
     Menu,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    sentinel_core::mem_tune::configure_low_memory_allocator();
     install_broken_pipe_panic_hook();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(2)
+        .thread_keep_alive(std::time::Duration::from_secs(15))
+        .enable_all()
+        .build()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     init_logging(&cli.log_level)?;
 

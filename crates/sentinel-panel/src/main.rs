@@ -699,8 +699,29 @@ fn panel_write_body_limit(max_body_bytes: usize, configured_write_bytes: usize) 
     write_bytes.min(max_body_bytes.max(1))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn panel_worker_threads() -> usize {
+    std::env::var("PANEL_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 8))
+        .unwrap_or(2)
+}
+
+fn main() -> Result<()> {
+    // Tune Linux glibc allocator BEFORE spawning Tokio worker threads so per-thread
+    // arenas and mmap thresholds stay bounded for small steady-state RSS.
+    sentinel_core::mem_tune::configure_low_memory_allocator();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(panel_worker_threads())
+        .max_blocking_threads(4)
+        .thread_keep_alive(Duration::from_secs(15))
+        .enable_all()
+        .build()
+        .context("build panel tokio runtime")?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt().with_target(false).init();
     let repo = Repository::connect(args.database_backend, &args.database_url).await?;
@@ -924,6 +945,7 @@ async fn main() -> Result<()> {
         panel_write_body_limit(args.max_body_bytes, args.panel_write_max_body_bytes);
     notify_v2::spawn_notification_worker(state.clone());
     ai_bot::spawn_butler_patrol_scheduler(state.clone());
+    spawn_memory_and_retention_housekeeper(state.clone());
     let app = build_router(state, &web_dir, write_body_limit, args.max_body_bytes);
     info!(bind = %args.bind, "LiteGuard panel started");
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
@@ -933,6 +955,66 @@ async fn main() -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// Periodic low-impact memory & telemetry housekeeper:
+/// - Every 5 minutes: shrinks SQLite's page cache and trims freed Linux heap arenas back to the OS.
+/// - Every 6 hours (plus once 2 min after boot): prunes expired auth tokens/nonces/jobs and keeps
+///   raw heartbeat history bounded to the latest 3 days so `panel.db` never bloats unboundedly.
+fn spawn_memory_and_retention_housekeeper(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(300));
+        ticker.tick().await; // skip immediate boot tick
+        let mut tick_count: u64 = 0;
+        loop {
+            ticker.tick().await;
+            tick_count = tick_count.wrapping_add(1);
+            let run_retention = tick_count == 1 || tick_count % 72 == 0; // boot+5m, then every 6h
+            if let Ok(conn) = state.repo.connection.lock() {
+                if run_retention {
+                    let now = Utc::now();
+                    let now_str = now.to_rfc3339();
+                    let now_unix = now.timestamp();
+                    let hb_cutoff = (now - chrono::Duration::days(3)).to_rfc3339();
+                    let job_cutoff = (now - chrono::Duration::days(14)).to_rfc3339();
+                    let _ = conn.execute(
+                        "DELETE FROM sessions WHERE expires_at < ?1 OR (revoked_at IS NOT NULL AND revoked_at < ?2)",
+                        rusqlite::params![now_str, job_cutoff],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM mfa_challenges WHERE expires_at < ?1",
+                        rusqlite::params![now_str],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM ingest_nonces WHERE expires_at < ?1",
+                        rusqlite::params![now_unix],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM notification_jobs WHERE state IN ('sent', 'suppressed', 'failed') AND updated_at < ?1",
+                        rusqlite::params![job_cutoff],
+                    );
+                    let deleted_hb = conn
+                        .execute(
+                            "DELETE FROM heartbeats WHERE received_at < ?1",
+                            rusqlite::params![hb_cutoff],
+                        )
+                        .unwrap_or(0);
+                    let _ = conn.execute_batch(
+                        "PRAGMA wal_checkpoint(TRUNCATE);
+                         PRAGMA optimize;",
+                    );
+                    if deleted_hb > 0 {
+                        info!(
+                            heartbeats_pruned = deleted_hb,
+                            "panel housekeeper pruned stale heartbeats and checkpointed WAL"
+                        );
+                    }
+                }
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+            sentinel_core::mem_tune::trim_heap_to_os();
+        }
+    });
 }
 
 fn build_router(

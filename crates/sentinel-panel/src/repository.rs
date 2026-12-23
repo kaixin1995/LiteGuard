@@ -9,7 +9,11 @@ impl Repository {
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
                  PRAGMA journal_mode = WAL;
-                 PRAGMA busy_timeout = 5000;",
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA cache_size = -1024;
+                 PRAGMA temp_store = FILE;
+                 PRAGMA journal_size_limit = 8388608;
+                 PRAGMA mmap_size = 0;",
             )
             .with_context(|| format!("configure sqlite pragmas: {path}"))?;
         Ok(Self {
@@ -142,6 +146,16 @@ impl Repository {
                 "idx_node_live_network_node",
                 "node_live_network",
                 "node_id, direction, updated_at",
+            ),
+            (
+                "idx_heartbeats_received_at",
+                "heartbeats",
+                "received_at DESC",
+            ),
+            (
+                "idx_heartbeats_node_received",
+                "heartbeats",
+                "node_id, received_at DESC",
             ),
         ] {
             self.ensure_index(name, table, columns).await?;

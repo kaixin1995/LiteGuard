@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 pub(super) const MAX_AGENT_RELEASE_BYTES: usize = 100 * 1024 * 1024;
 const MIN_AGENT_RELEASE_BYTES: usize = 64 * 1024;
+const MAX_RETAINED_RELEASES_PER_ARCH: usize = 3;
 const BOOTSTRAP_SYSTEMD_UNIT: &str = include_str!("../../../packaging/systemd/vps-sentinel.service");
 
 #[derive(Debug, Deserialize)]
@@ -255,6 +256,36 @@ pub(super) fn publish_agent_release_bytes(
                 e.to_string(),
             )
         })?;
+        // Auto-prune older inactive binaries per (os, arch) so release storage never grows unboundedly.
+        let mut stale_rows: Vec<(String, String)> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, filename FROM agent_releases
+             WHERE os = 'linux' AND arch = ?1
+             ORDER BY is_active DESC, created_at DESC",
+        ) {
+            if let Ok(iter) = stmt.query_map(params![detected_arch], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (idx, item) in iter.flatten().enumerate() {
+                    if idx >= MAX_RETAINED_RELEASES_PER_ARCH {
+                        stale_rows.push(item);
+                    }
+                }
+            }
+        }
+        for (old_id, old_file) in stale_rows {
+            let _ = conn.execute("DELETE FROM agent_releases WHERE id = ?1", params![old_id]);
+            let still_referenced: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM agent_releases WHERE filename = ?1",
+                    params![old_file],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            if still_referenced == 0 {
+                let _ = fs::remove_file(releases_dir.join(&old_file));
+            }
+        }
     }
 
     Ok(AgentReleaseRecord {
@@ -776,32 +807,30 @@ pub(super) async fn agent_release_download(
 
     let (rec, file_path) = load_active_release_for_platform(&state, &os, &arch, &request_id)?;
     let ed25519_sig = sign_release_record(&state, &rec);
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&file_path))
-        .await
-        .map_err(|e| {
-            V2ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "release_read_failed",
-                format!("读取采集端安装包线程失败: {e}"),
-                &request_id,
-            )
-        })?
-        .map_err(|e| {
-            V2ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "release_read_failed",
-                format!("读取采集端安装包失败: {e}"),
-                &request_id,
-            )
-        })?;
+    // Stream binary in 64 KiB chunks instead of loading the entire 15-20 MiB ELF into RAM.
+    let file = tokio::fs::File::open(&file_path).await.map_err(|e| {
+        V2ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "release_read_failed",
+            format!("读取采集端安装包失败: {e}"),
+            &request_id,
+        )
+    })?;
+    let file_len = file.metadata().await.ok().map(|m| m.len());
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
 
-    let mut resp = Response::new(Body::from(bytes));
+    let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     let hdrs = resp.headers_mut();
     hdrs.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    if let Some(len) = file_len {
+        if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+            hdrs.insert(header::CONTENT_LENGTH, val);
+        }
+    }
     hdrs.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),

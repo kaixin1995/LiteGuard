@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS heartbeats (
   scan_json TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_heartbeats_received_at ON heartbeats(received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_heartbeats_node_received ON heartbeats(node_id, received_at DESC);
+
 CREATE TABLE IF NOT EXISTS findings (
   id TEXT PRIMARY KEY,
   node_id TEXT NOT NULL,
