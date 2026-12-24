@@ -6,9 +6,11 @@ import {
   ArrowLeft,
   ArrowUpCircle,
   Bot,
+  Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
   Database,
   HardDrive,
@@ -16,10 +18,12 @@ import {
   Lock,
   MemoryStick,
   Network,
+  PowerOff,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useState } from "react";
@@ -31,6 +35,7 @@ import {
   SeverityBadge,
   StatePanel,
   categoryLabel,
+  copyTextToClipboard,
   eventStatusLabel,
   text,
 } from "@/components/ConsoleCommon";
@@ -38,12 +43,17 @@ import { NodeProcessesPanel } from "@/components/NodeProcessesPanel";
 import { LiveNetworkPanel, RecommendedActionsCard } from "@/components/SecurityActions";
 import { SshFirewallControlPanel } from "@/components/SshFirewallControlPanel";
 import {
+  PanelApiError,
   analyzeEventAiV2,
+  createCommandV2,
+  decommissionNodeV2,
+  deleteNodeV2,
   fetchAiAnalysesV2,
   fetchEventDetailV2,
   fetchNodeDetailV2,
   fetchNodeProcessesV2,
   humanCorrectKnowledgeV2,
+  reauthSession,
   refreshNodeProcessesV2,
   restoreQuarantineFileV2,
   revokeNodeV2,
@@ -792,6 +802,11 @@ export function NodeDetailPanel({
   const [keyBusy, setKeyBusy] = useState(false);
   const [rotatedKey, setRotatedKey] = useState<V2RotatedKeyResult | null>(null);
   const [keyNotice, setKeyNotice] = useState("");
+  const [copiedUninstall, setCopiedUninstall] = useState(false);
+  const [needUninstallReauth, setNeedUninstallReauth] = useState(false);
+  const [uninstallPwd, setUninstallPwd] = useState("");
+  const [uninstallMfa, setUninstallMfa] = useState("");
+  const [uninstallReauthBusy, setUninstallReauthBusy] = useState(false);
 
   useEffect(() => {
     setDetail(null);
@@ -905,6 +920,133 @@ export function NodeDetailPanel({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setKeyBusy(false);
+    }
+  }
+
+  async function handleDecommissionNode() {
+    if (!detail) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(
+        text(
+          language,
+          `确定将「${detail.node.node_name}」设为下线吗？\n\n下线后会立即吊销该节点凭据、取消待执行指令，并从活跃服务器列表与离线告警中移除（可在「已下线」中随时彻底删除）。`,
+          `Decommission "${detail.node.node_name}"? Credentials will be revoked and it will be removed from active fleet & offline alerts.`,
+        ),
+      )
+    ) {
+      return;
+    }
+    setKeyBusy(true);
+    setError("");
+    setKeyNotice("");
+    try {
+      await decommissionNodeV2(nodeId, { revoke_credentials: true, reason: "manual decommission" });
+      await onUpdated();
+      onBack();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function handleDeleteNode() {
+    if (!detail) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(
+        text(
+          language,
+          `确定彻底删除节点「${detail.node.node_name}」及其全部历史告警、体检和心跳数据吗？此操作不可撤销。`,
+          `Permanently delete "${detail.node.node_name}" and all associated history? This cannot be undone.`,
+        ),
+      )
+    ) {
+      return;
+    }
+    setKeyBusy(true);
+    setError("");
+    try {
+      await deleteNodeV2(nodeId);
+      await onUpdated();
+      onBack();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function executeRemoteUninstall(skipConfirm = false) {
+    if (!detail) return;
+    if (
+      !skipConfirm &&
+      typeof window !== "undefined" &&
+      !window.confirm(
+        text(
+          language,
+          `确定向「${detail.node.node_name}」下发远程卸载指令吗？\n\n节点将在收到指令 3 秒后自动停止服务、清理 LiteGuard 防火墙链与程序文件（不影响 SSH 登录与中心面板）。`,
+          `Remotely uninstall LiteGuard agent on "${detail.node.node_name}"? SSH access is unaffected.`,
+        ),
+      )
+    ) {
+      return;
+    }
+    setKeyBusy(true);
+    setError("");
+    setKeyNotice("");
+    try {
+      await createCommandV2({
+        node_id: nodeId,
+        command_type: "remediate_risk",
+        args: { action: "uninstall_agent" },
+        expires_in_seconds: 300,
+      });
+      setNeedUninstallReauth(false);
+      setKeyNotice(
+        text(
+          language,
+          "已下发签名远程卸载指令！客户端将在下个心跳（约 4 秒内）完成自卸载；随后可点击右上角「一键下线」或「彻底删除」从面板移除记录。",
+          "Signed remote uninstall command queued. The agent will self-uninstall within ~4 seconds.",
+        ),
+      );
+      await load(true);
+    } catch (err) {
+      if (err instanceof PanelApiError && err.code === "reauth_required") {
+        setNeedUninstallReauth(true);
+      } else if (err instanceof PanelApiError && err.code === "totp_required") {
+        setError(
+          text(
+            language,
+            "远程卸载需要管理员先在「系统设置 -> 账号与权限」开启 TOTP；或者直接点击「复制终端卸载命令」到目标主机终端运行。",
+            "Enable Admin TOTP under Settings -> Account for remote uninstall, or copy the terminal uninstall command.",
+          ),
+        );
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function submitUninstallReauth(e: React.FormEvent) {
+    e.preventDefault();
+    setUninstallReauthBusy(true);
+    setError("");
+    try {
+      await reauthSession({
+        current_password: uninstallPwd,
+        mfa_code: uninstallMfa.trim() || undefined,
+      });
+      setUninstallPwd("");
+      setUninstallMfa("");
+      await executeRemoteUninstall(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUninstallReauthBusy(false);
     }
   }
 
@@ -1313,12 +1455,16 @@ export function NodeDetailPanel({
                   {isAdmin && (
                     <form className="lg-card" onSubmit={saveMeta}>
                       <div className="lg-card-head">
-                        <h3>{text(language, "节点分组与显示名称", "Node Group & Label")}</h3>
-                        <button className="lg-btn sm" type="button" disabled={savingMeta} onClick={() => void toggleArchive()}>
-                          {detail.node.meta_status === "archived"
-                            ? text(language, "取消归档", "Unarchive")
-                            : text(language, "归档节点", "Archive Node")}
-                        </button>
+                        <h3>{text(language, "节点管理 · 下线与卸载", "Node Lifecycle & Uninstall")}</h3>
+                        {detail.node.status === "archived" ? (
+                          <button className="lg-btn sm" type="button" disabled={savingMeta} onClick={() => void toggleArchive()}>
+                            {text(language, "恢复上线", "Restore")}
+                          </button>
+                        ) : (
+                          <button className="lg-btn sm" type="button" disabled={keyBusy} onClick={() => void handleDecommissionNode()}>
+                            <PowerOff size={13} /> {text(language, "一键下线", "Decommission")}
+                          </button>
+                        )}
                       </div>
                       <div className="lg-card-body">
                         <input
@@ -1337,14 +1483,84 @@ export function NodeDetailPanel({
                           {translate(language, "saveBtn")}
                         </button>
                         <div style={{ borderTop: "1px solid var(--lg-line)", paddingTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
-                          <button className="lg-btn sm" type="button" disabled={keyBusy} onClick={() => void handleRotateKey()}>
-                            {text(language, "轮换节点密钥", "Rotate Node Key")}
+                          {detail.node.status === "fresh" && detail.node.remote_control_enabled && (
+                            <button
+                              className="lg-btn sm danger"
+                              type="button"
+                              disabled={keyBusy}
+                              onClick={() => void executeRemoteUninstall(false)}
+                            >
+                              <Trash2 size={12} /> {text(language, "远程卸载客户端", "Remote Uninstall")}
+                            </button>
+                          )}
+                          <button
+                            className="lg-btn sm"
+                            type="button"
+                            onClick={() => {
+                              const origin = typeof window !== "undefined" ? window.location.origin : "";
+                              const cmd = `curl -fsSL "${origin}/api/v2/agent/uninstall.sh" | sh -c 'if [ "$(id -u)" -eq 0 ]; then sh; else sudo sh; fi'`;
+                              void copyTextToClipboard(cmd).then((ok) => {
+                                if (ok) {
+                                  setCopiedUninstall(true);
+                                  window.setTimeout(() => setCopiedUninstall(false), 2000);
+                                }
+                              });
+                            }}
+                          >
+                            {copiedUninstall ? <Check size={12} /> : <Copy size={12} />}
+                            {copiedUninstall
+                              ? text(language, "已复制卸载命令", "Copied")
+                              : text(language, "复制终端卸载命令", "Copy Uninstall Cmd")}
                           </button>
-                          <button className="lg-btn sm danger" type="button" disabled={keyBusy} onClick={() => void handleRevokeNode()}>
-                            {text(language, "撤销节点认证", "Revoke Node")}
+                          <button className="lg-btn sm" type="button" disabled={keyBusy} onClick={() => void handleRotateKey()}>
+                            {text(language, "轮换密钥", "Rotate Key")}
+                          </button>
+                          <button className="lg-btn sm" type="button" disabled={keyBusy} onClick={() => void handleRevokeNode()}>
+                            {text(language, "吊销凭据", "Revoke")}
+                          </button>
+                          <button className="lg-btn sm danger" type="button" disabled={keyBusy} onClick={() => void handleDeleteNode()}>
+                            <Trash2 size={12} /> {text(language, "彻底删除", "Delete Node")}
                           </button>
                         </div>
-                        {keyNotice && <div className="lg-notice">{keyNotice}</div>}
+                        {needUninstallReauth && (
+                          <div className="lg-notice warn" style={{ display: "grid", gap: 8 }}>
+                            <strong>
+                              <Lock size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
+                              {text(language, "远程卸载二次身份验证", "Re-authenticate to Remote Uninstall")}
+                            </strong>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              <input
+                                className="lg-input"
+                                type="password"
+                                value={uninstallPwd}
+                                onChange={(e) => setUninstallPwd(e.target.value)}
+                                placeholder={text(language, "管理员密码", "Password")}
+                              />
+                              <input
+                                className="lg-input mono"
+                                value={uninstallMfa}
+                                onChange={(e) => setUninstallMfa(e.target.value)}
+                                placeholder={text(language, "TOTP 验证码", "TOTP code")}
+                              />
+                              <button
+                                className="lg-btn sm danger"
+                                type="button"
+                                disabled={uninstallReauthBusy || !uninstallPwd}
+                                onClick={(e) => void submitUninstallReauth(e)}
+                              >
+                                {uninstallReauthBusy ? text(language, "验证中…", "Verifying…") : text(language, "确认下发卸载", "Confirm Uninstall")}
+                              </button>
+                              <button
+                                className="lg-btn sm"
+                                type="button"
+                                onClick={() => setNeedUninstallReauth(false)}
+                              >
+                                {text(language, "取消", "Cancel")}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {keyNotice && <div className="lg-notice success">{keyNotice}</div>}
                         {rotatedKey && (
                           <div className="lg-notice warn" style={{ display: "grid", gap: 4 }}>
                             <strong>{text(language, "新密钥仅显示一次，请妥善更新节点凭据：", "New secret (shown once):")}</strong>

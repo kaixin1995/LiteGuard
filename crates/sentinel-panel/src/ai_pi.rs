@@ -6602,6 +6602,15 @@ pub(super) fn guardrail_filter_copilot_actions(
             let act = args["action"].as_str().unwrap_or("");
             let hc = caps.and_then(|c| c.get("host_control"));
 
+            if act == "uninstall_agent" {
+                blocked.push(json!({
+                    "node_id": nid,
+                    "command_type": act,
+                    "reason": "触发安全护栏：卸载客户端仅限管理员在控制台手动发起，禁止 AI 提议或执行",
+                }));
+                continue;
+            }
+
             if act == "firewall_block_public_port" {
                 let port = args["port"].as_u64().unwrap_or(0);
                 let mut protected: BTreeSet<u64> = [22, 8858, 8859, 10144, 41641].into_iter().collect();

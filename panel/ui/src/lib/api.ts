@@ -886,6 +886,37 @@ export async function revokeNodeV2(nodeId: string): Promise<{ ok: boolean }> {
   });
 }
 
+export async function decommissionNodeV2(
+  nodeId: string,
+  options?: { revoke_credentials?: boolean; reason?: string },
+): Promise<{
+  ok: boolean;
+  node_id: string;
+  node_name: string;
+  status: string;
+  credentials_revoked: boolean;
+  canceled_commands_count: number;
+}> {
+  return fetchV2Json(`/nodes/${encodeURIComponent(nodeId)}/decommission`, {
+    method: "POST",
+    body: JSON.stringify({
+      revoke_credentials: options?.revoke_credentials ?? true,
+      reason: options?.reason ?? "",
+    }),
+  });
+}
+
+export async function deleteNodeV2(nodeId: string): Promise<{
+  ok: boolean;
+  node_id: string;
+  node_name: string;
+  deleted: boolean;
+}> {
+  return fetchV2Json(`/nodes/${encodeURIComponent(nodeId)}`, {
+    method: "DELETE",
+  });
+}
+
 export async function fetchNotificationChannelsV2(): Promise<{ items: V2NotificationChannel[] }> {
   return fetchV2Json("/notification-channels");
 }

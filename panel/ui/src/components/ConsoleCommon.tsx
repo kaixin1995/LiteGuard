@@ -92,7 +92,7 @@ export function NodeStatusBadge({ status, language }: { status: string; language
     : norm === "stale"
       ? text(language, "延迟", "Stale")
       : norm === "archived"
-        ? text(language, "已归档", "Archived")
+        ? text(language, "已下线", "Decommissioned")
         : text(language, "离线", "Offline");
   return <span className={`lg-badge ${norm}`}>{label}</span>;
 }

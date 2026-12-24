@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "sentinel-agent"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "async-trait",
  "base64",
@@ -1544,11 +1544,12 @@ dependencies = [
 
 [[package]]
 name = "sentinel-cli"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "libc",
  "sentinel-agent",
  "sentinel-core",
  "serde_json",
@@ -1560,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "sentinel-core"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "blake3",
  "chrono",
@@ -1578,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "sentinel-panel"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "anyhow",
  "argon2",

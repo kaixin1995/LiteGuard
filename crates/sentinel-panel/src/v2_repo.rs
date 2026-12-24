@@ -386,7 +386,7 @@ impl Repository {
                     continue;
                 }
             }
-            if meta_status == "archived" {
+            if meta_status == "archived" || meta_status == "revoked" {
                 continue;
             }
             let effective_name = if display_name.is_empty() {
@@ -1023,12 +1023,16 @@ impl Repository {
                 }
             }
             let last_seen_val = Value::String(last_seen_at.clone());
-            let live_status = if meta_status == "archived" {
+            let live_status = if meta_status == "archived" || meta_status == "revoked" {
                 "archived"
             } else {
                 panel_node_status(&node_name, &agent_version, Some(&last_seen_val), now)
             };
-            if !st_norm.is_empty() && st_norm != "all" && live_status != st_norm {
+            if st_norm.is_empty() || st_norm == "all" {
+                if live_status == "archived" {
+                    continue;
+                }
+            } else if st_norm != "all_including_archived" && live_status != st_norm {
                 continue;
             }
             let effective_name = if display_name.is_empty() {
@@ -1244,7 +1248,7 @@ impl Repository {
             ),
         };
         let last_seen_val = Value::String(last_seen_at.clone());
-        let live_status = if meta_status == "archived" {
+        let live_status = if meta_status == "archived" || meta_status == "revoked" {
             "archived"
         } else {
             panel_node_status(&node_name, &agent_version, Some(&last_seen_val), now)
@@ -1579,6 +1583,142 @@ impl Repository {
             )?;
         }
         Ok(json!({ "ok": true, "node_id": node_id }))
+    }
+
+    /// Gracefully decommission (take offline) a node from the active fleet:
+    /// marks `node_meta` as offlined/archived (or `revoked` when credentials are revoked),
+    /// cancels queued commands, and clears live network/process snapshots so it disappears
+    /// from active monitoring and offline alerts while preserving audit history.
+    pub(super) async fn node_v2_decommission(
+        &self,
+        id_or_name: &str,
+        revoke_credentials: bool,
+    ) -> Result<Value, PanelApiError> {
+        let now = Utc::now().to_rfc3339();
+        let mut connection = self.connection.lock().map_err(sqlite_lock_error)?;
+        let tx = connection.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name)
+                 FROM nodes n
+                 LEFT JOIN node_meta m ON m.node_id = n.node_id
+                 WHERE n.node_id = ?1 OR n.node_name = ?1
+                 ORDER BY n.last_seen_at DESC LIMIT 1",
+                params![id_or_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((node_id, node_name)) = row else {
+            return Err(PanelApiError::new(StatusCode::NOT_FOUND, "node_not_found"));
+        };
+
+        let meta_status = if revoke_credentials {
+            "revoked"
+        } else {
+            "archived"
+        };
+        tx.execute(
+            "INSERT INTO node_meta (node_id, status, archived_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(node_id) DO UPDATE SET
+               status = excluded.status,
+               archived_at = excluded.archived_at,
+               updated_at = excluded.updated_at",
+            params![node_id, meta_status, now],
+        )?;
+        let revoked_creds = if revoke_credentials {
+            tx.execute(
+                "UPDATE node_credentials SET status = 'revoked', revoked_at = ?1
+                 WHERE node_id = ?2 AND status != 'revoked'",
+                params![now, node_id],
+            )?
+        } else {
+            0
+        };
+        let canceled_cmds = tx.execute(
+            "UPDATE commands SET state = 'canceled', updated_at = ?1
+             WHERE node_id = ?2 AND state IN ('queued', 'delivered')",
+            params![now, node_id],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM node_live_network WHERE node_id = ?1",
+            params![node_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM node_live_processes WHERE node_id = ?1",
+            params![node_id],
+        );
+        tx.commit()?;
+        Ok(json!({
+            "ok": true,
+            "node_id": node_id,
+            "node_name": node_name,
+            "status": "archived",
+            "meta_status": meta_status,
+            "credentials_revoked": revoke_credentials,
+            "revoked_credentials_count": revoked_creds,
+            "canceled_commands_count": canceled_cmds,
+        }))
+    }
+
+    /// Permanently delete a node and all of its node-scoped records from the panel database.
+    pub(super) async fn node_v2_delete(&self, id_or_name: &str) -> Result<Value, PanelApiError> {
+        let mut connection = self.connection.lock().map_err(sqlite_lock_error)?;
+        let tx = connection.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name)
+                 FROM nodes n
+                 LEFT JOIN node_meta m ON m.node_id = n.node_id
+                 WHERE n.node_id = ?1 OR n.node_name = ?1
+                 ORDER BY n.last_seen_at DESC LIMIT 1",
+                params![id_or_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((node_id, node_name)) = row else {
+            return Err(PanelApiError::new(StatusCode::NOT_FOUND, "node_not_found"));
+        };
+
+        let _ = tx.execute(
+            "DELETE FROM finding_reviews WHERE finding_id IN (SELECT id FROM findings WHERE node_id = ?1)",
+            params![node_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM command_results WHERE command_id IN (SELECT id FROM commands WHERE node_id = ?1)",
+            params![node_id],
+        );
+        for sql in [
+            "DELETE FROM event_reviews WHERE node_id = ?1",
+            "DELETE FROM findings WHERE node_id = ?1",
+            "DELETE FROM incidents WHERE node_id = ?1",
+            "DELETE FROM baseline_drifts WHERE node_id = ?1",
+            "DELETE FROM check_results WHERE node_id = ?1",
+            "DELETE FROM active_blocks WHERE node_id = ?1",
+            "DELETE FROM probe_sources WHERE node_id = ?1",
+            "DELETE FROM heartbeats WHERE node_id = ?1",
+            "DELETE FROM node_live_network WHERE node_id = ?1",
+            "DELETE FROM node_live_processes WHERE node_id = ?1",
+            "DELETE FROM commands WHERE node_id = ?1",
+            "DELETE FROM policy_results WHERE node_id = ?1",
+            "DELETE FROM node_credentials WHERE node_id = ?1",
+            "DELETE FROM user_node_scopes WHERE node_id = ?1",
+            "DELETE FROM ingest_nonces WHERE node_id = ?1",
+            "DELETE FROM ai_bot_proposals WHERE node_id = ?1",
+            "DELETE FROM ai_bot_memories WHERE node_id = ?1",
+            "DELETE FROM review_suppressions WHERE node_id = ?1",
+            "DELETE FROM node_meta WHERE node_id = ?1",
+            "DELETE FROM nodes WHERE node_id = ?1",
+        ] {
+            let _ = tx.execute(sql, params![node_id]);
+        }
+        tx.commit()?;
+        Ok(json!({
+            "ok": true,
+            "node_id": node_id,
+            "node_name": node_name,
+            "deleted": true,
+        }))
     }
 
     pub(super) async fn groups_v2_list(

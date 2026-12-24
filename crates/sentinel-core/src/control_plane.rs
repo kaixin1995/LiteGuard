@@ -42,6 +42,7 @@ pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
     "quarantine_file",
     "restore_quarantined_file",
     "terminate_process",
+    "uninstall_agent",
 ];
 
 /// Anti-lockout critical process protection shared by Panel validation and Agent execution.

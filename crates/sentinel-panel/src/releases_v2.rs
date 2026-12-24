@@ -947,10 +947,13 @@ pub(super) async fn agent_bootstrap_script(
         .get("aarch64")
         .map(|x| x.1.as_str())
         .unwrap_or("");
+    let control_pubkey_hex = super::policy_v2::ensure_control_signing_key(&state)
+        .map(|(_, pub_hex)| pub_hex)
+        .unwrap_or_default();
     let clean_label: String = label
         .trim()
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .filter(|c| !c.is_control() && !matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&' | '\n' | '\r'))
         .take(64)
         .collect();
 
@@ -970,6 +973,8 @@ fi
 
 PANEL_URL="${{PANEL_URL:-{origin}}}"
 LABEL="${{LITEGUARD_NODE_LABEL:-{clean_label}}}"
+ENABLE_CONTROL="${{LITEGUARD_ENABLE_CONTROL:-1}}"
+PANEL_CONTROL_PUBKEY="{control_pubkey_hex}"
 CURL_PROTO="--proto =https --tlsv1.2"
 HTTP_FLAG=""
 case "$PANEL_URL" in
@@ -1097,6 +1102,11 @@ else
   fi
 fi
 
+if [ "$ENABLE_CONTROL" = "1" ] && [ -n "$PANEL_CONTROL_PUBKEY" ]; then
+  echo "正在为本机开启可控管理权限（绑定中心面板 Ed25519 公钥，默认防失联底线）..."
+  /usr/local/bin/vps-sentinel --config /etc/vps-sentinel/config.toml control enable --panel-pubkey "$PANEL_CONTROL_PUBKEY" --max-ban-seconds 3600 || true
+fi
+
 cat <<'EOF_UNIT' > /etc/systemd/system/vps-sentinel.service
 {unit_rendered}
 EOF_UNIT
@@ -1117,10 +1127,15 @@ if ! systemctl is-active --quiet vps-sentinel; then
   rollback_bootstrap
   exit 1
 fi
-echo "LiteGuard 采集端已安装并完成接入：$PANEL_URL"
+echo ""
+echo "================================================================"
+echo "LiteGuard 客户端已安装、接入并回传中心面板：$PANEL_URL"
+echo "如需卸载本机客户端，随时运行：sudo vps-sentinel uninstall --yes"
+echo "================================================================"
 "#,
         origin = origin,
         clean_label = clean_label,
+        control_pubkey_hex = control_pubkey_hex,
         x64_sha = shell_single_quote(x64_sha).trim_matches('\''),
         arm64_sha = shell_single_quote(arm64_sha).trim_matches('\''),
         unit_rendered = unit_rendered.trim_end(),
@@ -1135,4 +1150,75 @@ echo "LiteGuard 采集端已安装并完成接入：$PANEL_URL"
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
+}
+
+/// Safe, self-contained one-click uninstall script for LiteGuard Linux Agent.
+/// Cleanly stops/removes client services, managed firewall chains, command guard hooks,
+/// binaries, and data directories without touching `liteguard-panel` or SSH access.
+pub(super) async fn agent_uninstall_script() -> Response {
+    const UNINSTALL_SCRIPT: &str = r#"#!/usr/bin/env sh
+set -eu
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "请使用 root 权限执行卸载（例如：sudo sh）" >&2
+  exit 1
+fi
+
+echo "正在安全卸载 LiteGuard 客户端（不会影响 SSH 登录或中心面板服务）..."
+
+for svc in vps-sentinel liteguard-agent; do
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop "$svc" >/dev/null 2>&1 || true
+    systemctl disable "$svc" >/dev/null 2>&1 || true
+  fi
+  rm -f "/etc/systemd/system/${svc}.service" "/lib/systemd/system/${svc}.service"
+done
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reset-failed >/dev/null 2>&1 || true
+fi
+
+# Clean only LiteGuard-owned firewall chains (never flush user/Docker/SSH rules)
+if command -v nft >/dev/null 2>&1; then
+  for tbl in "inet vps_sentinel" "inet liteguard_ports" "inet liteguard_mesh"; do
+    nft delete table $tbl >/dev/null 2>&1 || true
+  done
+fi
+for ipt in iptables ip6tables; do
+  if command -v "$ipt" >/dev/null 2>&1; then
+    for chain in VPS_SENTINEL_BLOCK VPS_SENTINEL_OUT LITEGUARD_PORTS LITEGUARD_MESH; do
+      "$ipt" -D INPUT -j "$chain" >/dev/null 2>&1 || true
+      "$ipt" -D OUTPUT -j "$chain" >/dev/null 2>&1 || true
+      "$ipt" -D DOCKER-USER -j "$chain" >/dev/null 2>&1 || true
+      "$ipt" -F "$chain" >/dev/null 2>&1 || true
+      "$ipt" -X "$chain" >/dev/null 2>&1 || true
+    done
+  fi
+done
+
+# Remove LiteGuard interactive dangerous-command guard hooks cleanly
+rm -f /etc/profile.d/99-liteguard-cmd-guard.sh /etc/profile.d/liteguard-cmd-guard.sh
+if [ -f /etc/bash.bashrc ] && grep -q "LiteGuard Dangerous Command Guard" /etc/bash.bashrc 2>/dev/null; then
+  TMP_RC="$(mktemp /tmp/bashrc.lg.XXXXXX)"
+  grep -v -E "LiteGuard Dangerous Command Guard|99-liteguard-cmd-guard\.sh|liteguard-cmd-guard\.sh" /etc/bash.bashrc > "$TMP_RC" || true
+  cat "$TMP_RC" > /etc/bash.bashrc
+  rm -f "$TMP_RC"
+fi
+
+# Remove client binaries, configs, state DBs, and logs (never touch /opt/liteguard-panel)
+rm -f /usr/local/bin/vps-sentinel /usr/local/bin/vps-sentinel.bak /usr/local/bin/vs
+rm -rf /opt/liteguard-agent /etc/vps-sentinel /var/lib/vps-sentinel /var/log/vps-sentinel /etc/liteguard-agent /var/lib/liteguard-agent /var/log/liteguard-agent
+
+echo "LiteGuard 客户端已彻底卸载完成。若该主机已退休，可在控制台「服务器」页点击「下线」或「彻底删除」。"
+"#;
+
+    let mut resp = Response::new(Body::from(UNINSTALL_SCRIPT));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/x-shellscript; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }

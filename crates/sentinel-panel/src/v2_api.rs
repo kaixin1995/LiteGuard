@@ -41,6 +41,18 @@ pub(super) struct UpdateNodeMetaRequest {
     archived: Option<bool>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct DecommissionNodeRequest {
+    #[serde(default = "default_true_flag")]
+    revoke_credentials: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateGroupRequest {
     name: String,
@@ -424,6 +436,111 @@ pub(super) async fn node_v2_update(
             request_id: &request_id,
         })
         .await;
+    invalidate_summary_cache(&state);
+    let _ = state.events.send(PanelStreamEvent::refresh_datasets(
+        PanelRole::Public,
+        vec!["nodes", "summary"],
+    ));
+    Ok(json_with_request_id(&request_id, res))
+}
+
+pub(super) async fn node_v2_decommission(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<DecommissionNodeRequest>>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "仅管理员可下线节点",
+            &request_id,
+        ));
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let res = state
+        .repo
+        .node_v2_decommission(&id, req.revoke_credentials)
+        .await
+        .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
+
+    let client_ip =
+        effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&actor.id),
+            actor: &actor.username,
+            action: "node_decommissioned",
+            target_type: "node",
+            target_id: res["node_id"].as_str().unwrap_or(&id),
+            result: "success",
+            detail: json!({
+                "node_name": res["node_name"],
+                "revoke_credentials": req.revoke_credentials,
+                "reason": req.reason.trim(),
+            }),
+            source_ip: &client_ip,
+            request_id: &request_id,
+        })
+        .await;
+    invalidate_summary_cache(&state);
+    let _ = state.events.send(PanelStreamEvent::refresh_datasets(
+        PanelRole::Public,
+        vec!["nodes", "summary", "events"],
+    ));
+    Ok(json_with_request_id(&request_id, res))
+}
+
+pub(super) async fn node_v2_delete(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "仅管理员可彻底删除节点",
+            &request_id,
+        ));
+    }
+    let res = state
+        .repo
+        .node_v2_delete(&id)
+        .await
+        .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
+
+    let client_ip =
+        effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&actor.id),
+            actor: &actor.username,
+            action: "node_deleted",
+            target_type: "node",
+            target_id: res["node_id"].as_str().unwrap_or(&id),
+            result: "success",
+            detail: json!({ "node_name": res["node_name"] }),
+            source_ip: &client_ip,
+            request_id: &request_id,
+        })
+        .await;
+    invalidate_summary_cache(&state);
+    let _ = state.events.send(PanelStreamEvent::refresh_datasets(
+        PanelRole::Public,
+        vec!["nodes", "summary", "events"],
+    ));
     Ok(json_with_request_id(&request_id, res))
 }
 

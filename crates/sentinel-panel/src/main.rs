@@ -1088,7 +1088,12 @@ fn build_router(
             "/api/v2/nodes/:id",
             get(v2_api::node_v2_detail)
                 .patch(v2_api::node_v2_update)
+                .delete(v2_api::node_v2_delete)
                 .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/nodes/:id/decommission",
+            post(v2_api::node_v2_decommission).layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route("/api/v2/nodes/:id/processes", get(report_v2::node_processes_v2))
         .route(
@@ -1341,6 +1346,10 @@ fn build_router(
         .route(
             "/api/v2/agent/bootstrap.sh",
             get(releases_v2::agent_bootstrap_script),
+        )
+        .route(
+            "/api/v2/agent/uninstall.sh",
+            get(releases_v2::agent_uninstall_script),
         )
         .route("/api/v2/intel/summary", get(intel_v2::intel_summary))
         .route(

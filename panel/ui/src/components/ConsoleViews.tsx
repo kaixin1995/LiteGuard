@@ -23,12 +23,14 @@ import {
   Network,
   Package,
   Plus,
+  PowerOff,
   RefreshCw,
   Server,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   Users,
 } from "lucide-react";
@@ -66,7 +68,9 @@ import {
   createNotificationChannelV2,
   createPolicyV2,
   createWhitelistV2,
+  decommissionNodeV2,
   deleteEnrollmentV2,
+  deleteNodeV2,
   deleteNotificationChannelV2,
   deleteWhitelistV2,
   eventsExportUrlV2,
@@ -949,6 +953,9 @@ const ServerProbeCard = memo(function ServerProbeCard({
   onSelectNode,
   onOpenSshFirewall,
   onTriggerUpgrade,
+  onDecommissionNode,
+  onDeleteNode,
+  lifecycleBusy,
 }: {
   node: V2NodeRow;
   language: Language;
@@ -957,6 +964,9 @@ const ServerProbeCard = memo(function ServerProbeCard({
   onSelectNode: (nodeId: string) => void;
   onOpenSshFirewall?: (nodeId: string) => void;
   onTriggerUpgrade: (node: V2NodeRow) => void;
+  onDecommissionNode?: (node: V2NodeRow) => void;
+  onDeleteNode?: (node: V2NodeRow) => void;
+  lifecycleBusy?: boolean;
 }) {
   const m = node.metrics || {};
   const cpuPct = typeof m.cpu_percent === "number" ? m.cpu_percent : null;
@@ -1103,17 +1113,44 @@ const ServerProbeCard = memo(function ServerProbeCard({
             : formatTime(node.last_seen_at, language)}
         </span>
         <div className="lg-probe-actions">
-          {onOpenSshFirewall && (
+          {isAdmin && node.status === "archived" && onDeleteNode ? (
             <button
               type="button"
-              className="lg-btn sm"
+              className="lg-btn sm danger"
+              disabled={lifecycleBusy}
               onClick={(e) => {
                 e.stopPropagation();
-                onOpenSshFirewall(node.node_id);
+                onDeleteNode(node);
               }}
             >
-              <Shield size={12} /> {text(language, "安全防护", "Protect")}
+              <Trash2 size={12} /> {text(language, "彻底删除", "Delete")}
             </button>
+          ) : isAdmin && (node.status === "offline" || node.status === "stale") && onDecommissionNode ? (
+            <button
+              type="button"
+              className="lg-btn sm danger"
+              disabled={lifecycleBusy}
+              onClick={(e) => {
+                e.stopPropagation();
+                onDecommissionNode(node);
+              }}
+              title={text(language, "下线该离线节点并移出活跃列表", "Decommission offline node")}
+            >
+              <PowerOff size={12} /> {text(language, "下线", "Decommission")}
+            </button>
+          ) : (
+            onOpenSshFirewall && (
+              <button
+                type="button"
+                className="lg-btn sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenSshFirewall(node.node_id);
+                }}
+              >
+                <Shield size={12} /> {text(language, "安全防护", "Protect")}
+              </button>
+            )
           )}
           <button
             type="button"
@@ -1169,11 +1206,18 @@ export function NodesConsoleView({
   const [releases, setReleases] = useState<V2AgentRelease[]>([]);
   const [enrollLabel, setEnrollLabel] = useState("");
   const [enrollGroupId, setEnrollGroupId] = useState("");
+  const [enrollEnableControl, setEnrollEnableControl] = useState(true);
+  const [enrollWizardTab, setEnrollWizardTab] = useState<"install" | "uninstall">("install");
   const [enrollments, setEnrollments] = useState<V2EnrollmentRow[]>([]);
   const [createdEnrollment, setCreatedEnrollment] = useState<V2CreatedEnrollment | null>(null);
+  const [enrolledNewNodeId, setEnrolledNewNodeId] = useState<string | null>(null);
   const [enrollBusy, setEnrollBusy] = useState(false);
   const [copiedEnroll, setCopiedEnroll] = useState(false);
   const [copiedBootstrap, setCopiedBootstrap] = useState(false);
+  const [copiedUninstallUrl, setCopiedUninstallUrl] = useState(false);
+  const [copiedUninstallCli, setCopiedUninstallCli] = useState(false);
+  const [lifecycleBusyId, setLifecycleBusyId] = useState("");
+  const [lifecycleNotice, setLifecycleNotice] = useState("");
 
   // Full load (initial mount or filter/admin changes) — never flashes skeleton once data is on screen
   const load = useCallback(async (silent = false) => {
@@ -1279,10 +1323,33 @@ export function NodesConsoleView({
     }
   }, [showEnrollPanel, currentUser?.role, loadEnrollments]);
 
+  // Auto-detect when a freshly installed client completes enrollment and appears in the Panel!
+  useEffect(() => {
+    if (!showEnrollPanel || !createdEnrollment || enrolledNewNodeId || currentUser?.role !== "admin") {
+      return;
+    }
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetchEnrollmentsV2();
+        const list = res.items || [];
+        setEnrollments(list);
+        const hit = list.find((r) => r.id === createdEnrollment.id && r.consumed_at);
+        if (hit) {
+          setEnrolledNewNodeId(hit.consumed_node_id || "connected");
+          await load(true);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [showEnrollPanel, createdEnrollment, enrolledNewNodeId, currentUser?.role, load]);
+
   async function submitEnrollment(event: React.FormEvent) {
     event.preventDefault();
     setEnrollBusy(true);
     setError("");
+    setEnrolledNewNodeId(null);
     try {
       const res = await createEnrollmentV2({
         label: enrollLabel.trim() || undefined,
@@ -1297,6 +1364,81 @@ export function NodesConsoleView({
       setEnrollBusy(false);
     }
   }
+
+  const handleDecommissionNode = useCallback(
+    async (node: V2NodeRow) => {
+      if (
+        typeof window !== "undefined" &&
+        !window.confirm(
+          text(
+            language,
+            `确定下线服务器「${node.node_name}」吗？\n\n下线后将吊销其接入凭据、移出活跃列表并消除离线告警；随时可在「已下线」中彻底删除。`,
+            `Decommission "${node.node_name}"? Credentials will be revoked and it will be hidden from active fleet & offline alerts.`,
+          ),
+        )
+      ) {
+        return;
+      }
+      setLifecycleBusyId(node.node_id);
+      setError("");
+      setLifecycleNotice("");
+      try {
+        await decommissionNodeV2(node.node_id, {
+          revoke_credentials: true,
+          reason: "manual decommission from fleet view",
+        });
+        setLifecycleNotice(
+          text(
+            language,
+            `节点「${node.node_name}」已成功下线并移出活跃列表（可在「已下线」筛选中查看或彻底删除）。`,
+            `Node "${node.node_name}" decommissioned.`,
+          ),
+        );
+        await load(true);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLifecycleBusyId("");
+      }
+    },
+    [language, load],
+  );
+
+  const handleDeleteNode = useCallback(
+    async (node: V2NodeRow) => {
+      if (
+        typeof window !== "undefined" &&
+        !window.confirm(
+          text(
+            language,
+            `确定彻底删除节点「${node.node_name}」及其全部历史告警、基线与心跳记录吗？此操作不可撤销。`,
+            `Permanently delete "${node.node_name}" and all associated history?`,
+          ),
+        )
+      ) {
+        return;
+      }
+      setLifecycleBusyId(node.node_id);
+      setError("");
+      setLifecycleNotice("");
+      try {
+        await deleteNodeV2(node.node_id);
+        setLifecycleNotice(
+          text(
+            language,
+            `节点「${node.node_name}」及其全部历史记录已彻底删除。`,
+            `Node "${node.node_name}" permanently deleted.`,
+          ),
+        );
+        await load(true);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLifecycleBusyId("");
+      }
+    },
+    [language, load],
+  );
 
   async function revokeEnrollment(id: string) {
     setError("");
@@ -1361,11 +1503,11 @@ export function NodesConsoleView({
               setStatusFilter(e.target.value);
             }}
           >
-            <option value="all">{text(language, "全部状态", "All States")}</option>
+            <option value="all">{text(language, "全部活跃节点", "Active Nodes")}</option>
             <option value="fresh">{text(language, "在线", "Online")}</option>
             <option value="stale">{text(language, "延迟", "Stale")}</option>
             <option value="offline">{text(language, "离线", "Offline")}</option>
-            <option value="archived">{text(language, "已归档", "Archived")}</option>
+            <option value="archived">{text(language, "已下线", "Decommissioned")}</option>
           </select>
           <select
             className="lg-select"
@@ -1413,7 +1555,7 @@ export function NodesConsoleView({
               )}
             </button>
             <button className="lg-btn primary" type="button" onClick={() => setShowEnrollPanel((v) => !v)}>
-              <Plus size={14} /> {text(language, "添加节点向导", "Enroll Node")}
+              <Plus size={14} /> {text(language, "一键安装 / 卸载客户端", "Install / Uninstall Agent")}
             </button>
           </div>
         )}
@@ -1445,160 +1587,310 @@ export function NodesConsoleView({
         </form>
       )}
 
-      {showEnrollPanel && isAdmin && (
-        <div className="lg-card">
-          <div className="lg-card-head">
-            <h3>{text(language, "一次性节点注册凭据（15 分钟有效）", "Node Enrollment Wizard (15 min TTL)")}</h3>
-            <button className="lg-btn sm" type="button" onClick={() => void loadEnrollments()}>
-              <RefreshCw size={12} /> {text(language, "刷新", "Refresh")}
-            </button>
-          </div>
-          <div className="lg-card-body" style={{ display: "grid", gap: 12 }}>
-            <form className="lg-filter-bar" onSubmit={submitEnrollment}>
-              <input
-                className="lg-input"
-                value={enrollLabel}
-                onChange={(e) => setEnrollLabel(e.target.value)}
-                placeholder={text(language, "节点标识/标签（可选）", "Node label (optional)")}
-              />
-              <select className="lg-select" value={enrollGroupId} onChange={(e) => setEnrollGroupId(e.target.value)}>
-                <option value="">{text(language, "默认未分组", "No group")}</option>
-                {groups.map((g) => (
-                  <option key={g.id} value={g.id}>{g.name}</option>
-                ))}
-              </select>
-              <button className="lg-btn primary" type="submit" disabled={enrollBusy}>
-                {text(language, "生成一次性口令", "Issue Single-Use Token")}
+      {showEnrollPanel && isAdmin && (() => {
+        const panelOrigin = typeof window !== "undefined" ? window.location.origin : "https://your-panel-url";
+        const activeReleases = releases.filter((r) => r.is_active && r.file_present);
+        const uninstallRemoteCmd = `curl -fsSL "${panelOrigin}/api/v2/agent/uninstall.sh" | sh -c 'if [ "$(id -u)" -eq 0 ]; then sh; else sudo sh; fi'`;
+        const uninstallLocalCmd = "sudo vps-sentinel uninstall --yes";
+        return (
+          <div className="lg-card">
+            <div className="lg-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h3>{text(language, "客户端一键安装与卸载中心", "Agent One-Click Install & Uninstall")}</h3>
+                <div style={{ display: "inline-flex", gap: 4 }}>
+                  <button
+                    type="button"
+                    className={`lg-btn sm ${enrollWizardTab === "install" ? "primary" : ""}`}
+                    onClick={() => setEnrollWizardTab("install")}
+                  >
+                    <Download size={12} /> {text(language, "一键安装接入", "One-Click Install")}
+                  </button>
+                  <button
+                    type="button"
+                    className={`lg-btn sm ${enrollWizardTab === "uninstall" ? "primary" : ""}`}
+                    onClick={() => setEnrollWizardTab("uninstall")}
+                  >
+                    <Trash2 size={12} /> {text(language, "一键卸载客户端", "Uninstall Agent")}
+                  </button>
+                </div>
+              </div>
+              <button className="lg-btn sm" type="button" onClick={() => void loadEnrollments()}>
+                <RefreshCw size={12} /> {text(language, "刷新", "Refresh")}
               </button>
-            </form>
+            </div>
+            <div className="lg-card-body" style={{ display: "grid", gap: 12 }}>
+              {enrollWizardTab === "install" ? (
+                <>
+                  {/* Hosted latest client release strip */}
+                  <div className="lg-notice" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 12.5 }}>
+                    {activeReleases.length > 0 ? (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                        <strong>{text(language, "服务端最新客户端地址已就绪：", "Latest hosted client ready:")}</strong>
+                        {activeReleases.map((r) => (
+                          <span key={r.id} className="lg-badge pass mono">
+                            Linux/{r.arch} v{r.version} · {bytes(r.size_bytes)}
+                          </span>
+                        ))}
+                        <span className="mono" style={{ color: "var(--lg-muted)", fontSize: 11.5 }}>
+                          {panelOrigin}/api/v2/agent/bootstrap.sh
+                        </span>
+                      </div>
+                    ) : (
+                      <span>
+                        {text(
+                          language,
+                          "当前尚未上传客户端二进制，请先点击上方「采集端分发」上传 Linux vps-sentinel 程序。",
+                          "No agent binary uploaded yet. Upload one under Agent Releases first.",
+                        )}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="lg-btn sm"
+                      onClick={() => setShowReleasesPanel(true)}
+                    >
+                      <Package size={12} /> {text(language, "管理客户端安装包", "Manage Releases")}
+                    </button>
+                  </div>
 
-            {createdEnrollment && (() => {
-              const panelOrigin = typeof window !== "undefined" ? window.location.origin : "https://your-panel-url";
-              const httpFlag = panelOrigin.startsWith("http://") ? " --allow-insecure-http" : "";
-              const enrollCmd = `LITEGUARD_ENROLL_TOKEN=${createdEnrollment.enrollment_token} vps-sentinel panel enroll --panel-url ${panelOrigin}${httpFlag}${createdEnrollment.label ? ` --name "${createdEnrollment.label}"` : ""}`;
-              const hasActiveReleases = releases.some((r) => r.is_active && r.file_present);
-              const bootstrapCmd = `export LITEGUARD_ENROLL_TOKEN=${createdEnrollment.enrollment_token}${createdEnrollment.label ? ` LITEGUARD_NODE_LABEL="${createdEnrollment.label}"` : ""}; curl -fsSL "${panelOrigin}/api/v2/agent/bootstrap.sh" -H "Authorization: Bearer $LITEGUARD_ENROLL_TOKEN" | sudo -E sh`;
-              return (
-                <div className="lg-notice warn" style={{ display: "grid", gap: 10 }}>
-                  {hasActiveReleases && (
-                    <div style={{ display: "grid", gap: 6 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <strong>
-                          {text(
-                            language,
-                            "方式 ① 全新主机一步安装并接入（直接由本面板分发二进制，不依赖 Git）：",
-                            "Option 1 - Fresh VPS One-Step Install & Enroll (Panel-Hosted, No Git):",
-                          )}
-                        </strong>
-                        <button
-                          className="lg-btn sm primary"
-                          type="button"
-                          onClick={() => {
-                            void copyTextToClipboard(bootstrapCmd).then((ok) => {
-                              if (ok) {
-                                setCopiedBootstrap(true);
-                                window.setTimeout(() => setCopiedBootstrap(false), 2000);
-                              }
-                            });
-                          }}
-                        >
-                          {copiedBootstrap ? <Check size={13} /> : <Copy size={13} />}
-                          {copiedBootstrap ? text(language, "已复制安装命令", "Copied") : text(language, "复制一键安装命令", "Copy Bootstrap Command")}
-                        </button>
-                      </div>
-                      <div className="mono" style={{ fontSize: 12, wordBreak: "break-all", padding: "8px 10px", background: "var(--lg-surface)", borderRadius: 6, border: "1px solid var(--lg-border)" }}>
-                        {bootstrapCmd}
-                      </div>
-                    </div>
-                  )}
-                  <div style={{ display: "grid", gap: 6 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <form className="lg-filter-bar" onSubmit={submitEnrollment} style={{ flexWrap: "wrap", gap: 8 }}>
+                    <input
+                      className="lg-input"
+                      value={enrollLabel}
+                      onChange={(e) => setEnrollLabel(e.target.value)}
+                      placeholder={text(language, "服务器名称（可选，如 香港节点 / 家里NAS）", "Server name (optional, auto-uses hostname)")}
+                      style={{ minWidth: 240 }}
+                    />
+                    <select className="lg-select" value={enrollGroupId} onChange={(e) => setEnrollGroupId(e.target.value)}>
+                      <option value="">{text(language, "默认未分组", "No group")}</option>
+                      {groups.map((g) => (
+                        <option key={g.id} value={g.id}>{g.name}</option>
+                      ))}
+                    </select>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={enrollEnableControl}
+                        onChange={(e) => setEnrollEnableControl(e.target.checked)}
+                      />
+                      {text(language, "默认开启远程控制权限（支持一键修复、升级与卸载）", "Enable remote control by default")}
+                    </label>
+                    <button className="lg-btn primary" type="submit" disabled={enrollBusy}>
+                      <Terminal size={13} /> {text(language, "生成一键安装命令", "Generate Install Command")}
+                    </button>
+                  </form>
+
+                  {enrolledNewNodeId && (
+                    <div className="lg-notice success" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                       <strong>
                         {text(
                           language,
-                          hasActiveReleases
-                            ? "方式 ② 已有 vps-sentinel 主机接入（15 分钟内有效）："
-                            : "接入步骤（口令仅显示一次，15 分钟内有效）：",
-                          "Option 2 - Existing Agent Host Enrollment (15 min TTL):",
+                          "🎉 新客户端已自动回传并上线！服务器列表已同步刷新。",
+                          "New agent has enrolled and reported back! Server list refreshed.",
                         )}
                       </strong>
+                      {enrolledNewNodeId !== "connected" && (
+                        <button
+                          type="button"
+                          className="lg-btn sm primary"
+                          onClick={() => onSelectNode(enrolledNewNodeId)}
+                        >
+                          {text(language, "立即查看新服务器 →", "Open New Server →")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {createdEnrollment && (() => {
+                    const httpFlag = panelOrigin.startsWith("http://") ? " --allow-insecure-http" : "";
+                    const enrollCmd = `LITEGUARD_ENROLL_TOKEN=${createdEnrollment.enrollment_token} vps-sentinel panel enroll --panel-url ${panelOrigin}${httpFlag}${createdEnrollment.label ? ` --name "${createdEnrollment.label}"` : ""}`;
+                    const hasActiveReleases = activeReleases.length > 0;
+                    const ctrlEnv = enrollEnableControl ? " LITEGUARD_ENABLE_CONTROL=1" : " LITEGUARD_ENABLE_CONTROL=0";
+                    const bootstrapCmd = `LITEGUARD_ENROLL_TOKEN='${createdEnrollment.enrollment_token}'${ctrlEnv} sh -c 'curl -fsSL "${panelOrigin}/api/v2/agent/bootstrap.sh" -H "Authorization: Bearer $LITEGUARD_ENROLL_TOKEN" | if [ "$(id -u)" -eq 0 ]; then sh; else sudo -E sh; fi'`;
+                    return (
+                      <div className="lg-notice warn" style={{ display: "grid", gap: 10 }}>
+                        {hasActiveReleases && (
+                          <div style={{ display: "grid", gap: 6 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <strong>
+                                {text(
+                                  language,
+                                  "复制以下一行命令到目标 Linux 电脑终端执行（自动下载最新客户端、安装服务并回传上线）：",
+                                  "Run this single command on your target Linux host (downloads latest agent, enrolls & reports back):",
+                                )}
+                              </strong>
+                              <button
+                                className="lg-btn sm primary"
+                                type="button"
+                                onClick={() => {
+                                  void copyTextToClipboard(bootstrapCmd).then((ok) => {
+                                    if (ok) {
+                                      setCopiedBootstrap(true);
+                                      window.setTimeout(() => setCopiedBootstrap(false), 2000);
+                                    }
+                                  });
+                                }}
+                              >
+                                {copiedBootstrap ? <Check size={13} /> : <Copy size={13} />}
+                                {copiedBootstrap ? text(language, "已复制安装命令", "Copied") : text(language, "复制一键安装命令", "Copy Install Command")}
+                              </button>
+                            </div>
+                            <div className="mono" style={{ fontSize: 12, wordBreak: "break-all", padding: "8px 10px", background: "var(--lg-surface)", borderRadius: 6, border: "1px solid var(--lg-border)" }}>
+                              {bootstrapCmd}
+                            </div>
+                          </div>
+                        )}
+                        <details>
+                          <summary style={{ fontSize: 12, color: "var(--lg-muted)", cursor: "pointer" }}>
+                            {text(language, "已有客户端二进制？展开仅注册接入命令", "Already installed vps-sentinel? Show enroll-only command")}
+                          </summary>
+                          <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+                            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                              <button
+                                className="lg-btn sm"
+                                type="button"
+                                onClick={() => {
+                                  void copyTextToClipboard(enrollCmd).then((ok) => {
+                                    if (ok) {
+                                      setCopiedEnroll(true);
+                                      window.setTimeout(() => setCopiedEnroll(false), 2000);
+                                    }
+                                  });
+                                }}
+                              >
+                                {copiedEnroll ? <Check size={13} /> : <Copy size={13} />}
+                                {copiedEnroll ? text(language, "已复制", "Copied") : text(language, "复制仅接入命令", "Copy Enroll Cmd")}
+                              </button>
+                            </div>
+                            <div className="mono" style={{ fontSize: 12, wordBreak: "break-all", padding: "8px 10px", background: "var(--lg-surface)", borderRadius: 6, border: "1px solid var(--lg-border)" }}>
+                              {enrollCmd}
+                            </div>
+                          </div>
+                        </details>
+                        <small style={{ color: "var(--lg-muted)", lineHeight: 1.5 }}>
+                          {text(language, "一次性口令有效期至：", "Single-use token expires at: ")}
+                          <span className="mono">{formatTime(createdEnrollment.expires_at, language)}</span>
+                          {!enrolledNewNodeId && (
+                            <span> · {text(language, "正在自动监听新客户端回传上线…", "Listening for automatic enrollment…")}</span>
+                          )}
+                        </small>
+                      </div>
+                    );
+                  })()}
+
+                  {enrollments.length > 0 && (
+                    <div className="lg-table-wrap">
+                      <table className="lg-table">
+                        <thead>
+                          <tr>
+                            <th>{text(language, "标签", "Label")}</th>
+                            <th>{text(language, "分组", "Group")}</th>
+                            <th>{text(language, "状态", "Status")}</th>
+                            <th>{text(language, "签发时间", "Created")}</th>
+                            <th>{text(language, "过期时间", "Expires")}</th>
+                            <th>{translate(language, "actions")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {enrollments.slice(0, 8).map((row) => (
+                            <tr key={row.id}>
+                              <td>{row.label || "-"}</td>
+                              <td>{row.group_name || "-"}</td>
+                              <td>
+                                {row.consumed_at ? (
+                                  <span className="lg-badge pass">{text(language, "已上线接入", "Enrolled")}</span>
+                                ) : new Date(row.expires_at).getTime() < Date.now() ? (
+                                  <span className="lg-badge unknown">{text(language, "已过期", "Expired")}</span>
+                                ) : (
+                                  <span className="lg-badge warn">{text(language, "等待执行", "Pending")}</span>
+                                )}
+                              </td>
+                              <td className="mono lg-nowrap">{formatTime(row.created_at, language)}</td>
+                              <td className="mono lg-nowrap">{formatTime(row.expires_at, language)}</td>
+                              <td className="lg-nowrap">
+                                {!row.consumed_at && (
+                                  <button className="lg-btn sm danger" type="button" onClick={() => void revokeEnrollment(row.id)}>
+                                    {text(language, "作废", "Revoke")}
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div style={{ display: "grid", gap: 12 }}>
+                  <div className="lg-notice" style={{ fontSize: 12.5 }}>
+                    {text(
+                      language,
+                      "安全卸载会停止并移除客户端服务、仅清理 LiteGuard 自建防火墙链与防误删钩子，绝不破坏 SSH 登录、Docker 规则或中心面板服务。卸载后在下方对应服务器点「下线」或「彻底删除」即可清理控制台记录。",
+                      "Safe uninstall removes agent services, LiteGuard-owned firewall chains, and guard hooks without affecting SSH, Docker, or Panel services.",
+                    )}
+                  </div>
+                  <div style={{ display: "grid", gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong>{text(language, "方式 ① 通过服务端地址一行彻底卸载（任意 Linux 终端适用）：", "Option 1 — One-Line Uninstall Script from Panel:")}</strong>
                       <button
-                        className="lg-btn sm"
+                        className="lg-btn sm primary"
                         type="button"
                         onClick={() => {
-                          void copyTextToClipboard(enrollCmd).then((ok) => {
+                          void copyTextToClipboard(uninstallRemoteCmd).then((ok) => {
                             if (ok) {
-                              setCopiedEnroll(true);
-                              window.setTimeout(() => setCopiedEnroll(false), 2000);
+                              setCopiedUninstallUrl(true);
+                              window.setTimeout(() => setCopiedUninstallUrl(false), 2000);
                             }
                           });
                         }}
                       >
-                        {copiedEnroll ? <Check size={13} /> : <Copy size={13} />}
-                        {copiedEnroll ? text(language, "已复制命令", "Copied") : text(language, "复制接入命令", "Copy Enroll Command")}
+                        {copiedUninstallUrl ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedUninstallUrl ? text(language, "已复制", "Copied") : text(language, "复制卸载命令", "Copy Uninstall Cmd")}
                       </button>
                     </div>
                     <div className="mono" style={{ fontSize: 12, wordBreak: "break-all", padding: "8px 10px", background: "var(--lg-surface)", borderRadius: 6, border: "1px solid var(--lg-border)" }}>
-                      {enrollCmd}
+                      {uninstallRemoteCmd}
                     </div>
                   </div>
-                  <small style={{ color: "var(--lg-muted)", lineHeight: 1.5 }}>
+                  <div style={{ display: "grid", gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong>{text(language, "方式 ② 本地内置离线卸载命令（断网也可用）：", "Option 2 — Built-in Offline CLI Uninstall:")}</strong>
+                      <button
+                        className="lg-btn sm"
+                        type="button"
+                        onClick={() => {
+                          void copyTextToClipboard(uninstallLocalCmd).then((ok) => {
+                            if (ok) {
+                              setCopiedUninstallCli(true);
+                              window.setTimeout(() => setCopiedUninstallCli(false), 2000);
+                            }
+                          });
+                        }}
+                      >
+                        {copiedUninstallCli ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedUninstallCli ? text(language, "已复制", "Copied") : text(language, "复制命令", "Copy")}
+                      </button>
+                    </div>
+                    <div className="mono" style={{ fontSize: 12, padding: "8px 10px", background: "var(--lg-surface)", borderRadius: 6, border: "1px solid var(--lg-border)" }}>
+                      {uninstallLocalCmd}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--lg-muted)" }}>
                     {text(
                       language,
-                      "Expires: ",
-                      "Expires: ",
+                      "提示：在线且已开启远控的服务器，也可以直接点进「服务器详情 -> 右侧节点管理」点击「远程卸载客户端」。",
+                      "Tip: Online nodes with remote control enabled can also be uninstalled remotely inside Server Details.",
                     )}
-                    <span className="mono">{formatTime(createdEnrollment.expires_at, language)}</span>
-                  </small>
+                  </div>
                 </div>
-              );
-            })()}
-
-            {enrollments.length > 0 && (
-              <div className="lg-table-wrap">
-                <table className="lg-table">
-                  <thead>
-                    <tr>
-                      <th>{text(language, "标签", "Label")}</th>
-                      <th>{text(language, "分组", "Group")}</th>
-                      <th>{text(language, "状态", "Status")}</th>
-                      <th>{text(language, "签发时间", "Created")}</th>
-                      <th>{text(language, "过期时间", "Expires")}</th>
-                      <th>{translate(language, "actions")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {enrollments.slice(0, 10).map((row) => (
-                      <tr key={row.id}>
-                        <td>{row.label || "-"}</td>
-                        <td>{row.group_name || "-"}</td>
-                        <td>
-                          {row.consumed_at ? (
-                            <span className="lg-badge ok">{text(language, "已使用", "Consumed")}</span>
-                          ) : new Date(row.expires_at).getTime() < Date.now() ? (
-                            <span className="lg-badge muted">{text(language, "已过期", "Expired")}</span>
-                          ) : (
-                            <span className="lg-badge warn">{text(language, "待注册", "Pending")}</span>
-                          )}
-                        </td>
-                        <td className="mono">{formatTime(row.created_at, language)}</td>
-                        <td className="mono">{formatTime(row.expires_at, language)}</td>
-                        <td>
-                          {!row.consumed_at && (
-                            <button className="lg-btn sm danger" type="button" onClick={() => void revokeEnrollment(row.id)}>
-                              {text(language, "作废", "Revoke")}
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
+
+      {lifecycleNotice && <div className="lg-notice success">{lifecycleNotice}</div>}
 
       {upgrade.renderUpgradeBanner()}
 
@@ -1606,10 +1898,11 @@ export function NodesConsoleView({
       <div className="lg-probe-toolbar">
         <div className="lg-probe-pill-bar">
           {[
-            { id: "all", label: text(language, "全部", "All"), count: statusFilter === "all" ? statusCounts.total : total },
+            { id: "all", label: text(language, "活跃节点", "Active"), count: statusFilter === "all" ? statusCounts.total : undefined },
             { id: "fresh", label: text(language, "在线", "Online"), count: statusFilter === "all" ? statusCounts.online : undefined },
             { id: "stale", label: text(language, "延迟", "Stale"), count: statusFilter === "all" ? statusCounts.stale : undefined },
             { id: "offline", label: text(language, "离线", "Offline"), count: statusFilter === "all" ? statusCounts.offline : undefined },
+            { id: "archived", label: text(language, "已下线", "Decommissioned"), count: statusFilter === "archived" ? total : undefined },
           ].map((pill) => (
             <button
               key={pill.id}
@@ -1657,9 +1950,12 @@ export function NodesConsoleView({
               language={language}
               isAdmin={isAdmin}
               upgradeBusy={upgrade.busyNodeId === node.node_id}
+              lifecycleBusy={lifecycleBusyId === node.node_id}
               onSelectNode={handleSelectNodeStable}
               onOpenSshFirewall={onOpenSshFirewall}
               onTriggerUpgrade={handleTriggerUpgradeStable}
+              onDecommissionNode={handleDecommissionNode}
+              onDeleteNode={handleDeleteNode}
             />
           ))}
         </div>
@@ -1680,6 +1976,7 @@ export function NodesConsoleView({
                     <th>{text(language, "能力模块", "Capabilities")}</th>
                     <th>{text(language, "策略版本", "Policy")}</th>
                     <th>{text(language, "最后上报", "Last Seen")}</th>
+                    {isAdmin && <th className="lg-nowrap">{text(language, "操作", "Actions")}</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -1731,7 +2028,36 @@ export function NodesConsoleView({
                           ? `rev.${node.policy_revision} · ${friendlyStatusLabel("nodePolicy", node.policy_state, language)}`
                           : text(language, "默认本地策略", "Local Default")}
                       </td>
-                      <td className="mono">{formatTime(node.last_seen_at, language)}</td>
+                      <td className="mono lg-nowrap">{formatTime(node.last_seen_at, language)}</td>
+                      {isAdmin && (
+                        <td className="lg-nowrap">
+                          {node.status === "archived" ? (
+                            <button
+                              type="button"
+                              className="lg-btn sm danger"
+                              disabled={lifecycleBusyId === node.node_id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDeleteNode(node);
+                              }}
+                            >
+                              <Trash2 size={12} /> {text(language, "彻底删除", "Delete")}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="lg-btn sm"
+                              disabled={lifecycleBusyId === node.node_id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDecommissionNode(node);
+                              }}
+                            >
+                              <PowerOff size={12} /> {text(language, "下线", "Decommission")}
+                            </button>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>

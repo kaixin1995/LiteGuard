@@ -30,6 +30,7 @@ use commands::{
     service_profile::{run_service_profile, ServiceProfileCommand},
     status::run_status,
     storage::{run_storage, StorageCommand},
+    uninstall::{run_uninstall, UninstallArgs},
     upgrade::{run_upgrade, UpgradeArgs},
     wizard::run_wizard,
 };
@@ -166,6 +167,8 @@ enum Command {
     },
     /// Download, verify SHA-256, and apply the latest agent binary from the central LiteGuard panel
     Upgrade(UpgradeArgs),
+    /// Cleanly uninstall LiteGuard client service, managed firewall chains, and files from this host
+    Uninstall(UninstallArgs),
     Doctor,
     Wizard {
         #[arg(long)]
@@ -248,6 +251,7 @@ async fn async_main() -> Result<()> {
             let (config, path) = load_config_with_path(cli.config.as_deref())?;
             run_upgrade(config, path.as_deref(), args).await
         }
+        Command::Uninstall(args) => run_uninstall(args),
         Command::Doctor => run_doctor(load_config(cli.config.as_deref())?),
         Command::Wizard { json } => run_wizard(load_config(cli.config.as_deref())?, json),
         Command::Menu => run_menu(cli.config.as_deref()).await,

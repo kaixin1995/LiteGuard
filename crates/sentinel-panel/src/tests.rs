@@ -6614,3 +6614,168 @@ async fn at_v098_configurable_retention_cleanup_preserves_open_high_alerts_and_m
         assert_eq!(fresh_hb_exists, 1, "fresh heartbeat must remain");
     }
 }
+
+#[tokio::test]
+async fn at_v099_bootstrap_uninstall_and_node_decommission_delete_e2e() {
+    use rusqlite::params;
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let app = build_router(
+        state.clone(),
+        Path::new(crate::DEFAULT_WEB_DIR),
+        64 * 1024,
+        1024 * 1024,
+    );
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let (st, init_headers, init_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "admin",
+            "password": "StrongPassword!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie = extract_session_cookie(&init_headers);
+    let csrf = init_body["csrf_token"].as_str().unwrap().to_string();
+
+    // 1. Uninstall script endpoint returns safe shell script that cleans agent without touching panel
+    let uninst_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/agent/uninstall.sh")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45678))))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uninst_resp.status(), StatusCode::OK);
+    let uninst_text = String::from_utf8(
+        uninst_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(uninst_text.contains("vps-sentinel"));
+    assert!(uninst_text.contains("liteguard-agent"));
+    assert!(uninst_text.contains("VPS_SENTINEL_BLOCK"));
+    assert!(!uninst_text.contains("rm -rf /opt/liteguard-panel"));
+
+    // 2. AI guardrail must hard-veto uninstall_agent proposals
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        let (allowed, blocked) = crate::ai_pi::guardrail_filter_copilot_actions(
+            &conn,
+            &[json!({
+                "node_id": "n-test",
+                "command_type": "remediate_risk",
+                "args": { "action": "uninstall_agent" }
+            })],
+            "n-test",
+        );
+        assert!(allowed.is_empty(), "AI must never be allowed to propose uninstall_agent");
+        assert_eq!(blocked.len(), 1);
+    }
+
+    // 3. Create enrollment & enroll an offline node, verify decommission hides it from active fleet & overview
+    let (st_enr, _, enr_json) = send_req(
+        &app,
+        "POST",
+        "/api/v2/enrollments",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "label": "离线测试机" })),
+    )
+    .await;
+    assert_eq!(st_enr, StatusCode::OK);
+    let raw_tok = enr_json["enrollment_token"].as_str().unwrap().to_string();
+
+    let (st_agent_enr, _, creds) = send_req(
+        &app,
+        "POST",
+        "/api/v2/agent/enroll",
+        None,
+        None,
+        Some(json!({
+            "enrollment_token": raw_tok,
+            "hostname": "dead-box",
+            "display_name": "离线测试机",
+            "agent_version": "0.9.9"
+        })),
+    )
+    .await;
+    assert_eq!(st_agent_enr, StatusCode::OK);
+    let nid = creds["node_id"].as_str().unwrap().to_string();
+
+    // Age last_seen_at so it counts as offline and seed a queued command + finding
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        let stale_ts = (Utc::now() - chrono::Duration::days(5)).to_rfc3339();
+        conn.execute(
+            "UPDATE nodes SET last_seen_at = ?1 WHERE node_id = ?2",
+            params![stale_ts, nid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO commands (id, node_id, command_type, args_json, state, requested_by, expires_at, created_at, updated_at)
+             VALUES ('cmd-q-1', ?1, 'run_checks', '{}', 'queued', 'admin', ?2, ?2, ?2)",
+            params![nid, Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+    }
+
+    // Decommission node
+    let (st_dec, _, dec_body) = send_req(
+        &app,
+        "POST",
+        &format!("/api/v2/nodes/{nid}/decommission"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "revoke_credentials": true, "reason": "host retired" })),
+    )
+    .await;
+    assert_eq!(st_dec, StatusCode::OK);
+    assert_eq!(dec_body["ok"], json!(true));
+    assert_eq!(dec_body["credentials_revoked"], json!(true));
+    assert_eq!(dec_body["canceled_commands_count"], json!(1));
+
+    // Default active fleet list must exclude decommissioned node; status=archived must show it
+    let (_, _, active_list) = send_req(&app, "GET", "/api/v2/nodes?status=all", Some(&cookie), None, None).await;
+    assert!(active_list["items"].as_array().unwrap().is_empty());
+
+    let (_, _, arch_list) = send_req(&app, "GET", "/api/v2/nodes?status=archived", Some(&cookie), None, None).await;
+    assert_eq!(arch_list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(arch_list["items"][0]["node_id"], json!(nid));
+
+    // Overview offline counter must be 0 after decommissioning
+    let (_, _, ov) = send_req(&app, "GET", "/api/v2/overview", Some(&cookie), None, None).await;
+    assert_eq!(ov["cards"]["offline_nodes"], json!(0));
+
+    // 4. Permanently delete node & verify full cleanup
+    let (st_del, _, del_body) = send_req(
+        &app,
+        "DELETE",
+        &format!("/api/v2/nodes/{nid}"),
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK);
+    assert_eq!(del_body["deleted"], json!(true));
+
+    let (_, _, arch_after) = send_req(&app, "GET", "/api/v2/nodes?status=archived", Some(&cookie), None, None).await;
+    assert!(arch_after["items"].as_array().unwrap().is_empty());
+}

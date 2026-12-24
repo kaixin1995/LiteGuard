@@ -23,7 +23,8 @@ export function AgentDistributionCard({
   onChanged: () => Promise<void> | void;
 }) {
   const [file, setFile] = useState<File | null>(null);
-  const [version, setVersion] = useState("0.3.2");
+  const latestActiveVer = releases.find((r) => r.is_active && r.file_present)?.version || "0.9.9";
+  const [version, setVersion] = useState(latestActiveVer);
   const [arch, setArch] = useState("auto");
   const [notes, setNotes] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -45,7 +46,7 @@ export function AgentDistributionCard({
     setOkMsg("");
     try {
       const res = await uploadAgentReleaseV2(file, {
-        version: version.trim() || "0.3.2",
+        version: version.trim() || "0.9.9",
         arch,
         notes: notes.trim(),
       });
@@ -191,7 +192,7 @@ export function AgentDistributionCard({
             className="lg-input mono"
             value={version}
             onChange={(e) => setVersion(e.target.value)}
-            placeholder={text(language, "版本号，如 0.3.2", "Version (e.g. 0.3.2)")}
+            placeholder={text(language, "版本号，如 0.9.9", "Version (e.g. 0.9.9)")}
             style={{ maxWidth: 140 }}
             required
           />

@@ -337,8 +337,90 @@ pub fn execute_remediation_action_full(
         "terminate_process" => {
             crate::live_processes::execute_terminate_process_remediation(sys_root, args)
         }
+        "uninstall_agent" => execute_remote_uninstall_agent(config, sys_root),
         _ => Err(SentinelError::Config(format!(
             "unsupported remediation action '{action}'"
+        ))),
+    }
+}
+
+fn execute_remote_uninstall_agent(
+    config: &SentinelConfig,
+    sys_root: &Path,
+) -> SentinelResult<RemediationOutcome> {
+    if sys_root != Path::new("/") {
+        return Ok(RemediationOutcome {
+            action: "uninstall_agent".to_string(),
+            status: "applied".to_string(),
+            detail: "dry-run: scheduled clean LiteGuard agent uninstall".to_string(),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        });
+    }
+
+    // Best-effort local rule cleanup before handing off to an isolated transient unit.
+    let _ = reset_managed_public_port_blocks(config);
+    let _ = disable_dangerous_cmd_guard(sys_root);
+
+    let cleanup_cmd = concat!(
+        "sleep 3; ",
+        "for svc in vps-sentinel liteguard-agent; do ",
+        "systemctl stop \"$svc\" >/dev/null 2>&1 || true; ",
+        "systemctl disable \"$svc\" >/dev/null 2>&1 || true; ",
+        "rm -f \"/etc/systemd/system/${svc}.service\" \"/lib/systemd/system/${svc}.service\"; ",
+        "done; ",
+        "systemctl daemon-reload >/dev/null 2>&1 || true; ",
+        "systemctl reset-failed >/dev/null 2>&1 || true; ",
+        "if command -v nft >/dev/null 2>&1; then ",
+        "for tbl in \"inet vps_sentinel\" \"inet liteguard_ports\" \"inet liteguard_mesh\"; do nft delete table $tbl >/dev/null 2>&1 || true; done; ",
+        "fi; ",
+        "for ipt in iptables ip6tables; do ",
+        "if command -v \"$ipt\" >/dev/null 2>&1; then ",
+        "for chain in VPS_SENTINEL_BLOCK VPS_SENTINEL_OUT LITEGUARD_PORTS LITEGUARD_MESH; do ",
+        "\"$ipt\" -D INPUT -j \"$chain\" >/dev/null 2>&1 || true; ",
+        "\"$ipt\" -D OUTPUT -j \"$chain\" >/dev/null 2>&1 || true; ",
+        "\"$ipt\" -D DOCKER-USER -j \"$chain\" >/dev/null 2>&1 || true; ",
+        "\"$ipt\" -F \"$chain\" >/dev/null 2>&1 || true; ",
+        "\"$ipt\" -X \"$chain\" >/dev/null 2>&1 || true; ",
+        "done; fi; done; ",
+        "rm -f /etc/profile.d/99-liteguard-cmd-guard.sh /etc/profile.d/liteguard-cmd-guard.sh; ",
+        "if [ -f /etc/bash.bashrc ] && grep -q 'LiteGuard Dangerous Command Guard' /etc/bash.bashrc 2>/dev/null; then ",
+        "TMP_RC=\"$(mktemp /tmp/bashrc.lg.XXXXXX)\"; ",
+        "grep -v -E 'LiteGuard Dangerous Command Guard|99-liteguard-cmd-guard\\.sh|liteguard-cmd-guard\\.sh' /etc/bash.bashrc > \"$TMP_RC\" || true; ",
+        "cat \"$TMP_RC\" > /etc/bash.bashrc; rm -f \"$TMP_RC\"; fi; ",
+        "rm -f /usr/local/bin/vps-sentinel /usr/local/bin/vps-sentinel.bak /usr/local/bin/vs; ",
+        "rm -rf /opt/liteguard-agent /etc/vps-sentinel /var/lib/vps-sentinel /var/log/vps-sentinel /etc/liteguard-agent /var/lib/liteguard-agent /var/log/liteguard-agent"
+    );
+
+    let unit_name = format!("liteguard-uninstall-{}", std::process::id());
+    let output = std::process::Command::new("systemd-run")
+        .args([
+            "--quiet",
+            "--no-block",
+            "--collect",
+            &format!("--unit={unit_name}"),
+            "/bin/sh",
+            "-c",
+            cleanup_cmd,
+        ])
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => Ok(RemediationOutcome {
+            action: "uninstall_agent".to_string(),
+            status: "applied".to_string(),
+            detail: "已启动远程卸载清理任务（3 秒后自动停止服务、清理 LiteGuard 防火墙链并删除客户端文件，不影响 SSH 与中心面板）".to_string(),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        }),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(SentinelError::Config(format!(
+                "当前主机不支持 systemd-run 远程自卸载（{stderr}），请在终端运行一键卸载命令或 sudo vps-sentinel uninstall --yes"
+            )))
+        }
+        Err(err) => Err(SentinelError::Config(format!(
+            "无法调用 systemd-run 发起远程自卸载（{err}），请在终端运行一键卸载命令或 sudo vps-sentinel uninstall --yes"
         ))),
     }
 }
@@ -1843,5 +1925,18 @@ mod tests {
         let err = execute_remediation_action(&SentinelConfig::default(), dir.path(), "rm -rf /")
             .unwrap_err();
         assert!(err.to_string().contains("unsupported remediation action"));
+    }
+
+    #[test]
+    fn uninstall_agent_dry_run_succeeds_under_temp_root() {
+        let dir = TempDir::new().unwrap();
+        let res = execute_remediation_action(
+            &SentinelConfig::default(),
+            dir.path(),
+            "uninstall_agent",
+        )
+        .unwrap();
+        assert_eq!(res.status, "applied");
+        assert_eq!(res.action, "uninstall_agent");
     }
 }

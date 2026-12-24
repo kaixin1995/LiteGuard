@@ -25,5 +25,6 @@ pub mod scan;
 pub mod service_profile;
 pub mod status;
 pub mod storage;
+pub mod uninstall;
 pub mod upgrade;
 pub mod wizard;

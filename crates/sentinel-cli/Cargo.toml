@@ -1,6 +1,6 @@
 [package]
 name = "sentinel-cli"
-version = "0.9.8"
+version = "0.9.9"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,6 +14,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+libc.workspace = true
 sentinel-agent = { path = "../sentinel-agent" }
 sentinel-core = { path = "../sentinel-core" }
 serde_json.workspace = true
