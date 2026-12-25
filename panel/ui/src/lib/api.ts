@@ -1719,6 +1719,157 @@ export function reportExportUrlV2(format: "html" | "markdown", nodeId?: string):
   return `${API_V2_BASE}/report/export?${sp.toString()}`;
 }
 
+export async function fetchZeroGateConfigV2(): Promise<import("@/types").ZeroGateConfigResponse> {
+  return fetchV2Json("/zerogate/config");
+}
+
+export async function updateZeroGateConfigV2(body: {
+  issuer_url?: string;
+  client_id?: string;
+  client_secret?: string;
+  oidc_enabled?: boolean;
+  oidc_only?: boolean;
+  admin_groups?: string[];
+  operator_groups?: string[];
+  approval_enabled?: boolean;
+  approval_channel?: string;
+  approval_required_for_l2?: boolean;
+  kms_require_approval?: boolean;
+  kms_host_name?: string;
+}): Promise<{ ok: boolean }> {
+  return fetchV2Json("/zerogate/config", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function testZeroGateConnectionV2(): Promise<{
+  ok: boolean;
+  oidc_discovery_ok: boolean;
+  jwks_key_count: number;
+  kms_http_status: number;
+  kms_status: Record<string, unknown>;
+}> {
+  return fetchV2Json("/zerogate/test", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function enableZeroGateKmsV2(body: {
+  require_approval?: boolean;
+  host_name?: string;
+}): Promise<{
+  ok: boolean;
+  key_id: string;
+  lease_id?: string | null;
+  heartbeat_seconds: number;
+  plaintext_key_wiped: boolean;
+  offline_recovery_key: string;
+  warning: string;
+}> {
+  return fetchV2Json("/zerogate/kms/enable", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function fetchZeroGateKmsStatusV2(): Promise<{
+  sealed: boolean;
+  kms_enabled: boolean;
+  kms_managed: boolean;
+  sealed_reason?: string | null;
+  has_recovery_wrap: boolean;
+  heartbeat_seconds: number;
+  last_heartbeat_at?: string | null;
+  last_heartbeat_error?: string | null;
+  pending_unseal?: {
+    ticket_id: string;
+    challenge_code: string;
+    approve_page_url: string;
+    requested_at: string;
+  } | null;
+}> {
+  return fetchV2Json("/zerogate/kms/status");
+}
+
+export async function unsealZeroGateKmsV2(body: {
+  ticket_id?: string;
+  reason?: string;
+}): Promise<{
+  status: "unsealed" | "pending";
+  ticket_id?: string;
+  challenge_code?: string;
+  approve_page_url?: string;
+  lease_id?: string | null;
+  heartbeat_seconds?: number;
+}> {
+  return fetchV2Json("/zerogate/kms/unseal", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function recoverZeroGateKmsV2(recoveryKey: string): Promise<{
+  status: "unsealed";
+  method: string;
+}> {
+  return fetchV2Json("/zerogate/kms/recover", {
+    method: "POST",
+    body: JSON.stringify({ recovery_key: recoveryKey }),
+  });
+}
+
+export async function sealZeroGateKmsV2(): Promise<{ sealed: boolean }> {
+  return fetchV2Json("/zerogate/kms/seal", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function requestZeroGateApprovalV2(body: {
+  action_title: string;
+  action_detail?: string;
+  risk_level?: "normal" | "high" | "critical";
+  target_resource?: string;
+  ttl_seconds?: number;
+  channel?: string;
+}): Promise<{
+  ticket_id: string;
+  status: string;
+  challenge_code: string;
+  approve_page_url: string;
+  channels_sent?: unknown;
+  expires_in: number;
+}> {
+  return fetchV2Json("/zerogate/approvals/request", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function waitZeroGateApprovalV2(
+  ticketId: string,
+  options?: { timeout?: number; action_title?: string },
+): Promise<{
+  ticket_id: string;
+  status: "pending" | "approved" | "rejected" | "expired" | "canceled" | string;
+  reauth_elevated: boolean;
+}> {
+  const sp = new URLSearchParams();
+  if (options?.timeout) sp.set("timeout", String(options.timeout));
+  if (options?.action_title) sp.set("action_title", options.action_title);
+  const qs = sp.toString();
+  return fetchV2Json(`/zerogate/approvals/${encodeURIComponent(ticketId)}/wait${qs ? `?${qs}` : ""}`);
+}
+
+export async function cancelZeroGateApprovalV2(ticketId: string): Promise<{ canceled: boolean }> {
+  return fetchV2Json(`/zerogate/approvals/${encodeURIComponent(ticketId)}/cancel`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
 function authHeader(): Record<string, string> {
   const token = panelToken();
   return token ? { authorization: `Bearer ${token}` } : {};

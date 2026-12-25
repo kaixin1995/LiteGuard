@@ -916,19 +916,26 @@ pub(crate) async fn issue_signed_node_command(
         &args,
     );
     if high_risk {
-        if !actor.totp_enabled {
+        let zg = state.zerogate.config();
+        let approval_active = zg.approval_enabled && zg.has_credentials();
+        if !actor.totp_enabled && !approval_active {
             return Err(V2ApiError::new(
                 StatusCode::FORBIDDEN,
                 "totp_required",
-                "执行高风险远程控制动作前必须先开启管理员 TOTP 双因素认证",
+                "执行高风险远程控制动作前必须先开启管理员 TOTP 双因素认证或 ZeroGate 高危审批",
                 request_id,
             ));
         }
         if !session.recently_reauthenticated(now) {
+            let msg = if approval_active {
+                "需要最近 5 分钟内通过 ZeroGate 手机审批或二次口令/TOTP 确认才可执行高风险远程指令"
+            } else {
+                "需要最近 5 分钟内二次口令/TOTP 确认才可执行高风险远程指令"
+            };
             return Err(V2ApiError::new(
                 StatusCode::FORBIDDEN,
                 "reauth_required",
-                "需要最近 5 分钟内二次口令/TOTP 确认才可执行高风险远程指令",
+                msg,
                 request_id,
             ));
         }

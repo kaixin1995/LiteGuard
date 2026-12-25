@@ -41,6 +41,7 @@ import {
 } from "@/components/AgentDistributionCard";
 import { AiButlerInboxCard } from "@/components/AiButlerBot";
 import { AiModelSettingsPanel } from "@/components/AiModelSettingsPanel";
+import { ZeroGateSettingsCard } from "@/components/ZeroGateSettingsCard";
 import {
   CheckStatusBadge,
   EventStatusBadge,
@@ -52,6 +53,7 @@ import {
   text,
 } from "@/components/ConsoleCommon";
 import { NodeDetailPanel } from "@/components/ConsoleDetails";
+import { ShieldOrbit } from "@/components/ConsoleIdentity";
 import {
   EventSuppressionsPanel,
   EventsGroupedTriageSection,
@@ -335,73 +337,63 @@ export function OverviewConsoleView({
         data.cards.offline_nodes > 0 ||
         data.urgent_items.length > 0),
   );
-  const heroTone = hasCritical ? "danger" : hasAttention ? "warn" : "ok";
+  const noNodes = data?.cards.total_nodes === 0;
+  const heroTone = noNodes || error ? "neutral" : hasCritical ? "danger" : hasAttention ? "warn" : "ok";
+  const heroLabel = error
+    ? text(language, "同步失败 · 显示上次数据", "SYNC FAILED · LAST KNOWN DATA")
+    : noNodes
+      ? text(language, "等待接入", "AWAITING ENROLLMENT")
+      : hasCritical
+        ? text(language, "紧急风险", "CRITICAL RISK")
+        : hasAttention
+          ? text(language, "需要关注", "ATTENTION NEEDED")
+          : text(language, "态势平稳", "NO URGENT RISKS");
 
   return (
-    <div style={{ display: "grid", gap: 16 }}>
+    <div className="lg-overview-workspace">
       <StatePanel loading={!data && loading} error={error} language={language} />
       {data && (
         <>
-          {/* Executive Posture Hero Banner */}
-          <section className={`lg-hero-banner ${heroTone}`}>
-            <div className="lg-hero-main">
-              <span className={`lg-hero-icon ${heroTone}`}>
-                {heroTone === "ok" ? (
-                  <ShieldCheck size={20} />
+          <section className={`lg-hero-banner lg-posture-hero ${heroTone}`} aria-labelledby="lg-posture-title">
+            <ShieldOrbit className="lg-posture-orbit" />
+            <div className="lg-posture-copy">
+              <div className="lg-eyebrow"><span />{heroLabel}</div>
+              <h2 id="lg-posture-title" className="lg-hero-title">
+                {noNodes
+                  ? text(language, "接入第一台服务器", "Connect your first server")
+                  : hasCritical
+                    ? text(language, "有紧急风险需要处理", "Critical risks need a response")
+                    : hasAttention
+                      ? text(language, "有异常需要关注", "Your fleet needs attention")
+                      : text(language, "当前未发现紧急风险", "No urgent risks detected")}
+              </h2>
+              <p className="lg-hero-sub">
+                {noNodes
+                  ? text(language, "接入后即可查看节点状态、告警与防护记录。", "Enroll a server to see node health, alerts, and defense activity.")
+                  : text(language, "查看优先事项、节点状态与近期告警，掌握当前安全态势。", "Review priorities, server health, and recent alerts across the selected scope.")}
+              </p>
+              <div className="lg-hero-actions">
+                {noNodes ? (
+                  <button className="lg-btn primary" type="button" onClick={() => onNavigate("nodes")}>
+                    <Plus size={15} /> {text(language, "接入服务器", "Enroll a server")}
+                  </button>
                 ) : (
-                  <ShieldAlert size={20} />
+                  <button className="lg-btn primary" type="button" onClick={() => setShowReport(true)}>
+                    <FileText size={15} /> {text(language, "安全报告", "Security report")}
+                  </button>
                 )}
-              </span>
-              <div style={{ minWidth: 0 }}>
-                <div className="lg-hero-title">
-                  {heroTone === "danger"
-                    ? text(language, "发现紧急安全风险，建议立即处理", "Critical Risk Detected — Action Needed")
-                    : heroTone === "warn"
-                      ? text(
-                          language,
-                          `当前有 ${data.urgent_items.length || data.cards.pending_high} 项风险或节点状态待关注`,
-                          `${data.urgent_items.length || data.cards.pending_high} item(s) need your attention`,
-                        )
-                      : text(language, "全网运行正常 · 暂无紧急风险", "All Systems Healthy · No Urgent Risks")}
-                </div>
-                <div className="lg-hero-sub">
-                  {text(
-                    language,
-                    `在线服务器 ${data.cards.online_nodes}/${data.cards.total_nodes} 台 · 窗口拦截 ${number(data.cards.today_attacks)} 次 · 当前封禁 ${number(data.cards.active_bans)} 个攻击源`,
-                    `${data.cards.online_nodes}/${data.cards.total_nodes} servers online · ${number(data.cards.today_attacks)} alerts (${range}) · ${number(data.cards.active_bans)} active bans`,
-                  )}
-                </div>
+                <button className="lg-btn" type="button" onClick={() => (onOpenButler ? onOpenButler() : onNavigate("ai"))}>
+                  <Bot size={15} /> {text(language, "AI 巡检", "AI patrol")}
+                </button>
+                <button className="lg-btn lg-hero-guide" type="button" aria-expanded={guideExpanded} aria-controls={guideExpanded ? "lg-quick-start" : undefined} onClick={() => setShowGuide((prev) => !(prev ?? data.cards.total_nodes === 0))}>
+                  <HelpCircle size={15} /> {guideExpanded ? text(language, "收起引导", "Hide guide") : text(language, "使用指南", "Quick guide")}
+                </button>
               </div>
-            </div>
-            <div className="lg-hero-actions">
-              <button
-                className="lg-btn sm primary"
-                type="button"
-                onClick={() => setShowReport(true)}
-              >
-                <FileText size={13} /> {text(language, "一键体检报告", "Security Report")}
-              </button>
-              <button
-                className="lg-btn sm"
-                type="button"
-                onClick={() => (onOpenButler ? onOpenButler() : onNavigate("ai"))}
-              >
-                <Bot size={13} /> {text(language, "AI 管家巡检", "AI Patrol")}
-              </button>
-              <button
-                className="lg-btn sm"
-                type="button"
-                title={text(language, "新手 3 步接入指南", "Quick Start Guide")}
-                onClick={() => setShowGuide((prev) => !(prev ?? data.cards.total_nodes === 0))}
-              >
-                <HelpCircle size={13} />
-                {guideExpanded ? text(language, "收起引导", "Hide") : text(language, "引导", "Guide")}
-              </button>
             </div>
           </section>
 
           {guideExpanded && (
-            <section className="lg-card">
+            <section id="lg-quick-start" className="lg-card">
               <div className="lg-card-head">
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <HelpCircle size={15} style={{ color: "var(--lg-accent)" }} />
@@ -570,8 +562,8 @@ export function OverviewConsoleView({
           />
 
           {/* Primary 2-Column Workspace */}
-          <section className="lg-grid-2">
-            <div style={{ display: "grid", gap: 14, alignContent: "start" }}>
+          <section className="lg-grid-2 lg-overview-grid">
+            <div className="lg-overview-column">
               {/* Immediate Attention */}
               <div className="lg-card">
                 <div className="lg-card-head">
@@ -655,7 +647,7 @@ export function OverviewConsoleView({
                   {data.trends.length ? (
                     <div className="lg-trend-bars">
                       {data.trends.map((point) => {
-                        const heightPct = Math.max(8, Math.round((point.total / maxTrend) * 100));
+                        const heightPct = Math.round((point.total / maxTrend) * 100);
                         const byHour = range === "24h" || point.bucket.includes("T");
                         const shortLabel = formatTrendBucket(point.bucket, language, byHour);
                         return (
@@ -685,7 +677,7 @@ export function OverviewConsoleView({
               </div>
             </div>
 
-            <div style={{ display: "grid", gap: 14, alignContent: "start" }}>
+            <div className="lg-overview-column">
               {/* Server Health Summary */}
               <div className="lg-card">
                 <div className="lg-card-head">
@@ -4131,6 +4123,11 @@ export function SettingsConsoleView({
             <Bot size={14} /> {text(language, "AI 大模型", "AI Models")}
           </button>
         )}
+        {isAdmin && (
+          <button className={`lg-tab-btn ${tab === "zerogate" ? "active" : ""}`} type="button" onClick={() => switchTab("zerogate")}>
+            <Lock size={14} /> {text(language, "ZeroGate 零信任", "ZeroGate")}
+          </button>
+        )}
         <button className={`lg-tab-btn ${tab === "account" ? "active" : ""}`} type="button" onClick={() => switchTab("account")}>
           <Users size={14} /> {text(language, "账号与权限", "Account & Users")}
         </button>
@@ -4407,6 +4404,15 @@ export function SettingsConsoleView({
       )}
 
       {tab === "models" && isAdmin && <AiModelSettingsPanel language={language} />}
+
+      {tab === "zerogate" && isAdmin && (
+        <ZeroGateSettingsCard
+          language={language}
+          onVaultSealed={() => {
+            if (typeof window !== "undefined") window.location.reload();
+          }}
+        />
+      )}
 
       {tab === "account" && (
         <div className="lg-grid-equal">

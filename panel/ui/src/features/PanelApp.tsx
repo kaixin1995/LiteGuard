@@ -25,9 +25,10 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AiButlerFloatingDrawer, AiButlerFloatingLauncher } from "@/components/AiButlerBot";
 import { AiIntelView } from "@/components/AiIntelView";
-import { AccountSecurityModal, InitWizard, LoginGate, UserAdminModal } from "@/components/AuthModals";
+import { AccountSecurityModal, InitWizard, LoginGate, UserAdminModal, VaultSealedGate } from "@/components/AuthModals";
 import { text } from "@/components/ConsoleCommon";
 import { EventDetailDrawer } from "@/components/ConsoleDetails";
+import { ShieldOrbit } from "@/components/ConsoleIdentity";
 import {
   type ActiveEmergencyAlert,
   AlertBellMenu,
@@ -213,6 +214,7 @@ function initialRouteState(): {
     return { menu: "notifications", nodeId: null };
   }
   if (path.startsWith("/settings/models")) return { menu: "settings", nodeId: null, settingsTab: "models" };
+  if (path.startsWith("/settings/zerogate")) return { menu: "settings", nodeId: null, settingsTab: "zerogate" };
   if (path.startsWith("/settings/account")) return { menu: "settings", nodeId: null, settingsTab: "account" };
   if (path.startsWith("/settings/audit")) return { menu: "settings", nodeId: null, settingsTab: "audit" };
   if (path.startsWith("/settings")) return { menu: "settings", nodeId: null, settingsTab: "general" };
@@ -467,7 +469,9 @@ export function PanelApp() {
   }, [settings.stream_supported]);
 
   useEffect(() => {
-    if (!settingsLoaded || !isAuthenticated) {
+    const isVaultSealed = Boolean(settings.zerogate?.kms_sealed);
+
+  if (!settingsLoaded || isVaultSealed || !isAuthenticated) {
       streamActiveRef.current = false;
       return;
     }
@@ -534,6 +538,7 @@ export function PanelApp() {
   }
 
   const activeMenuObj = CONSOLE_MENUS.find((m) => m.id === menu) || CONSOLE_MENUS[0];
+  const activeGroup = MENU_GROUPS.find((group) => group.id === activeMenuObj.group);
 
   function handleInspectAlert(alert: ActiveEmergencyAlert) {
     emergency.markRead(alert.uid);
@@ -548,7 +553,9 @@ export function PanelApp() {
     navigate("events");
   }
 
-  if (!settingsLoaded || !isAuthenticated) {
+  const isVaultSealed = Boolean(settings.zerogate?.kms_sealed);
+
+  if (!settingsLoaded || isVaultSealed || !isAuthenticated) {
     return (
       <main className="lg-auth-shell">
         <header className="lg-topbar">
@@ -575,24 +582,44 @@ export function PanelApp() {
           </div>
         </header>
         <section className="lg-auth-body">
-          {!settingsLoaded ? (
-            <div className="lg-card" style={{ width: "min(420px, 100%)" }}>
-              <div className="lg-empty">{translate(language, "loading")}</div>
+          <div className="lg-auth-layout">
+            <div className="lg-auth-story">
+              <ShieldOrbit className="lg-auth-orbit" />
+              <div className="lg-auth-story-copy">
+                <div className="lg-eyebrow"><span />{text(language, "主机安全运营", "HOST SECURITY OPERATIONS")}</div>
+                <h1>{text(language, "看清风险。", "See the risk.")}<br />{text(language, "守住每一台主机。", "Protect every host.")}</h1>
+                <p>{text(language, "在一个控制台里查看服务器状态、研判安全事件并跟踪处置进度。", "Monitor server health, investigate security events, and track response in one console.")}</p>
+              </div>
+              <div className="lg-auth-story-foot"><ShieldCheck size={15} />{text(language, "LiteGuard · 安全控制台", "LiteGuard · Security Console")}</div>
             </div>
-          ) : settings.initialized === false ? (
-            <InitWizard
-              language={language}
-              settings={settings}
-              onInitialized={applyAuthenticatedSession}
-            />
-          ) : (
-            <LoginGate
-              language={language}
-              settings={settings}
-              externalMessage={accessMessage}
-              onAuthenticated={applyAuthenticatedSession}
-            />
-          )}
+            <div className="lg-auth-form-slot">
+              {!settingsLoaded ? (
+                <div className="lg-empty" role="status">{translate(language, "loading")}</div>
+              ) : isVaultSealed ? (
+                <VaultSealedGate
+                  language={language}
+                  settings={settings}
+                  onUnsealed={async () => {
+                    const nextSettings = await fetchSettings("public");
+                    setSettings(nextSettings);
+                  }}
+                />
+              ) : settings.initialized === false ? (
+                <InitWizard
+                  language={language}
+                  settings={settings}
+                  onInitialized={applyAuthenticatedSession}
+                />
+              ) : (
+                <LoginGate
+                  language={language}
+                  settings={settings}
+                  externalMessage={accessMessage}
+                  onAuthenticated={applyAuthenticatedSession}
+                />
+              )}
+            </div>
+          </div>
         </section>
       </main>
     );
@@ -610,7 +637,7 @@ export function PanelApp() {
           onClick={() => setMobileMenuOpen(false)}
         />
       )}
-      <aside className={`lg-sidebar ${mobileMenuOpen ? "mobile-open" : ""}`}>
+      <aside id="lg-navigation" className={`lg-sidebar ${mobileMenuOpen ? "mobile-open" : ""}`}>
         <div className="lg-brand">
           <span className="lg-brand-icon"><ShieldCheck size={18} /></span>
           <div>
@@ -629,6 +656,7 @@ export function PanelApp() {
                     key={item.id}
                     type="button"
                     className={`lg-nav-item ${menu === item.id ? "active" : ""}`}
+                    aria-current={menu === item.id ? "page" : undefined}
                     onClick={() => navigate(item.id)}
                   >
                     {item.icon}
@@ -665,7 +693,7 @@ export function PanelApp() {
         <div className="lg-sidebar-foot">
           <div className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span>{text(language, "服务端版本", "Server")}</span>
-            <strong>v{String((settings as unknown as { version?: string })?.version || "0.9.9")}</strong>
+            <strong>v{String((settings as unknown as { version?: string })?.version || "0.10.0")}</strong>
           </div>
         </div>
       </aside>
@@ -676,12 +704,15 @@ export function PanelApp() {
             <button
               className="lg-mobile-menu-btn"
               type="button"
-              aria-label="menu"
+              aria-label={text(language, "主导航", "Main navigation")}
+              aria-expanded={mobileMenuOpen}
+              aria-controls="lg-navigation"
               onClick={() => setMobileMenuOpen((v) => !v)}
             >
               <Menu size={18} />
             </button>
-            <div style={{ minWidth: 0 }}>
+            <div className="lg-page-heading">
+              {activeGroup && <div className="lg-page-kicker">{language === "zh" ? activeGroup.zh : activeGroup.en}</div>}
               <h1>{language === "zh" ? activeMenuObj.zh : activeMenuObj.en}</h1>
               <div className="lg-topbar-desc">{language === "zh" ? activeMenuObj.descZh : activeMenuObj.descEn}</div>
             </div>
@@ -718,7 +749,7 @@ export function PanelApp() {
               </select>
             )}
 
-            <span className={`lg-badge ${streamState === "live" ? "pass" : "unknown"}`}>
+            <span className={`lg-connection lg-badge ${streamState === "live" ? "pass" : "unknown"}`} role="status">
               <Activity size={12} />
               {streamState === "live"
                 ? translate(language, "live")
@@ -729,7 +760,9 @@ export function PanelApp() {
 
             {canReview && (
               <button
-                className={`lg-btn sm${maintEnabled ? " warn" : ""}`}
+                className={`lg-btn sm lg-maint-trigger${maintEnabled ? " warn" : ""}`}
+                aria-label={text(language, "运维模式", "Maintenance mode")}
+                aria-pressed={maintEnabled}
                 type="button"
                 style={
                   maintEnabled
@@ -779,8 +812,10 @@ export function PanelApp() {
 
             {menu !== "ai" && (
               <button
-                className="lg-btn sm primary"
+                className="lg-btn sm lg-butler-trigger"
                 type="button"
+                aria-label={text(language, "灵盾管家", "Aegis")}
+                aria-expanded={botDrawerOpen}
                 onClick={() => setBotDrawerOpen((v) => !v)}
                 title={text(language, "随时呼出灵盾安全管家", "Open Aegis Security Butler")}
                 style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
@@ -858,6 +893,7 @@ export function PanelApp() {
               <button
                 className="lg-btn sm lg-user-trigger"
                 type="button"
+                aria-label={`${text(language, "账户", "Account")}: ${displayName}`}
                 onClick={() => setUserPopoverOpen((v) => !v)}
                 aria-expanded={userPopoverOpen}
               >
@@ -931,7 +967,7 @@ export function PanelApp() {
         </header>
 
         <div className={`lg-content-scroll${menu === "ai" ? " lg-viewport-locked" : ""}`}>
-          <section className="lg-content">
+          <section className="lg-content" aria-label={language === "zh" ? activeMenuObj.zh : activeMenuObj.en}>
             {emergency.showBanner && (
               <EmergencyBanner
                 language={language}

@@ -50,6 +50,7 @@ mod stream;
 mod timezone;
 mod v2_api;
 mod v2_repo;
+mod zerogate_v2;
 
 use auth::*;
 use auth_handlers::{
@@ -60,7 +61,9 @@ use auth_handlers::{
     users_update,
 };
 use auth_repo::AuditLogEntry;
-use auth_v2::{parse_trusted_proxies, CidrRule, DualRateLimiter, MasterKey, PasswordHasher};
+use auth_v2::{
+    parse_trusted_proxies, CidrRule, DualRateLimiter, MasterKey, MasterKeyVault, PasswordHasher,
+};
 use http_security::{panel_csp_header, security_headers};
 use ingest::ingest;
 use panel_contract::*;
@@ -234,7 +237,8 @@ struct AppState {
     stream_tickets: Arc<Mutex<BTreeMap<String, StreamTicket>>>,
     summary_cache: Arc<Mutex<BTreeMap<String, CachedSummary>>>,
     csp_header: HeaderValue,
-    master_key: Arc<MasterKey>,
+    master_key: Arc<MasterKeyVault>,
+    zerogate: Arc<zerogate_v2::ZeroGateRuntime>,
     password_hasher: PasswordHasher,
     rate_limiter: DualRateLimiter,
     trusted_proxies: Arc<Vec<CidrRule>>,
@@ -872,11 +876,14 @@ async fn async_main() -> Result<()> {
         .filter(|token| !token.is_empty())
         .map(str::to_string);
     let public_pages = parse_public_pages(&args.public_pages);
-    let master_key = MasterKey::load_or_create(
-        args.master_key.as_deref(),
-        args.master_key_file.as_deref(),
-        &args.database_url,
-    )?;
+    let zerogate = Arc::new(zerogate_v2::ZeroGateRuntime::load(&args.database_url));
+    let master_key = zerogate
+        .bootstrap_master_key_vault(
+            args.master_key.as_deref(),
+            args.master_key_file.as_deref(),
+            &args.database_url,
+        )
+        .await?;
     let trusted_proxies = parse_trusted_proxies(args.trusted_proxies.as_deref())?;
     if !args.allow_insecure_http && trusted_proxies.is_empty() {
         warn!("HTTPS enforcement is enabled for browser auth (PANEL_TRUSTED_PROXIES is empty and PANEL_ALLOW_INSECURE_HTTP=false); configure TLS reverse proxy + PANEL_TRUSTED_PROXIES for login");
@@ -935,6 +942,7 @@ async fn async_main() -> Result<()> {
         summary_cache: Arc::new(Mutex::new(BTreeMap::new())),
         csp_header,
         master_key: Arc::new(master_key),
+        zerogate,
         password_hasher: PasswordHasher::new(),
         rate_limiter: DualRateLimiter::default(),
         trusted_proxies: Arc::new(trusted_proxies),
@@ -946,6 +954,7 @@ async fn async_main() -> Result<()> {
     notify_v2::spawn_notification_worker(state.clone());
     ai_bot::spawn_butler_patrol_scheduler(state.clone());
     spawn_memory_and_retention_housekeeper(state.clone());
+    zerogate_v2::spawn_zerogate_kms_heartbeat(state.clone());
     let app = build_router(state, &web_dir, write_body_limit, args.max_body_bytes);
     info!(bind = %args.bind, "LiteGuard panel started");
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
@@ -1018,6 +1027,57 @@ fn build_router(
     let index_file = web_dir.join("index.html");
     Router::new()
         .route("/api/v2/auth/status", get(auth_status))
+        .route("/api/v2/auth/oidc/login", get(zerogate_v2::auth_oidc_login))
+        .route(
+            "/api/v2/auth/oidc/callback",
+            get(zerogate_v2::auth_oidc_callback),
+        )
+        .route(
+            "/api/v2/zerogate/config",
+            get(zerogate_v2::zerogate_config_get)
+                .put(zerogate_v2::zerogate_config_update)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/zerogate/test",
+            post(zerogate_v2::zerogate_test_connection)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route("/api/v2/zerogate/kms/status", get(zerogate_v2::zerogate_kms_status))
+        .route(
+            "/api/v2/zerogate/kms/enable",
+            post(zerogate_v2::zerogate_kms_enable)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/zerogate/kms/unseal",
+            post(zerogate_v2::zerogate_kms_unseal)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/zerogate/kms/recover",
+            post(zerogate_v2::zerogate_kms_recover)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/zerogate/kms/seal",
+            post(zerogate_v2::zerogate_kms_seal)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/zerogate/approvals/request",
+            post(zerogate_v2::zerogate_approval_request)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/zerogate/approvals/:id/wait",
+            get(zerogate_v2::zerogate_approval_wait),
+        )
+        .route(
+            "/api/v2/zerogate/approvals/:id/cancel",
+            post(zerogate_v2::zerogate_approval_cancel)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
         .route(
             "/api/v2/auth/init",
             post(auth_init).layer(DefaultBodyLimit::max(write_body_limit)),
@@ -1559,6 +1619,9 @@ async fn settings(
         .get_display_timezone(&state.default_timezone)
         .await
         .unwrap_or_else(|_| state.default_timezone.clone());
+    let zg = state.zerogate.config();
+    let vault = state.master_key.status();
+    let pending_unseal = state.zerogate.pending_unseal();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "admin_path": admin_path,
@@ -1582,7 +1645,18 @@ async fn settings(
         "offline_threshold_minutes": DEFAULT_OFFLINE_THRESHOLD_MINUTES,
         "node_retired_threshold_minutes": DEFAULT_NODE_RETIRED_THRESHOLD_MINUTES,
         "dictionaries": dictionaries_value,
-        "server_time": Utc::now().to_rfc3339()
+        "server_time": Utc::now().to_rfc3339(),
+        "zerogate": {
+            "oidc_enabled": zg.oidc_enabled && zg.has_credentials(),
+            "oidc_only": zg.oidc_enabled && zg.oidc_only && zg.has_credentials(),
+            "approval_enabled": zg.approval_enabled && zg.has_credentials(),
+            "approval_required_for_l2": zg.approval_enabled && zg.approval_required_for_l2 && zg.has_credentials(),
+            "kms_enabled": zg.kms_enabled,
+            "kms_sealed": vault.sealed,
+            "sealed_reason": vault.sealed_reason,
+            "has_recovery_wrap": !zg.kms_recovery_wrapped_dek.is_empty(),
+            "pending_unseal": pending_unseal,
+        }
     }))
 }
 

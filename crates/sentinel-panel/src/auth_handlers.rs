@@ -231,6 +231,9 @@ pub(super) async fn auth_status(
         .count_users()
         .await
         .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
+    let zg = state.zerogate.config();
+    let vault = state.master_key.status();
+    let pending_unseal = state.zerogate.pending_unseal();
     Ok(json_with_request_id(
         &request_id,
         json!({
@@ -238,6 +241,17 @@ pub(super) async fn auth_status(
             "https_required": !state.allow_insecure_http,
             "legacy_token_enabled": state.legacy_token_enabled,
             "server_time": Utc::now().to_rfc3339(),
+            "zerogate": {
+                "oidc_enabled": zg.oidc_enabled && zg.has_credentials(),
+                "oidc_only": zg.oidc_enabled && zg.oidc_only && zg.has_credentials(),
+                "approval_enabled": zg.approval_enabled && zg.has_credentials(),
+                "approval_required_for_l2": zg.approval_enabled && zg.approval_required_for_l2 && zg.has_credentials(),
+                "kms_enabled": zg.kms_enabled,
+                "kms_sealed": vault.sealed,
+                "sealed_reason": vault.sealed_reason,
+                "has_recovery_wrap": !zg.kms_recovery_wrapped_dek.is_empty(),
+                "pending_unseal": pending_unseal,
+            }
         }),
     ))
 }
@@ -249,6 +263,14 @@ pub(super) async fn auth_init(
     Json(body): Json<InitRequest>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
+    if state.master_key.is_sealed() {
+        return Err(V2ApiError::new(
+            StatusCode::LOCKED,
+            "kms_sealed",
+            "面板主密钥当前处于密封锁定状态，请先完成 ZeroGate KMS 解封",
+            &request_id,
+        ));
+    }
     let secure = require_https_or_dev(
         remote_addr.ip(),
         &headers,
@@ -392,6 +414,23 @@ pub(super) async fn auth_login(
     Json(body): Json<LoginRequest>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
+    if state.master_key.is_sealed() {
+        return Err(V2ApiError::new(
+            StatusCode::LOCKED,
+            "kms_sealed",
+            "面板主密钥当前处于密封锁定状态，请先完成 ZeroGate KMS 解封",
+            &request_id,
+        ));
+    }
+    let zg = state.zerogate.config();
+    if zg.oidc_enabled && zg.oidc_only && zg.has_credentials() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "oidc_only_enforced",
+            "管理员已开启「仅允许 ZeroGate OIDC 安全登录」，请点击下方 ZeroGate 登录按钮",
+            &request_id,
+        ));
+    }
     let secure = require_https_or_dev(
         remote_addr.ip(),
         &headers,
@@ -584,6 +623,23 @@ pub(super) async fn auth_totp_verify(
     Json(body): Json<TotpVerifyRequest>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
+    if state.master_key.is_sealed() {
+        return Err(V2ApiError::new(
+            StatusCode::LOCKED,
+            "kms_sealed",
+            "面板主密钥当前处于密封锁定状态，请先完成 ZeroGate KMS 解封",
+            &request_id,
+        ));
+    }
+    let zg = state.zerogate.config();
+    if zg.oidc_enabled && zg.oidc_only && zg.has_credentials() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "oidc_only_enforced",
+            "管理员已开启「仅允许 ZeroGate OIDC 安全登录」，请点击下方 ZeroGate 登录按钮",
+            &request_id,
+        ));
+    }
     let secure = require_https_or_dev(
         remote_addr.ip(),
         &headers,
@@ -1709,6 +1765,14 @@ pub(super) async fn require_session(
     headers: &HeaderMap,
     request_id: &str,
 ) -> Result<(AuthUser, AuthSession), V2ApiError> {
+    if state.master_key.is_sealed() {
+        return Err(V2ApiError::new(
+            StatusCode::LOCKED,
+            "kms_sealed",
+            "面板主密钥当前处于密封锁定状态，请先完成 ZeroGate KMS 解封或离线恢复",
+            request_id,
+        ));
+    }
     let Some(raw_token) = session_token_from_headers(headers) else {
         return Err(V2ApiError::new(
             StatusCode::UNAUTHORIZED,

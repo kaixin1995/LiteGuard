@@ -36,10 +36,12 @@ import {
   fetchUsers,
   initializeAdmin,
   loginWithPassword,
+  recoverZeroGateKmsV2,
   regenerateRecoveryCodes,
   revokeAuthSession,
   revokeOtherAuthSessions,
   setupTotp,
+  unsealZeroGateKmsV2,
   updateUser,
   verifyLoginTotp,
 } from "@/lib/api";
@@ -94,6 +96,14 @@ export function InitWizard({
   const [legacyToken, setLegacyToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [oidcUrlError] = useState(() => {
+    if (typeof window === "undefined") return "";
+    return new URLSearchParams(window.location.search).get("oidc_error") || "";
+  });
+
+  const zg = settings.zerogate;
+  const oidcEnabled = Boolean(zg?.oidc_enabled);
+  const oidcOnly = Boolean(zg?.oidc_only);
 
   async function submitInit(event: React.FormEvent) {
     event.preventDefault();
@@ -263,6 +273,14 @@ export function LoginGate({
   const [legacyToken, setLegacyToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [oidcUrlError] = useState(() => {
+    if (typeof window === "undefined") return "";
+    return new URLSearchParams(window.location.search).get("oidc_error") || "";
+  });
+
+  const zg = settings.zerogate;
+  const oidcEnabled = Boolean(zg?.oidc_enabled);
+  const oidcOnly = Boolean(zg?.oidc_only);
 
   async function submitPassword(event: React.FormEvent) {
     event.preventDefault();
@@ -315,7 +333,7 @@ export function LoginGate({
     }
   }
 
-  const displayedError = error || externalMessage;
+  const displayedError = error || oidcUrlError || externalMessage;
 
   if (mode === "totp") {
     const cliResetCmd = `sudo -u liteguard-panel /opt/liteguard-panel/vps-sentinel-panel reset-totp --database-url sqlite:///opt/liteguard-panel/data/panel.db --username ${username.trim() || "admin"}`;
@@ -461,28 +479,61 @@ export function LoginGate({
       </div>
       <HttpsWarningBanner settings={settings} language={language} />
       <div className="access-form-stack">
-        <TextField
-          label={translate(language, "usernameLabel")}
-          value={username}
-          placeholder={translate(language, "usernameLabel")}
-          onChange={setUsername}
-        />
-        <TextField
-          label={translate(language, "passwordLabel")}
-          type="password"
-          value={password}
-          placeholder={translate(language, "passwordPlaceholder")}
-          onChange={setPassword}
-        />
+        {oidcEnabled && (
+          <div style={{ display: "grid", gap: 8 }}>
+            <a
+              className="primary-button"
+              href="/api/v2/auth/oidc/login"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 8,
+                textDecoration: "none",
+              }}
+            >
+              <ShieldCheck size={16} />
+              {text(language, "通过 ZeroGate 安全登录 (OIDC / Passkey)", "Sign in with ZeroGate (OIDC / Passkey)")}
+            </a>
+            {oidcOnly && (
+              <div className="access-hint-box" style={{ fontSize: 12.5 }}>
+                {text(
+                  language,
+                  "管理员已开启「仅允许 ZeroGate 零信任登录」，本地密码登录已关闭。",
+                  "OIDC-only login is enforced by the administrator. Local password login is disabled.",
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {!oidcOnly && (
+          <>
+            <TextField
+              label={translate(language, "usernameLabel")}
+              value={username}
+              placeholder={translate(language, "usernameLabel")}
+              onChange={setUsername}
+            />
+            <TextField
+              label={translate(language, "passwordLabel")}
+              type="password"
+              value={password}
+              placeholder={translate(language, "passwordPlaceholder")}
+              onChange={setPassword}
+            />
+          </>
+        )}
         {displayedError && <span className="access-error">{displayedError}</span>}
         <div className="access-actions-row">
-          <button
-            className="primary-button"
-            type="submit"
-            disabled={busy || !username.trim() || !password}
-          >
-            {busy ? translate(language, "loading") : translate(language, "loginSubmit")}
-          </button>
+          {!oidcOnly && (
+            <button
+              className="primary-button"
+              type="submit"
+              disabled={busy || !username.trim() || !password}
+            >
+              {busy ? translate(language, "loading") : translate(language, "loginSubmit")}
+            </button>
+          )}
           {settings.legacy_token_enabled && onLegacyUnlock && (
             <button
               className="access-mode-toggle"
@@ -498,6 +549,179 @@ export function LoginGate({
         </div>
       </div>
     </form>
+  );
+}
+
+export function VaultSealedGate({
+  language,
+  settings,
+  onUnsealed,
+}: {
+  language: Language;
+  settings: PanelSettings;
+  onUnsealed: () => void | Promise<void>;
+}) {
+  const zg = settings.zerogate;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(zg?.pending_unseal || null);
+  const [showRecovery, setShowRecovery] = useState(false);
+  const [recoveryKey, setRecoveryKey] = useState("");
+
+  useEffect(() => {
+    if (!pending?.ticket_id) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await unsealZeroGateKmsV2({ ticket_id: pending.ticket_id });
+        if (cancelled) return;
+        if (res.status === "unsealed") {
+          setPending(null);
+          await onUnsealed();
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setPending(null);
+        setError(formatError(err));
+      }
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [pending?.ticket_id, onUnsealed]);
+
+  async function requestRemoteUnseal() {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await unsealZeroGateKmsV2({
+        reason: text(language, "管理员在控制台发起远程 KMS 解封", "Admin requested KMS unseal"),
+      });
+      if (res.status === "unsealed") {
+        await onUnsealed();
+      } else if (res.ticket_id) {
+        setPending({
+          ticket_id: res.ticket_id,
+          challenge_code: res.challenge_code || "",
+          approve_page_url: res.approve_page_url || "",
+          requested_at: new Date().toISOString(),
+        });
+      }
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitOfflineRecovery(e: React.FormEvent) {
+    e.preventDefault();
+    if (!recoveryKey.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      await recoverZeroGateKmsV2(recoveryKey.trim());
+      setRecoveryKey("");
+      await onUnsealed();
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="access-card access-card-wide">
+      <div className="access-card-head">
+        <div className="lg-auth-icon-ring">
+          <ShieldAlert size={28} />
+        </div>
+        <h2>{text(language, "面板主密钥已密封锁定 (423 Locked)", "Panel Vault Sealed (423 Locked)")}</h2>
+        <p>
+          {zg?.sealed_reason ||
+            text(
+              language,
+              "本机磁盘不存明文主密钥。请通过 ZeroGate 远程解封，或在 ZeroGate 维护期间使用离线恢复密钥破窗解封。",
+              "Master key is not stored in plaintext on disk. Unseal via ZeroGate KMS or offline break-glass recovery key.",
+            )}
+        </p>
+      </div>
+      <div className="access-form-stack">
+        {pending ? (
+          <div className="access-hint-box" style={{ display: "grid", gap: 10 }}>
+            <strong>{text(language, "等待手机端 ZeroGate 批准解封...", "Waiting for ZeroGate mobile approval...")}</strong>
+            {pending.challenge_code && (
+              <div>
+                {text(language, "安全核对码：", "Challenge Code: ")}
+                <code style={{ fontSize: 18, fontWeight: 700, padding: "2px 8px" }}>
+                  {pending.challenge_code}
+                </code>
+              </div>
+            )}
+            {pending.approve_page_url && (
+              <a
+                className="primary-button"
+                href={pending.approve_page_url}
+                target="_blank"
+                rel="noreferrer"
+                style={{ textAlign: "center", textDecoration: "none" }}
+              >
+                {text(language, "打开 ZeroGate 审批页", "Open ZeroGate Approval Page")}
+              </a>
+            )}
+            <span style={{ fontSize: 12, color: "var(--lg-muted)" }}>
+              {text(language, "页面每 2 秒自动检测审批结果，通过后将自动解封进入登录页。", "Auto-polling every 2s...")}
+            </span>
+          </div>
+        ) : (
+          <button
+            className="primary-button"
+            type="button"
+            disabled={busy}
+            onClick={() => void requestRemoteUnseal()}
+          >
+            {busy
+              ? translate(language, "loading")
+              : text(language, "向 ZeroGate 请求远程解封", "Request ZeroGate Remote Unseal")}
+          </button>
+        )}
+
+        {zg?.has_recovery_wrap && (
+          <div style={{ display: "grid", gap: 8 }}>
+            <button
+              className="access-mode-toggle"
+              type="button"
+              onClick={() => setShowRecovery((v) => !v)}
+            >
+              {showRecovery
+                ? text(language, "收起离线破窗恢复", "Hide Break-Glass Recovery")
+                : text(language, "ZeroGate 不可达？使用离线恢复密钥破窗解封", "ZeroGate unreachable? Use Offline Recovery Key")}
+            </button>
+            {showRecovery && (
+              <form onSubmit={submitOfflineRecovery} style={{ display: "grid", gap: 8 }}>
+                <TextField
+                  label={text(language, "离线恢复密钥 (LGRK-...)", "Offline Recovery Key (LGRK-...)")}
+                  type="password"
+                  value={recoveryKey}
+                  placeholder="LGRK-..."
+                  onChange={setRecoveryKey}
+                />
+                <button
+                  className="primary-button"
+                  type="submit"
+                  disabled={busy || !recoveryKey.trim()}
+                >
+                  {busy ? translate(language, "loading") : text(language, "验证并破窗解封", "Verify & Unseal Offline")}
+                </button>
+              </form>
+            )}
+          </div>
+        )}
+        {error && <span className="access-error">{error}</span>}
+      </div>
+    </div>
   );
 }
 

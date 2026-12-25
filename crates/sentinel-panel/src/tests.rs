@@ -770,7 +770,8 @@ fn test_state(panel_token: Option<&str>) -> AppState {
         csp_header: HeaderValue::from_static(
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'",
         ),
-        master_key: Arc::new(MasterKey::random()),
+        master_key: Arc::new(super::auth_v2::MasterKeyVault::from_key(MasterKey::random())),
+        zerogate: Arc::new(super::zerogate_v2::ZeroGateRuntime::load("sqlite://:memory:")),
         password_hasher: PasswordHasher::new(),
         rate_limiter: DualRateLimiter::default(),
         trusted_proxies: Arc::new(Vec::new()),
@@ -6778,4 +6779,156 @@ async fn at_v099_bootstrap_uninstall_and_node_decommission_delete_e2e() {
 
     let (_, _, arch_after) = send_req(&app, "GET", "/api/v2/nodes?status=archived", Some(&cookie), None, None).await;
     assert!(arch_after["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn at_v0100_zerogate_oidc_kms_seal_recover_and_approval_e2e() {
+    use rusqlite::params;
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let app = build_router(
+        state.clone(),
+        Path::new(crate::DEFAULT_WEB_DIR),
+        128 * 1024,
+        1024 * 1024,
+    );
+
+    // Bootstrap admin session
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let (st, init_headers, init_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "admin",
+            "password": "StrongPassword!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie = extract_session_cookie(&init_headers);
+    let csrf = init_body["csrf_token"].as_str().unwrap().to_string();
+
+    // 1. Auth status includes zerogate metadata
+    let (st_status, _, status_body) = send_req(&app, "GET", "/api/v2/auth/status", None, None, None).await;
+    assert_eq!(st_status, StatusCode::OK);
+    assert_eq!(status_body["zerogate"]["oidc_enabled"], json!(false));
+    assert_eq!(status_body["zerogate"]["kms_sealed"], json!(false));
+
+    // 2. Update ZeroGate config via Admin API (OIDC + Approval)
+    let (st_upd, _, _) = send_req(
+        &app,
+        "PUT",
+        "/api/v2/zerogate/config",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "issuer_url": "https://auth.example.com",
+            "client_id": "lg-client",
+            "client_secret": "super-secret-value",
+            "oidc_enabled": true,
+            "oidc_only": true,
+            "approval_enabled": true,
+            "approval_channel": "feishu",
+            "approval_required_for_l2": true,
+            "admin_groups": ["admin"],
+            "operator_groups": ["ops"]
+        })),
+    )
+    .await;
+    assert_eq!(st_upd, StatusCode::OK);
+
+    // Config GET must never leak client_secret, only has_client_secret=true
+    let (st_cfg, _, cfg_body) = send_req(&app, "GET", "/api/v2/zerogate/config", Some(&cookie), None, None).await;
+    assert_eq!(st_cfg, StatusCode::OK);
+    assert_eq!(cfg_body["has_client_secret"], json!(true));
+    assert!(cfg_body.get("client_secret").is_none());
+    assert_eq!(cfg_body["oidc_only"], json!(true));
+    assert_eq!(cfg_body["approval_channel"], json!("feishu"));
+
+    // 3. When oidc_only is true, password login must be rejected with 403 oidc_only_enforced
+    let (st_pw, _, pw_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/login",
+        None,
+        None,
+        Some(json!({ "username": "admin", "password": "StrongPassword!2026" })),
+    )
+    .await;
+    assert_eq!(st_pw, StatusCode::FORBIDDEN);
+    assert_eq!(pw_body["code"], json!("oidc_only_enforced"));
+
+    // 4. Simulate KMS enabled + offline recovery wrap, then seal vault and verify 423 Locked + offline recovery
+    let dek = state.master_key.export_bytes().unwrap();
+    let (rec_key, rec_wrap) = crate::zerogate_v2::create_offline_recovery_wrap(&dek).unwrap();
+    let mut zg_cfg = state.zerogate.config();
+    zg_cfg.kms_enabled = true;
+    zg_cfg.kms_wrapped_dek = "zgkms1:mock-wrapped".to_string();
+    zg_cfg.kms_recovery_wrapped_dek = rec_wrap;
+    state.zerogate.save_config(zg_cfg).unwrap();
+
+    // Seal via Admin API -> revokes all sessions & zeroizes in-memory master key
+    let (st_seal, _, seal_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/zerogate/kms/seal",
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(st_seal, StatusCode::OK);
+    assert_eq!(seal_body["sealed"], json!(true));
+
+    // Protected route must return 423 Locked
+    let (st_locked, _, locked_body) = send_req(&app, "GET", "/api/v2/nodes", Some(&cookie), None, None).await;
+    assert_eq!(st_locked, StatusCode::LOCKED);
+    assert_eq!(locked_body["code"], json!("kms_sealed"));
+
+    // Public-safe KMS status endpoint still works while sealed
+    let (st_kms, _, kms_body) = send_req(&app, "GET", "/api/v2/zerogate/kms/status", None, None, None).await;
+    assert_eq!(st_kms, StatusCode::OK);
+    assert_eq!(kms_body["sealed"], json!(true));
+    assert_eq!(kms_body["has_recovery_wrap"], json!(true));
+
+    // Wrong recovery key must fail with 401
+    let (st_bad_rec, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/v2/zerogate/kms/recover",
+        None,
+        None,
+        Some(json!({ "recovery_key": "LGRK-INVALID" })),
+    )
+    .await;
+    assert_eq!(st_bad_rec, StatusCode::UNAUTHORIZED);
+
+    // Valid offline recovery key must unseal vault immediately
+    let (st_rec, _, rec_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/zerogate/kms/recover",
+        None,
+        None,
+        Some(json!({ "recovery_key": rec_key })),
+    )
+    .await;
+    assert_eq!(st_rec, StatusCode::OK);
+    assert_eq!(rec_body["status"], json!("unsealed"));
+    assert!(!state.master_key.is_sealed());
+
+    // Confirm audit log recorded the seal and recovery events
+    let conn = state.repo.connection.lock().unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action IN ('zerogate_kms_manual_seal', 'zerogate_kms_offline_recover')",
+            params![],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
 }

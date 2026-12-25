@@ -17,11 +17,57 @@ export interface AuthUser {
   updated_at?: string;
 }
 
+export interface ZeroGatePublicStatus {
+  oidc_enabled: boolean;
+  oidc_only: boolean;
+  approval_enabled: boolean;
+  approval_required_for_l2: boolean;
+  kms_enabled: boolean;
+  kms_sealed: boolean;
+  sealed_reason?: string | null;
+  has_recovery_wrap: boolean;
+  pending_unseal?: {
+    ticket_id: string;
+    challenge_code: string;
+    approve_page_url: string;
+    requested_at: string;
+  } | null;
+}
+
+export interface ZeroGateConfigResponse {
+  issuer_url: string;
+  client_id: string;
+  has_client_secret: boolean;
+  oidc_enabled: boolean;
+  oidc_only: boolean;
+  oidc_callback_url: string;
+  admin_groups: string[];
+  operator_groups: string[];
+  approval_enabled: boolean;
+  approval_channel: string;
+  approval_required_for_l2: boolean;
+  kms_enabled: boolean;
+  kms_require_approval: boolean;
+  kms_host_name: string;
+  kms_key_id: string;
+  has_recovery_wrap: boolean;
+  vault: {
+    sealed: boolean;
+    kms_managed: boolean;
+    sealed_reason?: string | null;
+    lease_id?: string | null;
+    heartbeat_seconds: number;
+    last_heartbeat_at?: string | null;
+    last_heartbeat_error?: string | null;
+  };
+}
+
 export interface AuthStatus {
   initialized: boolean;
   https_required: boolean;
   legacy_token_enabled: boolean;
   server_time: string;
+  zerogate?: ZeroGatePublicStatus;
 }
 
 export interface AuthSessionSummary {
@@ -112,6 +158,7 @@ export interface PanelSettings {
   node_retired_threshold_minutes?: number;
   dictionaries?: PanelDictionaries;
   server_time?: string;
+  zerogate?: ZeroGatePublicStatus;
 }
 
 export interface ThemeOption {
@@ -244,7 +291,7 @@ export type V2MenuId =
   | "settings";
 
 export type V2DefenseTab = "protection" | "bans" | "network" | "policy";
-export type V2SettingsTab = "general" | "models" | "account" | "audit";
+export type V2SettingsTab = "general" | "models" | "zerogate" | "account" | "audit";
 
 export type V2EventState =
   | "needs_review"

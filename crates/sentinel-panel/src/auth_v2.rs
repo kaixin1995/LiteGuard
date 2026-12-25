@@ -213,6 +213,24 @@ impl MasterKey {
         Self { bytes }
     }
 
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self { bytes }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+
+    pub(crate) fn zeroize(&mut self) {
+        for slot in &mut self.bytes {
+            // SAFETY: slot is a valid mutable reference to an initialized u8.
+            unsafe {
+                std::ptr::write_volatile(slot, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) fn load_or_create(
         inline_secret: Option<&str>,
         key_file: Option<&Path>,
@@ -308,6 +326,197 @@ impl MasterKey {
             .map_err(|_| anyhow::anyhow!("failed to decrypt secret"))
     }
 
+    #[cfg(test)]
+    pub(crate) fn encrypt_for_user(
+        &self,
+        user_id: &str,
+        plaintext: &[u8],
+    ) -> anyhow::Result<String> {
+        self.encrypt_with_aad(&format!("totp:{user_id}"), plaintext)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decrypt_for_user(&self, user_id: &str, encoded: &str) -> anyhow::Result<Vec<u8>> {
+        self.decrypt_with_aad(&format!("totp:{user_id}"), encoded)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VaultStatusSnapshot {
+    pub sealed: bool,
+    pub kms_managed: bool,
+    pub sealed_reason: Option<String>,
+    pub lease_id: Option<String>,
+    pub heartbeat_seconds: u64,
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub last_heartbeat_error: Option<String>,
+}
+
+struct MasterKeyVaultInner {
+    key: Option<MasterKey>,
+    kms_managed: bool,
+    sealed_reason: Option<String>,
+    lease_id: Option<String>,
+    heartbeat_seconds: u64,
+    last_heartbeat_at: Option<DateTime<Utc>>,
+    last_heartbeat_error: Option<String>,
+}
+
+/// Thread-safe, zeroizable master key vault supporting ZeroGate remote KMS unseal & freeze.
+pub(crate) struct MasterKeyVault {
+    inner: std::sync::RwLock<MasterKeyVaultInner>,
+}
+
+impl MasterKeyVault {
+    pub(crate) fn from_key(key: MasterKey) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(MasterKeyVaultInner {
+                key: Some(key),
+                kms_managed: false,
+                sealed_reason: None,
+                lease_id: None,
+                heartbeat_seconds: 45,
+                last_heartbeat_at: None,
+                last_heartbeat_error: None,
+            }),
+        }
+    }
+
+    pub(crate) fn sealed(reason: impl Into<String>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(MasterKeyVaultInner {
+                key: None,
+                kms_managed: true,
+                sealed_reason: Some(reason.into()),
+                lease_id: None,
+                heartbeat_seconds: 45,
+                last_heartbeat_at: None,
+                last_heartbeat_error: None,
+            }),
+        }
+    }
+
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.inner
+            .read()
+            .map(|guard| guard.key.is_none())
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn status(&self) -> VaultStatusSnapshot {
+        match self.inner.read() {
+            Ok(guard) => VaultStatusSnapshot {
+                sealed: guard.key.is_none(),
+                kms_managed: guard.kms_managed,
+                sealed_reason: guard.sealed_reason.clone(),
+                lease_id: guard.lease_id.clone(),
+                heartbeat_seconds: guard.heartbeat_seconds,
+                last_heartbeat_at: guard.last_heartbeat_at,
+                last_heartbeat_error: guard.last_heartbeat_error.clone(),
+            },
+            Err(_) => VaultStatusSnapshot {
+                sealed: true,
+                kms_managed: true,
+                sealed_reason: Some("vault lock poisoned".to_string()),
+                lease_id: None,
+                heartbeat_seconds: 45,
+                last_heartbeat_at: None,
+                last_heartbeat_error: None,
+            },
+        }
+    }
+
+    pub(crate) fn export_bytes(&self) -> anyhow::Result<[u8; 32]> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| anyhow::anyhow!("master key vault lock poisoned"))?;
+        let key = guard
+            .key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("面板主密钥当前处于密封锁定状态 (423 Locked)"))?;
+        Ok(*key.as_bytes())
+    }
+
+    pub(crate) fn mark_kms_managed(&self, lease_id: Option<String>, heartbeat_seconds: u64) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.kms_managed = true;
+            guard.lease_id = lease_id;
+            guard.heartbeat_seconds = heartbeat_seconds.clamp(10, 300);
+            guard.sealed_reason = None;
+            guard.last_heartbeat_at = Some(Utc::now());
+            guard.last_heartbeat_error = None;
+        }
+    }
+
+    pub(crate) fn unseal(
+        &self,
+        key: MasterKey,
+        kms_managed: bool,
+        lease_id: Option<String>,
+        heartbeat_seconds: u64,
+    ) {
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some(mut old) = guard.key.take() {
+                old.zeroize();
+            }
+            guard.key = Some(key);
+            guard.kms_managed = kms_managed;
+            guard.sealed_reason = None;
+            guard.lease_id = lease_id;
+            guard.heartbeat_seconds = heartbeat_seconds.clamp(10, 300);
+            guard.last_heartbeat_at = Some(Utc::now());
+            guard.last_heartbeat_error = None;
+        }
+    }
+
+    pub(crate) fn seal_and_zeroize(&self, reason: impl Into<String>) {
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some(mut old) = guard.key.take() {
+                old.zeroize();
+            }
+            guard.sealed_reason = Some(reason.into());
+            guard.lease_id = None;
+        }
+    }
+
+    pub(crate) fn record_heartbeat_ok(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.last_heartbeat_at = Some(Utc::now());
+            guard.last_heartbeat_error = None;
+        }
+    }
+
+    pub(crate) fn record_heartbeat_error(&self, err: impl Into<String>) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.last_heartbeat_error = Some(err.into());
+        }
+    }
+
+    pub(crate) fn encrypt_with_aad(&self, aad: &str, plaintext: &[u8]) -> anyhow::Result<String> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| anyhow::anyhow!("master key vault lock poisoned"))?;
+        let key = guard
+            .key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("面板主密钥当前处于密封锁定状态 (423 Locked)"))?;
+        key.encrypt_with_aad(aad, plaintext)
+    }
+
+    pub(crate) fn decrypt_with_aad(&self, aad: &str, encoded: &str) -> anyhow::Result<Vec<u8>> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| anyhow::anyhow!("master key vault lock poisoned"))?;
+        let key = guard
+            .key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("面板主密钥当前处于密封锁定状态 (423 Locked)"))?;
+        key.decrypt_with_aad(aad, encoded)
+    }
+
     pub(crate) fn encrypt_for_user(
         &self,
         user_id: &str,
@@ -321,7 +530,7 @@ impl MasterKey {
     }
 }
 
-fn default_master_key_path(db_url: &str) -> Option<PathBuf> {
+pub(crate) fn default_master_key_path(db_url: &str) -> Option<PathBuf> {
     let path = super::sqlite_path_from_url(db_url);
     if path == ":memory:" || path.starts_with("file::memory:") {
         return None;

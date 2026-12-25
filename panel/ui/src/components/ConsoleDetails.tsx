@@ -55,11 +55,13 @@ import {
   humanCorrectKnowledgeV2,
   reauthSession,
   refreshNodeProcessesV2,
+  requestZeroGateApprovalV2,
   restoreQuarantineFileV2,
   revokeNodeV2,
   rotateNodeKeyV2,
   submitEventReviewV2,
   updateNodeMetaV2,
+  waitZeroGateApprovalV2,
 } from "@/lib/api";
 import { bytes, formatTime, number } from "@/lib/format";
 import {
@@ -807,6 +809,10 @@ export function NodeDetailPanel({
   const [uninstallPwd, setUninstallPwd] = useState("");
   const [uninstallMfa, setUninstallMfa] = useState("");
   const [uninstallReauthBusy, setUninstallReauthBusy] = useState(false);
+  const [zgApprovalChallenge, setZgApprovalChallenge] = useState<{
+    code: string;
+    url: string;
+  } | null>(null);
 
   useEffect(() => {
     setDetail(null);
@@ -1044,6 +1050,49 @@ export function NodeDetailPanel({
       setUninstallMfa("");
       await executeRemoteUninstall(true);
     } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUninstallReauthBusy(false);
+    }
+  }
+
+  async function submitUninstallZeroGateApproval() {
+    setUninstallReauthBusy(true);
+    setError("");
+    setZgApprovalChallenge(null);
+    try {
+      const nodeLabel = detail?.node?.node_name || nodeId;
+      const ticket = await requestZeroGateApprovalV2({
+        action_title: `远程卸载 LiteGuard 客户端 (${nodeLabel})`,
+        action_detail: `目标节点：${nodeLabel} (${nodeId})\n动作：uninstall_agent（停止服务并清理客户端文件，不影响 SSH 与面板）`,
+        risk_level: "critical",
+        target_resource: nodeLabel,
+        ttl_seconds: 180,
+      });
+      setZgApprovalChallenge({
+        code: ticket.challenge_code || "",
+        url: ticket.approve_page_url || "",
+      });
+      for (let i = 0; i < 6; i++) {
+        const res = await waitZeroGateApprovalV2(ticket.ticket_id, {
+          timeout: 20,
+          action_title: `远程卸载客户端 ${nodeLabel}`,
+        });
+        if (res.status === "approved") {
+          setZgApprovalChallenge(null);
+          await executeRemoteUninstall(true);
+          return;
+        }
+        if (res.status !== "pending") {
+          setZgApprovalChallenge(null);
+          setError(text(language, `ZeroGate 手机审批未通过：${res.status}`, `ZeroGate approval ended: ${res.status}`));
+          return;
+        }
+      }
+      setZgApprovalChallenge(null);
+      setError(text(language, "ZeroGate 手机审批超时，请重试。", "ZeroGate approval timed out."));
+    } catch (err) {
+      setZgApprovalChallenge(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setUninstallReauthBusy(false);
@@ -1551,13 +1600,38 @@ export function NodeDetailPanel({
                                 {uninstallReauthBusy ? text(language, "验证中…", "Verifying…") : text(language, "确认下发卸载", "Confirm Uninstall")}
                               </button>
                               <button
+                                className="lg-btn sm primary"
+                                type="button"
+                                disabled={uninstallReauthBusy}
+                                onClick={() => void submitUninstallZeroGateApproval()}
+                              >
+                                <ShieldCheck size={12} />{" "}
+                                {text(language, "ZeroGate 手机审批", "ZeroGate Mobile Approval")}
+                              </button>
+                              <button
                                 className="lg-btn sm"
                                 type="button"
-                                onClick={() => setNeedUninstallReauth(false)}
+                                onClick={() => {
+                                  setNeedUninstallReauth(false);
+                                  setZgApprovalChallenge(null);
+                                }}
                               >
                                 {text(language, "取消", "Cancel")}
                               </button>
                             </div>
+                            {zgApprovalChallenge && (
+                              <div style={{ fontSize: 12.5, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                                <span>
+                                  {text(language, "等待手机批准，安全核对码：", "Waiting for phone approval, code: ")}
+                                  <strong className="mono" style={{ fontSize: 15 }}>{zgApprovalChallenge.code || "-"}</strong>
+                                </span>
+                                {zgApprovalChallenge.url && (
+                                  <a className="lg-btn sm" href={zgApprovalChallenge.url} target="_blank" rel="noreferrer">
+                                    {text(language, "打开审批页", "Open Approval Page")}
+                                  </a>
+                                )}
+                              </div>
+                            )}
                           </div>
                         )}
                         {keyNotice && <div className="lg-notice success">{keyNotice}</div>}
