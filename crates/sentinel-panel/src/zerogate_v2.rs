@@ -4,8 +4,9 @@ use super::auth_handlers::{
 };
 use super::auth_repo::{AuditLogEntry, NewUserParams};
 use super::auth_v2::{
-    build_session_cookie, default_master_key_path, effective_client_ip, require_https_or_dev,
-    sanitize_user_agent, MasterKey, MasterKeyVault, UserRole, DEFAULT_SESSION_ABSOLUTE_HOURS,
+    build_session_cookie, default_master_key_path, effective_client_ip, is_trusted_proxy,
+    require_https_or_dev, sanitize_user_agent, CidrRule, MasterKey, MasterKeyVault, UserRole,
+    DEFAULT_SESSION_ABSOLUTE_HOURS,
 };
 use super::{AppState, PanelRole, PanelStreamEvent};
 use axum::extract::{ConnectInfo, Path, Query, State};
@@ -785,20 +786,39 @@ fn url_encode_component(input: &str) -> String {
     out
 }
 
-fn request_public_origin(headers: &HeaderMap, fallback_https: bool) -> String {
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("localhost");
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| *s == "https" || *s == "http")
-        .unwrap_or(if fallback_https { "https" } else { "http" });
+fn request_public_origin(
+    remote_ip: std::net::IpAddr,
+    trusted_proxies: &[CidrRule],
+    headers: &HeaderMap,
+    fallback_https: bool,
+) -> String {
+    let trusted = is_trusted_proxy(remote_ip, trusted_proxies);
+    let host = if trusted {
+        headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(header::HOST))
+    } else {
+        headers.get(header::HOST)
+    }
+    .and_then(|v| v.to_str().ok())
+    .and_then(|s| s.split(',').next())
+    .map(str::trim)
+    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+    .unwrap_or("localhost");
+
+    let proto = if trusted {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit(',').next())
+            .map(str::trim)
+            .filter(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+            .map(|s| s.to_ascii_lowercase())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| if fallback_https { "https".to_string() } else { "http".to_string() });
+
     format!("{proto}://{host}")
 }
 
@@ -974,7 +994,7 @@ pub(super) async fn auth_oidc_login(
     )
     .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
 
-    let origin = request_public_origin(&headers, secure);
+    let origin = request_public_origin(remote_addr.ip(), &state.trusted_proxies, &headers, secure);
     let redirect_uri = format!("{origin}/api/v2/auth/oidc/callback");
 
     let state_token = random_url_safe(24);
@@ -1165,16 +1185,43 @@ pub(super) async fn auth_oidc_callback(
         }
     }
 
+    // Fallback to /oauth2/userinfo if id_token lacks preferred_username or groups
+    let mut userinfo: Value = json!({});
+    let access_token = token_json["access_token"].as_str().unwrap_or("").trim();
+    if !access_token.is_empty()
+        && (claims["preferred_username"].as_str().is_none() || claims.get("groups").is_none())
+    {
+        let userinfo_url = format!("{}/oauth2/userinfo", cfg.normalized_issuer());
+        if let Ok(resp) = state
+            .zerogate
+            .http
+            .get(&userinfo_url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                userinfo = resp.json().await.unwrap_or_else(|_| json!({}));
+            }
+        }
+    }
+
     let raw_username = claims["preferred_username"]
         .as_str()
+        .or_else(|| userinfo["preferred_username"].as_str())
         .or_else(|| claims["name"].as_str())
+        .or_else(|| userinfo["name"].as_str())
         .or_else(|| claims["email"].as_str())
+        .or_else(|| userinfo["email"].as_str())
         .or_else(|| claims["sub"].as_str())
         .unwrap_or("zerogate-user");
     let username = sanitize_oidc_username(raw_username);
     let username_norm = username.to_ascii_lowercase();
 
-    let groups = extract_claims_groups(&claims);
+    let mut groups = extract_claims_groups(&claims);
+    if groups.is_empty() {
+        groups = extract_claims_groups(&userinfo);
+    }
     let mapped_role = map_groups_to_role(&groups, &cfg.admin_groups, &cfg.operator_groups);
 
     // Find or auto-provision user in local SQLite
@@ -1354,7 +1401,7 @@ pub(super) async fn zerogate_config_get(
         state.allow_insecure_http,
     )
     .unwrap_or(true);
-    let origin = request_public_origin(&headers, secure);
+    let origin = request_public_origin(remote_addr.ip(), &state.trusted_proxies, &headers, secure);
     Ok(json_with_request_id(
         &request_id,
         json!({
@@ -1717,12 +1764,23 @@ pub(super) async fn zerogate_kms_enable(
         )
     })?;
 
-    // Wipe & remove local plaintext master key file so disk holds zero plaintext DEK
+    // Wipe & remove ALL local plaintext master key files (both configured PANEL_MASTER_KEY_FILE and default path)
     let mut plaintext_wiped = false;
-    if let Some(local_key_path) = default_master_key_path(&state.database_url) {
-        if local_key_path.exists() {
-            secure_wipe_and_remove_file(&local_key_path);
-            plaintext_wiped = !local_key_path.exists();
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+    if let Some(configured_key_file) = state.master_key_file.as_ref() {
+        candidate_paths.push(configured_key_file.clone());
+    }
+    if let Some(default_key_path) = default_master_key_path(&state.database_url) {
+        if !candidate_paths.iter().any(|p| p == &default_key_path) {
+            candidate_paths.push(default_key_path);
+        }
+    }
+    for key_path in candidate_paths {
+        if key_path.exists() {
+            secure_wipe_and_remove_file(&key_path);
+            if !key_path.exists() {
+                plaintext_wiped = true;
+            }
         }
     }
 
@@ -1804,6 +1862,14 @@ pub(super) async fn zerogate_kms_unseal(
     Json(body): Json<UnsealRequest>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
+    if !state.master_key.is_sealed() {
+        return Err(V2ApiError::new(
+            StatusCode::CONFLICT,
+            "already_unsealed",
+            "面板主密钥当前已处于解封运行状态，无需重复解封",
+            &request_id,
+        ));
+    }
     let client_ip =
         effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
     let now_ts = Utc::now().timestamp();
@@ -1910,6 +1976,14 @@ pub(super) async fn zerogate_kms_recover(
     Json(body): Json<RecoverKmsRequest>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
+    if !state.master_key.is_sealed() {
+        return Err(V2ApiError::new(
+            StatusCode::CONFLICT,
+            "already_unsealed",
+            "面板主密钥当前已处于解封运行状态",
+            &request_id,
+        ));
+    }
     let client_ip =
         effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
     let now_ts = Utc::now().timestamp();

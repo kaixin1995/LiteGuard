@@ -208,6 +208,8 @@ enum PanelCommand {
         #[arg(long)]
         group_id: Option<String>,
     },
+    /// Emergency local recovery: disable ZeroGate OIDC-only lock so local password login works again.
+    ZerogateReset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -230,6 +232,7 @@ struct AppState {
     geoip: Arc<std::sync::RwLock<PanelGeoIpResolver>>,
     geoip_dir: PathBuf,
     database_url: String,
+    master_key_file: Option<PathBuf>,
     geoip_city_db: Option<PathBuf>,
     geoip_asn_db: Option<PathBuf>,
     agent_releases_dir: PathBuf,
@@ -861,6 +864,15 @@ async fn async_main() -> Result<()> {
                 println!("expires_at={}", issued.expires_at);
                 return Ok(());
             }
+            PanelCommand::ZerogateReset => {
+                let rt = zerogate_v2::ZeroGateRuntime::load(&args.database_url);
+                let mut cfg = rt.config();
+                cfg.oidc_only = false;
+                cfg.oidc_enabled = false;
+                rt.save_config(cfg)?;
+                println!("ZeroGate OIDC-only lock disabled; local password login is now restored.");
+                return Ok(());
+            }
         }
     }
 
@@ -934,6 +946,7 @@ async fn async_main() -> Result<()> {
         geoip: Arc::new(std::sync::RwLock::new(geoip)),
         geoip_dir,
         database_url: args.database_url.clone(),
+        master_key_file: args.master_key_file.clone(),
         geoip_city_db: args.geoip_city_db.clone(),
         geoip_asn_db: args.geoip_asn_db.clone(),
         agent_releases_dir,

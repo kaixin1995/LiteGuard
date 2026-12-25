@@ -761,6 +761,7 @@ fn test_state(panel_token: Option<&str>) -> AppState {
         geoip: Arc::new(std::sync::RwLock::new(PanelGeoIpResolver::default())),
         geoip_dir: std::env::temp_dir().join("liteguard-test-geoip"),
         database_url: "sqlite://:memory:".to_string(),
+        master_key_file: None,
         geoip_city_db: None,
         geoip_asn_db: None,
         agent_releases_dir: std::env::temp_dir().join("liteguard-test-agent-releases"),
@@ -6920,6 +6921,31 @@ async fn at_v0100_zerogate_oidc_kms_seal_recover_and_approval_e2e() {
     assert_eq!(st_rec, StatusCode::OK);
     assert_eq!(rec_body["status"], json!("unsealed"));
     assert!(!state.master_key.is_sealed());
+
+    // Once unsealed, unauthenticated unseal/recover endpoints must reject with 409 already_unsealed
+    let (st_dup_unseal, _, dup_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/zerogate/kms/unseal",
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_dup_unseal, StatusCode::CONFLICT);
+    assert_eq!(dup_body["code"], json!("already_unsealed"));
+
+    let (st_dup_rec, _, dup_rec_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/zerogate/kms/recover",
+        None,
+        None,
+        Some(json!({ "recovery_key": rec_key })),
+    )
+    .await;
+    assert_eq!(st_dup_rec, StatusCode::CONFLICT);
+    assert_eq!(dup_rec_body["code"], json!("already_unsealed"));
 
     // Confirm audit log recorded the seal and recovery events
     let conn = state.repo.connection.lock().unwrap();

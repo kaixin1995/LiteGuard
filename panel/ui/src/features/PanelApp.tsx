@@ -405,6 +405,36 @@ export function PanelApp() {
     };
   }, []);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onVaultSealed = () => {
+      setAuthUser(null);
+      setRole("public");
+      void fetchSettings("public")
+        .then((nextSettings) => {
+          setSettings(nextSettings);
+        })
+        .catch(() => {
+          setSettings((prev) => ({
+            ...prev,
+            zerogate: {
+              oidc_enabled: prev.zerogate?.oidc_enabled ?? false,
+              oidc_only: prev.zerogate?.oidc_only ?? false,
+              approval_enabled: prev.zerogate?.approval_enabled ?? false,
+              approval_required_for_l2: prev.zerogate?.approval_required_for_l2 ?? false,
+              kms_enabled: true,
+              kms_sealed: true,
+              sealed_reason: prev.zerogate?.sealed_reason || "面板主密钥已被 ZeroGate 远程冻结或密封锁定",
+              has_recovery_wrap: prev.zerogate?.has_recovery_wrap ?? true,
+              pending_unseal: prev.zerogate?.pending_unseal ?? null,
+            },
+          }));
+        });
+    };
+    window.addEventListener("liteguard:vault-sealed", onVaultSealed);
+    return () => window.removeEventListener("liteguard:vault-sealed", onVaultSealed);
+  }, []);
+
   const connectStream = useCallback(() => {
     if (
       !streamActiveRef.current ||

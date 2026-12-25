@@ -208,6 +208,10 @@ export async function fetchJson<T>(
     if (response.status === 401) {
       clearPanelToken();
       setCsrfToken("");
+    } else if (response.status === 423 && typeof window !== "undefined") {
+      clearPanelToken();
+      setCsrfToken("");
+      window.dispatchEvent(new CustomEvent("liteguard:vault-sealed"));
     }
     throw await parseErrorResponse(response, path);
   }
@@ -231,6 +235,10 @@ export async function fetchV2Json<T>(
     if (response.status === 401) {
       clearPanelToken();
       setCsrfToken("");
+    } else if (response.status === 423 && typeof window !== "undefined") {
+      clearPanelToken();
+      setCsrfToken("");
+      window.dispatchEvent(new CustomEvent("liteguard:vault-sealed"));
     }
     throw await parseErrorResponse(response, `${API_V2_BASE}${path}`);
   }
