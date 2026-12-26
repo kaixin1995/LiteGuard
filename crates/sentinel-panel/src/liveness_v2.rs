@@ -76,14 +76,36 @@ impl NodeLivenessPolicy {
     }
 }
 
+/// Returns true when the panel is KMS-sealed or within `boot_grace_seconds` of startup / last KMS unseal.
+pub(crate) fn is_in_boot_or_unseal_grace(state: &AppState, now: DateTime<Utc>) -> bool {
+    let policy = state
+        .liveness_policy
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let vault = state.master_key.status();
+    if vault.sealed {
+        return true;
+    }
+    let boot_age = now.signed_duration_since(state.started_at).num_seconds();
+    let unseal_age = vault
+        .last_unsealed_at
+        .map(|ts| now.signed_duration_since(ts).num_seconds())
+        .unwrap_or(boot_age);
+    boot_age < policy.boot_grace_seconds || unseal_age < policy.boot_grace_seconds
+}
+
 /// Classify a v2 active node's live status using the configurable liveness policy.
 /// Tolerates small clock skew (up to 5 minutes ahead) without falsely flagging "retired".
+/// During the panel boot / KMS-unseal grace window (`in_grace_window == true`), recently active
+/// nodes (< 24h old) are shown as `"stale"` (reconnecting / suspect) instead of flashing red `"offline"`.
 pub(crate) fn classify_node_liveness_status(
     node_name: &str,
     agent_version: &str,
     last_seen_at: Option<&Value>,
     now: DateTime<Utc>,
     policy: &NodeLivenessPolicy,
+    in_grace_window: bool,
 ) -> &'static str {
     if node_name.trim().is_empty()
         || node_name.eq_ignore_ascii_case("local-host")
@@ -104,7 +126,11 @@ pub(crate) fn classify_node_liveness_status(
         return "stale";
     }
     if age_secs >= policy.offline_after_seconds {
-        "offline"
+        if in_grace_window && age_secs < 24 * 3600 {
+            "stale"
+        } else {
+            "offline"
+        }
     } else if age_secs >= policy.suspect_after_seconds {
         "stale"
     } else {
@@ -389,6 +415,7 @@ pub(crate) fn evaluate_fleet_liveness_cycle(
             Some(&last_seen_val),
             now,
             policy,
+            false,
         );
         let age_secs = DateTime::parse_from_rfc3339(&last_seen_at)
             .map(|dt| now.signed_duration_since(dt.with_timezone(&Utc)).num_seconds())

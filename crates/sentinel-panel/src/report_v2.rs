@@ -535,6 +535,7 @@ pub(crate) fn build_posture_report_snapshot(
             Some(&Value::String(info.last_seen_at.clone())),
             now,
             &liveness_policy,
+            false,
         );
         if status == "fresh" {
             online_nodes += 1;
@@ -1758,6 +1759,7 @@ pub(super) async fn node_processes_v2(
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let in_grace = crate::liveness_v2::is_in_boot_or_unseal_grace(&state, now);
     let last_seen_val = Value::String(last_seen.clone());
     let live_status = crate::liveness_v2::classify_node_liveness_status(
         &node_name,
@@ -1765,6 +1767,7 @@ pub(super) async fn node_processes_v2(
         Some(&last_seen_val),
         now,
         &liveness_policy,
+        in_grace,
     );
     let node_online = live_status == "fresh" || live_status == "stale";
     let (items, total) = filter_and_sort_process_items(

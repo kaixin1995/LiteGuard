@@ -305,6 +305,7 @@ impl Repository {
         Ok(names)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn overview_v2(
         &self,
         range: &str,
@@ -313,6 +314,7 @@ impl Repository {
         allowed_nodes: Option<&[String]>,
         display_timezone: &str,
         default_timezone: &str,
+        in_grace_window: bool,
     ) -> Result<Value, PanelApiError> {
         let hours = parse_range_hours(range);
         let now = Utc::now();
@@ -400,6 +402,7 @@ impl Repository {
                 Some(&last_seen_val),
                 now,
                 &liveness_policy,
+                in_grace_window,
             );
             match health_status {
                 "fresh" => online_nodes += 1,
@@ -892,6 +895,7 @@ impl Repository {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn nodes_v2_list(
         &self,
         q: Option<&str>,
@@ -900,6 +904,7 @@ impl Repository {
         allowed_nodes: Option<&[String]>,
         limit: usize,
         offset: usize,
+        in_grace_window: bool,
     ) -> Result<(Vec<Value>, i64), PanelApiError> {
         let now = Utc::now();
         let connection = self.connection.lock().map_err(sqlite_lock_error)?;
@@ -1037,6 +1042,7 @@ impl Repository {
                     Some(&last_seen_val),
                     now,
                     &liveness_policy,
+                    in_grace_window,
                 )
             };
             if st_norm.is_empty() || st_norm == "all" {
@@ -1108,6 +1114,7 @@ impl Repository {
         &self,
         id_or_name: &str,
         allowed_nodes: Option<&[String]>,
+        in_grace_window: bool,
     ) -> Result<Value, PanelApiError> {
         let now = Utc::now();
         let connection = self.connection.lock().map_err(sqlite_lock_error)?;
@@ -1269,6 +1276,7 @@ impl Repository {
                 Some(&last_seen_val),
                 now,
                 &liveness_policy,
+                in_grace_window,
             )
         };
         let effective_name = if display_name.is_empty() {
@@ -3015,6 +3023,7 @@ impl Repository {
     pub(super) async fn system_health_v2(
         &self,
         https_required: bool,
+        in_grace_window: bool,
     ) -> Result<Value, PanelApiError> {
         let now = Utc::now();
         let (db_bytes, wal_bytes) = self.db_size_bytes();
@@ -3051,6 +3060,7 @@ impl Repository {
                 Some(&Value::String(seen)),
                 now,
                 &liveness_policy,
+                in_grace_window,
             ) {
                 "fresh" => online += 1,
                 "stale" => stale += 1,

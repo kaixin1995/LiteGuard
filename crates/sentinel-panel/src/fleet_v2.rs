@@ -1267,19 +1267,41 @@ pub(super) async fn agent_heartbeat(
                 .unwrap_or(0);
             (rev, cmds, 0usize)
         } else {
-            conn.execute(
-                "UPDATE nodes
-                 SET enabled_features_json = ?1, metrics_json = ?2, storage_json = ?3, last_seen_at = ?4, updated_at = ?4
-                 WHERE node_id = ?5",
-                params![
-                    features_json,
-                    metrics_val.to_string(),
-                    storage_val.to_string(),
-                    now_str,
-                    node_id
-                ],
-            )
-            .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+            // Detect stale Outbox replay (e.g. payloads queued hours ago while panel was sealed or offline).
+            // Never allow a historical Outbox snapshot to overwrite newer live metrics, uptime, network,
+            // processes, capabilities, or corrupt `clock_skew_seconds`!
+            let existing_metrics_raw: Option<String> = conn
+                .query_row(
+                    "SELECT metrics_json FROM nodes WHERE node_id = ?1",
+                    params![node_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let has_existing_metrics = existing_metrics_raw
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty() && s != "{}" && s != "null");
+            let existing_sampled_at = existing_metrics_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| {
+                    v.get("sampled_at")
+                        .and_then(Value::as_str)
+                        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                        .map(|dt| dt.with_timezone(&Utc))
+                });
+            let is_older_than_5m = payload
+                .sent_at
+                .is_some_and(|s| now.signed_duration_since(s).num_seconds() > 300);
+            let is_older_than_stored = match (payload.sent_at, existing_sampled_at) {
+                (Some(sent), Some(stored)) => sent < stored,
+                _ => false,
+            };
+            let is_stale_backfill = has_existing_metrics && (is_older_than_5m || is_older_than_stored);
+
+            // Always record the historical heartbeat row and refresh `last_seen_at` (agent is live right now).
             conn.execute(
                 "INSERT INTO heartbeats (message_id, node_id, sent_at, received_at, scan_json)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1295,150 +1317,187 @@ pub(super) async fn agent_heartbeat(
                 ],
             )
             .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
-            conn.execute(
-                "INSERT INTO node_meta (node_id, clock_skew_seconds, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(node_id) DO UPDATE SET clock_skew_seconds = excluded.clock_skew_seconds, updated_at = excluded.updated_at",
-                params![node_id, skew, now_str],
-            )
-            .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
-            let caps_snapshot = payload.capabilities.clone();
-            if let Some(caps) = payload.capabilities {
-                let remote_enabled = i64::from(
-                    caps.get("remote_control_enabled")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                );
-                let max_ban = caps
-                    .get("remote_control_max_ban_seconds")
-                    .and_then(Value::as_i64)
-                    .map_or(86_400, |v| v.clamp(60, 86_400));
-                let rescue_json = caps
-                    .get("remote_control_rescue_ips")
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "[]".to_string());
-                let _ = conn.execute(
-                    "UPDATE node_meta
-                     SET capabilities_json = ?1,
-                         remote_control_enabled = ?2,
-                         max_ban_seconds = ?3,
-                         rescue_ips_json = ?4
+
+            if is_stale_backfill {
+                conn.execute(
+                    "UPDATE nodes SET last_seen_at = ?1, updated_at = ?1 WHERE node_id = ?2",
+                    params![now_str, node_id],
+                )
+                .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+                let rev: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(revision), 0) FROM policy_versions WHERE status = 'published'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let cmds: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM commands WHERE node_id = ?1 AND state IN ('queued', 'delivered')",
+                        params![node_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                (rev, cmds, 0usize)
+            } else {
+                conn.execute(
+                    "UPDATE nodes
+                     SET enabled_features_json = ?1, metrics_json = ?2, storage_json = ?3, last_seen_at = ?4, updated_at = ?4
                      WHERE node_id = ?5",
                     params![
-                        caps.to_string(),
-                        remote_enabled,
-                        max_ban,
-                        rescue_json,
+                        features_json,
+                        metrics_val.to_string(),
+                        storage_val.to_string(),
+                        now_str,
                         node_id
                     ],
-                );
-            }
-            if let Some(os) = payload.os_info {
-                let _ = conn.execute(
-                    "UPDATE node_meta SET os_info_json = ?1 WHERE node_id = ?2",
-                    params![os.to_string(), node_id],
-                );
-            }
-            let mut exposed_mesh_ports: Option<std::collections::BTreeSet<i64>> = None;
-            if let Some(net_items) = payload.live_network {
-                let mut ports_set = std::collections::BTreeSet::new();
-                let has_listening = net_items
-                    .iter()
-                    .any(|item| !item.direction.trim().eq_ignore_ascii_case("outbound"));
-                let _ = conn.execute(
-                    "DELETE FROM node_live_network WHERE node_id = ?1",
-                    params![node_id],
-                );
-                for (idx, item) in net_items.into_iter().take(200).enumerate() {
-                    let row_id = format!("{node_id}:{idx}");
-                    let dir = match item.direction.trim().to_ascii_lowercase().as_str() {
-                        "outbound" => "outbound",
-                        _ => "listening",
-                    };
-                    if dir == "listening" {
-                        let scope_lc = item.scope.trim().to_ascii_lowercase();
-                        let addr = item.local_addr.trim();
-                        let is_wildcard_or_mesh = scope_lc == "public"
-                            || scope_lc == "mesh"
-                            || addr == "0.0.0.0"
-                            || addr == "::"
-                            || addr == "*"
-                            || addr.starts_with("100.");
-                        if is_wildcard_or_mesh && (1..=65535).contains(&item.local_port) {
-                            ports_set.insert(item.local_port);
-                        }
-                    }
+                )
+                .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+                conn.execute(
+                    "INSERT INTO node_meta (node_id, clock_skew_seconds, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(node_id) DO UPDATE SET clock_skew_seconds = excluded.clock_skew_seconds, updated_at = excluded.updated_at",
+                    params![node_id, skew, now_str],
+                )
+                .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+                let caps_snapshot = payload.capabilities.clone();
+                if let Some(caps) = payload.capabilities {
+                    let remote_enabled = i64::from(
+                        caps.get("remote_control_enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    );
+                    let max_ban = caps
+                        .get("remote_control_max_ban_seconds")
+                        .and_then(Value::as_i64)
+                        .map_or(86_400, |v| v.clamp(60, 86_400));
+                    let rescue_json = caps
+                        .get("remote_control_rescue_ips")
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "[]".to_string());
                     let _ = conn.execute(
-                        "INSERT INTO node_live_network
-                         (id, node_id, direction, protocol, local_addr, local_port, remote_addr, remote_port, socket_state, process_name, executable, pid, scope, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                        "UPDATE node_meta
+                         SET capabilities_json = ?1,
+                             remote_control_enabled = ?2,
+                             max_ban_seconds = ?3,
+                             rescue_ips_json = ?4
+                         WHERE node_id = ?5",
                         params![
-                            row_id,
-                            node_id,
-                            dir,
-                            item.protocol.trim().chars().take(16).collect::<String>(),
-                            item.local_addr.trim().chars().take(96).collect::<String>(),
-                            item.local_port.clamp(0, 65535),
-                            item.remote_addr.trim().chars().take(96).collect::<String>(),
-                            item.remote_port.clamp(0, 65535),
-                            item.socket_state.trim().chars().take(32).collect::<String>(),
-                            item.process_name.trim().chars().take(64).collect::<String>(),
-                            item.executable.trim().chars().take(256).collect::<String>(),
-                            item.pid.trim().chars().take(24).collect::<String>(),
-                            item.scope.trim().chars().take(24).collect::<String>(),
-                            now_str
+                            caps.to_string(),
+                            remote_enabled,
+                            max_ban,
+                            rescue_json,
+                            node_id
                         ],
                     );
                 }
-                if has_listening {
-                    exposed_mesh_ports = Some(ports_set);
+                if let Some(os) = payload.os_info {
+                    let _ = conn.execute(
+                        "UPDATE node_meta SET os_info_json = ?1 WHERE node_id = ?2",
+                        params![os.to_string(), node_id],
+                    );
                 }
-            }
-            if let Some(proc_snap) = payload.live_processes {
-                if let Some(items_arr) = proc_snap.get("items").and_then(Value::as_array) {
-                    let capped_items: Vec<Value> = items_arr.iter().take(200).cloned().collect();
-                    let summary_val = proc_snap
-                        .get("summary")
-                        .cloned()
-                        .unwrap_or_else(|| json!({ "total_count": capped_items.len() }));
-                    let summary_json = serde_json::to_string(&summary_val)
-                        .unwrap_or_else(|_| "{}".to_string());
-                    let items_json = serde_json::to_string(&capped_items)
-                        .unwrap_or_else(|_| "[]".to_string());
-                    if items_json.len() <= 300_000 {
+                let mut exposed_mesh_ports: Option<std::collections::BTreeSet<i64>> = None;
+                if let Some(net_items) = payload.live_network {
+                    let mut ports_set = std::collections::BTreeSet::new();
+                    let has_listening = net_items
+                        .iter()
+                        .any(|item| !item.direction.trim().eq_ignore_ascii_case("outbound"));
+                    let _ = conn.execute(
+                        "DELETE FROM node_live_network WHERE node_id = ?1",
+                        params![node_id],
+                    );
+                    for (idx, item) in net_items.into_iter().take(200).enumerate() {
+                        let row_id = format!("{node_id}:{idx}");
+                        let dir = match item.direction.trim().to_ascii_lowercase().as_str() {
+                            "outbound" => "outbound",
+                            _ => "listening",
+                        };
+                        if dir == "listening" {
+                            let scope_lc = item.scope.trim().to_ascii_lowercase();
+                            let addr = item.local_addr.trim();
+                            let is_wildcard_or_mesh = scope_lc == "public"
+                                || scope_lc == "mesh"
+                                || addr == "0.0.0.0"
+                                || addr == "::"
+                                || addr == "*"
+                                || addr.starts_with("100.");
+                            if is_wildcard_or_mesh && (1..=65535).contains(&item.local_port) {
+                                ports_set.insert(item.local_port);
+                            }
+                        }
                         let _ = conn.execute(
-                            "INSERT INTO node_live_processes (node_id, summary_json, items_json, updated_at)
-                             VALUES (?1, ?2, ?3, ?4)
-                             ON CONFLICT(node_id) DO UPDATE SET
-                               summary_json = excluded.summary_json,
-                               items_json = excluded.items_json,
-                               updated_at = excluded.updated_at",
-                            params![node_id, summary_json, items_json, now_str],
+                            "INSERT INTO node_live_network
+                             (id, node_id, direction, protocol, local_addr, local_port, remote_addr, remote_port, socket_state, process_name, executable, pid, scope, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                            params![
+                                row_id,
+                                node_id,
+                                dir,
+                                item.protocol.trim().chars().take(16).collect::<String>(),
+                                item.local_addr.trim().chars().take(96).collect::<String>(),
+                                item.local_port.clamp(0, 65535),
+                                item.remote_addr.trim().chars().take(96).collect::<String>(),
+                                item.remote_port.clamp(0, 65535),
+                                item.socket_state.trim().chars().take(32).collect::<String>(),
+                                item.process_name.trim().chars().take(64).collect::<String>(),
+                                item.executable.trim().chars().take(256).collect::<String>(),
+                                item.pid.trim().chars().take(24).collect::<String>(),
+                                item.scope.trim().chars().take(24).collect::<String>(),
+                                now_str
+                            ],
                         );
                     }
+                    if has_listening {
+                        exposed_mesh_ports = Some(ports_set);
+                    }
                 }
+                if let Some(proc_snap) = payload.live_processes {
+                    if let Some(items_arr) = proc_snap.get("items").and_then(Value::as_array) {
+                        let capped_items: Vec<Value> = items_arr.iter().take(200).cloned().collect();
+                        let summary_val = proc_snap
+                            .get("summary")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "total_count": capped_items.len() }));
+                        let summary_json = serde_json::to_string(&summary_val)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        let items_json = serde_json::to_string(&capped_items)
+                            .unwrap_or_else(|_| "[]".to_string());
+                        if items_json.len() <= 300_000 {
+                            let _ = conn.execute(
+                                "INSERT INTO node_live_processes (node_id, summary_json, items_json, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4)
+                                 ON CONFLICT(node_id) DO UPDATE SET
+                                   summary_json = excluded.summary_json,
+                                   items_json = excluded.items_json,
+                                   updated_at = excluded.updated_at",
+                                params![node_id, summary_json, items_json, now_str],
+                            );
+                        }
+                    }
+                }
+                let auto_recovered = crate::v2_repo::reconcile_posture_auto_recovery(
+                    &conn,
+                    &node_id,
+                    caps_snapshot.as_ref(),
+                    exposed_mesh_ports.as_ref(),
+                    &now_str,
+                );
+                let rev: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(revision), 0) FROM policy_versions WHERE status = 'published'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let cmds: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM commands WHERE node_id = ?1 AND state IN ('queued', 'delivered')",
+                        params![node_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                (rev, cmds, auto_recovered)
             }
-            let auto_recovered = crate::v2_repo::reconcile_posture_auto_recovery(
-                &conn,
-                &node_id,
-                caps_snapshot.as_ref(),
-                exposed_mesh_ports.as_ref(),
-                &now_str,
-            );
-            let rev: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(revision), 0) FROM policy_versions WHERE status = 'published'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let cmds: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM commands WHERE node_id = ?1 AND state IN ('queued', 'delivered')",
-                    params![node_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            (rev, cmds, auto_recovered)
         }
     };
 

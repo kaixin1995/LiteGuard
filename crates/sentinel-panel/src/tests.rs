@@ -7113,4 +7113,83 @@ async fn at_v0101_liveness_policy_keepalive_and_anti_flap_e2e() {
         send_req(&app, "GET", "/api/v2/nodes?status=all", Some(&cookie), None, None).await;
     assert_eq!(nodes_after["items"][0]["status"], json!("fresh"));
     assert_eq!(nodes_after["items"][0]["metrics"]["cpu_percent"], json!(12.5));
+
+    // 4. Stale historical Outbox backfill (sent_at 2h ago) MUST NOT overwrite live metrics or corrupt clock_skew_seconds
+    let stale_backfill_body = serde_json::to_vec(&json!({
+        "node_id": nid,
+        "agent_version": "0.10.1",
+        "privacy_mode": "strict",
+        "sent_at": Utc::now() - chrono::Duration::hours(2),
+        "metrics": { "cpu_percent": 99.9, "uptime_seconds": 60 },
+    }))
+    .unwrap();
+    let ts_bf = Utc::now().timestamp();
+    let nonce_bf = format!("bf-{}", uuid::Uuid::new_v4());
+    let hash_bf = sentinel_core::panel_auth::panel_body_sha256_hex(&stale_backfill_body);
+    let sig_bf = sentinel_core::panel_auth::panel_v2_signature_hex(
+        &secret,
+        "POST",
+        "/api/v2/agent/heartbeat",
+        ts_bf,
+        &nonce_bf,
+        &hash_bf,
+        &nid,
+    );
+    let bf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/agent/heartbeat")
+                .header("content-type", "application/json")
+                .header("x-liteguard-node-id", &nid)
+                .header("x-liteguard-key-id", &kid)
+                .header("x-liteguard-timestamp", ts_bf.to_string())
+                .header("x-liteguard-nonce", &nonce_bf)
+                .header("x-liteguard-body-sha256", &hash_bf)
+                .header("x-liteguard-signature", &sig_bf)
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45680))))
+                .body(Body::from(stale_backfill_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bf_resp.status(), StatusCode::OK);
+    let (_, _, nodes_bf) =
+        send_req(&app, "GET", "/api/v2/nodes?status=all", Some(&cookie), None, None).await;
+    assert_eq!(nodes_bf["items"][0]["status"], json!("fresh"));
+    assert_eq!(
+        nodes_bf["items"][0]["metrics"]["cpu_percent"],
+        json!(12.5),
+        "stale Outbox backfill must not overwrite live metrics"
+    );
+
+    // 5. During Boot / KMS Unseal Grace Window, recently-active nodes (< 24h) show "stale" instead of flashing "offline"
+    let policy_now = crate::liveness_v2::NodeLivenessPolicy::default();
+    let ninety_min_ago = json!((Utc::now() - chrono::Duration::minutes(90)).to_rfc3339());
+    let two_days_ago = json!((Utc::now() - chrono::Duration::hours(48)).to_rfc3339());
+    assert_eq!(
+        crate::liveness_v2::classify_node_liveness_status(
+            "dmit.io",
+            "0.10.1",
+            Some(&ninety_min_ago),
+            Utc::now(),
+            &policy_now,
+            true,
+        ),
+        "stale",
+        "within boot/unseal grace window, recently active node must display stale (reconnecting), not offline"
+    );
+    assert_eq!(
+        crate::liveness_v2::classify_node_liveness_status(
+            "dead-host",
+            "0.10.1",
+            Some(&two_days_ago),
+            Utc::now(),
+            &policy_now,
+            true,
+        ),
+        "offline",
+        "multi-day dead host must remain offline even during boot grace window"
+    );
 }

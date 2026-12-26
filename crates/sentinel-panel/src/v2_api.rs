@@ -227,6 +227,7 @@ pub(super) async fn overview_v2(
         .get_display_timezone(&state.default_timezone)
         .await
         .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
+    let in_grace = crate::liveness_v2::is_in_boot_or_unseal_grace(&state, chrono::Utc::now());
     let data = state
         .repo
         .overview_v2(
@@ -236,6 +237,7 @@ pub(super) async fn overview_v2(
             allowed.as_deref(),
             &display_timezone,
             &state.default_timezone,
+            in_grace,
         )
         .await
         .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
@@ -343,6 +345,7 @@ pub(super) async fn nodes_v2_list(
     let allowed = user.allowed_node_list();
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0);
+    let in_grace = crate::liveness_v2::is_in_boot_or_unseal_grace(&state, chrono::Utc::now());
     let (mut items, total) = state
         .repo
         .nodes_v2_list(
@@ -352,6 +355,7 @@ pub(super) async fn nodes_v2_list(
             allowed.as_deref(),
             limit,
             offset,
+            in_grace,
         )
         .await
         .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
@@ -376,9 +380,10 @@ pub(super) async fn node_v2_detail(
     let request_id = request_id_from_headers(&headers);
     let (user, _) = require_session(&state, &headers, &request_id).await?;
     let allowed = user.allowed_node_list();
+    let in_grace = crate::liveness_v2::is_in_boot_or_unseal_grace(&state, chrono::Utc::now());
     let mut detail = state
         .repo
-        .node_v2_detail(&id, allowed.as_deref())
+        .node_v2_detail(&id, allowed.as_deref(), in_grace)
         .await
         .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
     if let Ok(conn) = state.repo.connection.lock() {
@@ -1283,9 +1288,10 @@ pub(super) async fn system_health_v2(
             &request_id,
         ));
     }
+    let in_grace = crate::liveness_v2::is_in_boot_or_unseal_grace(&state, chrono::Utc::now());
     let data = state
         .repo
-        .system_health_v2(!state.allow_insecure_http)
+        .system_health_v2(!state.allow_insecure_http, in_grace)
         .await
         .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
     Ok(json_with_request_id(&request_id, data))
