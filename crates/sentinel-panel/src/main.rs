@@ -1195,6 +1195,19 @@ fn build_router(
             post(report_v2::node_process_kill_v2).layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route(
+            "/api/v2/nodes/:id/ssh-rescue/add-key",
+            post(policy_v2::node_ssh_rescue_add_key).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/nodes/:id/ssh-rescue/temp-password",
+            post(policy_v2::node_ssh_rescue_temp_password)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/nodes/:id/ssh-rescue/revoke",
+            post(policy_v2::node_ssh_rescue_revoke).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
             "/api/v2/groups",
             get(v2_api::groups_v2_list)
                 .post(v2_api::groups_v2_create)

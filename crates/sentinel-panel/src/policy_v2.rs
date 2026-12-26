@@ -15,9 +15,10 @@ use chrono::{Duration, Utc};
 use rusqlite::{params, OptionalExtension};
 use sentinel_core::control_plane::{
     canonical_json_string, diff_effective_policies, generate_ed25519_keypair,
-    render_policy_toml_snippet, resolve_layered_policy, sign_command_ed25519,
-    validate_remote_command, ControlPolicyBody, EffectivePolicy, LocalSafetyFloor,
-    SignedCommandEnvelope, MAX_REMOTE_BAN_SECONDS,
+    render_policy_toml_snippet, resolve_layered_policy, sha512_crypt_hash, sign_command_ed25519,
+    validate_posix_username, validate_remote_command, validate_ssh_public_key_line,
+    ControlPolicyBody, EffectivePolicy, LocalSafetyFloor, SignedCommandEnvelope,
+    MAX_REMOTE_BAN_SECONDS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,6 +27,125 @@ use uuid::Uuid;
 
 const DEFAULT_CONTROL_KEY_ID: &str = "default";
 const MAX_PENDING_COMMANDS_PER_NODE: i64 = 20;
+
+fn is_admin_only_remote_command(command_type: &str, args: &Value) -> bool {
+    if command_type.trim().eq_ignore_ascii_case("remediate_risk") {
+        let act = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        return matches!(
+            act,
+            "rescue_add_ssh_key"
+                | "rescue_remove_ssh_keys"
+                | "rescue_temp_ssh_password"
+                | "rescue_revoke_temp_password"
+                | "disable_cloud_init_authkeys_overwrite"
+                | "uninstall_agent"
+        );
+    }
+    false
+}
+
+fn redact_sensitive_command_args(args: &Value) -> Value {
+    let mut cloned = args.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        if obj.contains_key("password_crypt") {
+            obj.insert(
+                "password_crypt".to_string(),
+                json!("[REDACTED_SHA512_CRYPT]"),
+            );
+        }
+    }
+    cloned
+}
+
+fn generate_one_time_rescue_password() -> Result<(String, String), String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const LOWER: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
+    const DIGIT: &[u8] = b"23456789";
+    const SYMBOL: &[u8] = b"@#%^*_-+=";
+    const ALL: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#%^*_-+=";
+    const SALT_ALPHA: &[u8] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+    let rng = SystemRandom::new();
+    let mut raw = [0u8; 64];
+    rng.fill(&mut raw)
+        .map_err(|_| "系统安全随机数生成器不可用".to_string())?;
+
+    let mut chars: Vec<u8> = Vec::with_capacity(20);
+    chars.push(UPPER[(raw[0] as usize) % UPPER.len()]);
+    chars.push(LOWER[(raw[1] as usize) % LOWER.len()]);
+    chars.push(DIGIT[(raw[2] as usize) % DIGIT.len()]);
+    chars.push(SYMBOL[(raw[3] as usize) % SYMBOL.len()]);
+    for &b in &raw[4..20] {
+        chars.push(ALL[(b as usize) % ALL.len()]);
+    }
+    // Fisher-Yates shuffle using CSPRNG bytes
+    for i in (1..chars.len()).rev() {
+        let j = (raw[20 + i] as usize) % (i + 1);
+        chars.swap(i, j);
+    }
+    let plaintext = String::from_utf8(chars).map_err(|_| "生成临时密码失败".to_string())?;
+
+    let mut salt = String::with_capacity(16);
+    for &b in &raw[40..56] {
+        salt.push(SALT_ALPHA[(b as usize) % SALT_ALPHA.len()] as char);
+    }
+    let crypt_hash = sha512_crypt_hash(plaintext.as_bytes(), &salt)?;
+    Ok((plaintext, crypt_hash))
+}
+
+async fn wait_for_signed_command_receipt(
+    state: &AppState,
+    command_id: &str,
+    timeout_secs: u64,
+    fallback_detail: &str,
+) -> (String, String) {
+    let mut final_state = "queued".to_string();
+    let mut final_detail = fallback_detail.to_string();
+    if command_id.is_empty() {
+        return (final_state, final_detail);
+    }
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.clamp(3, 20));
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let row: Option<(String, String)> = state
+            .repo
+            .connection
+            .lock()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT c.state, COALESCE(cr.detail, '')
+                     FROM commands c
+                     LEFT JOIN command_results cr ON cr.command_id = c.id
+                     WHERE c.id = ?1",
+                    params![command_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+        if let Some((st, det)) = row {
+            final_state = st.clone();
+            if !det.trim().is_empty() {
+                final_detail = det;
+            }
+            if matches!(
+                st.as_str(),
+                "succeeded" | "failed" | "rejected" | "expired" | "canceled"
+            ) {
+                break;
+            }
+        }
+    }
+    (final_state, final_detail)
+}
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreatePolicyDraftRequest {
@@ -836,7 +956,9 @@ pub(super) async fn commands_list(
             .query_map([], |r| {
                 let nid: String = r.get(1)?;
                 let args_str: String = r.get(4)?;
-                let args: Value = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                let args: Value = redact_sensitive_command_args(
+                    &serde_json::from_str(&args_str).unwrap_or_else(|_| json!({})),
+                );
                 Ok((
                     nid.clone(),
                     json!({
@@ -907,6 +1029,14 @@ pub(crate) async fn issue_signed_node_command(
             StatusCode::FORBIDDEN,
             "forbidden",
             "无权提交受限远程控制指令",
+            request_id,
+        ));
+    }
+    if is_admin_only_remote_command(command_type_raw, &args) && !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin_required",
+            "该高敏应急/生命周期指令仅限系统管理员（Admin）执行",
             request_id,
         ));
     }
@@ -1097,6 +1227,7 @@ pub(crate) async fn issue_signed_node_command(
     }
 
     let client_ip = effective_client_ip(remote_ip, headers, &state.trusted_proxies).to_string();
+    let audit_args = redact_sensitive_command_args(&args);
     let _ = state
         .repo
         .append_audit_log(AuditLogEntry {
@@ -1106,7 +1237,7 @@ pub(crate) async fn issue_signed_node_command(
             target_type: "command",
             target_id: &command_id,
             result: "success",
-            detail: json!({ "node_id": node_id, "command_type": cmd_type, "args": args, "expires_at": expires_at }),
+            detail: json!({ "node_id": node_id, "command_type": cmd_type, "args": audit_args, "expires_at": expires_at }),
             source_ip: &client_ip,
             request_id,
         })
@@ -1190,7 +1321,9 @@ pub(super) async fn command_detail(
             |r| {
                 let nid: String = r.get(1)?;
                 let args_s: String = r.get(3)?;
-                let args: Value = serde_json::from_str(&args_s).unwrap_or_else(|_| json!({}));
+                let args: Value = redact_sensitive_command_args(
+                    &serde_json::from_str(&args_s).unwrap_or_else(|_| json!({})),
+                );
                 Ok((
                     nid.clone(),
                     json!({
@@ -1510,6 +1643,8 @@ pub(super) async fn agent_command_result(
         }
         let detail_limit = if command_type == "inspect_forensics" {
             262_144
+        } else if command_type == "remediate_risk" {
+            512
         } else {
             240
         };
@@ -1518,6 +1653,29 @@ pub(super) async fn agent_command_result(
             params![st, now_str, command_id],
         )
         .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        // Scrub any one-time password hash from commands.args_json once terminal state is reached
+        if matches!(st.as_str(), "succeeded" | "failed" | "rejected" | "expired") {
+            let stored_args: Option<String> = tx
+                .query_row(
+                    "SELECT args_json FROM commands WHERE id = ?1",
+                    params![command_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(raw_args) = stored_args {
+                if raw_args.contains("password_crypt") {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&raw_args) {
+                        let scrubbed = canonical_json_string(&redact_sensitive_command_args(&parsed));
+                        let _ = tx.execute(
+                            "UPDATE commands SET args_json = ?1 WHERE id = ?2",
+                            params![scrubbed, command_id],
+                        );
+                    }
+                }
+            }
+        }
         tx.execute(
             "INSERT INTO command_results (command_id, attempt, state, detail, actual_firewall_state, reported_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -2173,4 +2331,347 @@ pub(crate) async fn dispatch_autonomous_l1_command(
         "state": "queued",
         "detail": "L1 安全指令已签名下发至节点队列，节点将在下次轮询执行并回传结果。"
     })
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SshRescueAddKeyRequest {
+    pub public_key: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub ttl_minutes: Option<u64>,
+    #[serde(default)]
+    pub disable_cloud_init_overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SshRescueTempPasswordRequest {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub ttl_minutes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SshRescueRevokeRequest {
+    pub mode: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub rescue_id: String,
+}
+
+/// ZeroGate / MFA reauth-gated, Admin-only Emergency SSH Public Key Injection.
+pub(super) async fn node_ssh_rescue_add_key(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Json(req): Json<SshRescueAddKeyRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, session) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin_required",
+            "应急 SSH 公钥救援仅限管理员执行",
+            &request_id,
+        ));
+    }
+    let raw_user = if req.username.trim().is_empty() {
+        "root"
+    } else {
+        req.username.trim()
+    };
+    let username = validate_posix_username(raw_user)
+        .map_err(|e| V2ApiError::new(StatusCode::BAD_REQUEST, "invalid_username", e, &request_id))?;
+    let (canonical_key, fingerprint) = validate_ssh_public_key_line(&req.public_key)
+        .map_err(|e| V2ApiError::new(StatusCode::BAD_REQUEST, "invalid_public_key", e, &request_id))?;
+    let ttl_minutes = req.ttl_minutes.unwrap_or(120);
+    if ttl_minutes != 0 && !(5..=10_080).contains(&ttl_minutes) {
+        return Err(V2ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_ttl_minutes",
+            "救援公钥有效期需为 0（永久）或 5..=10080 分钟",
+            &request_id,
+        ));
+    }
+
+    let args = json!({
+        "action": "rescue_add_ssh_key",
+        "username": username,
+        "public_key": canonical_key,
+        "ttl_minutes": ttl_minutes,
+        "disable_cloud_init_overwrite": req.disable_cloud_init_overwrite,
+    });
+    let command = issue_signed_node_command(IssueSignedCommandInput {
+        state: &state,
+        actor: &actor,
+        session: &session,
+        remote_ip: remote_addr.ip(),
+        headers: &headers,
+        node_id: &node_id,
+        command_type: "remediate_risk",
+        args,
+        expires_in_seconds: Some(180),
+        idempotency_key: "",
+        audit_action: "ssh_rescue_add_key",
+        request_id: &request_id,
+    })
+    .await?;
+
+    let cmd_id = command["id"].as_str().unwrap_or("");
+    let (final_state, final_detail) = wait_for_signed_command_receipt(
+        &state,
+        cmd_id,
+        12,
+        "已签发应急 SSH 公钥补发指令，正在等待节点 Agent 执行…",
+    )
+    .await;
+
+    let ok = matches!(
+        final_state.as_str(),
+        "succeeded" | "queued" | "delivered" | "accepted" | "running"
+    );
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "ok": ok,
+            "username": username,
+            "fingerprint": fingerprint,
+            "ttl_minutes": ttl_minutes,
+            "command": command,
+            "state": final_state,
+            "detail": final_detail,
+        }),
+    ))
+}
+
+/// ZeroGate / MFA reauth-gated, Admin-only 15-Minute Emergency Temporary SSH Password.
+/// Plaintext password is generated in RAM, returned ONCE with `Cache-Control: no-store`,
+/// and ONLY the `$6$` SHA-512 crypt hash is sent in the Ed25519-signed command.
+pub(super) async fn node_ssh_rescue_temp_password(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Json(req): Json<SshRescueTempPasswordRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, session) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin_required",
+            "限时应急 SSH 密码通道仅限管理员开启",
+            &request_id,
+        ));
+    }
+    let raw_user = if req.username.trim().is_empty() {
+        "root"
+    } else {
+        req.username.trim()
+    };
+    let username = validate_posix_username(raw_user)
+        .map_err(|e| V2ApiError::new(StatusCode::BAD_REQUEST, "invalid_username", e, &request_id))?;
+    let ttl_minutes = req.ttl_minutes.unwrap_or(15).clamp(5, 60);
+
+    let (one_time_password, password_crypt) = generate_one_time_rescue_password().map_err(|e| {
+        V2ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "password_generation_failed",
+            e,
+            &request_id,
+        )
+    })?;
+
+    let args = json!({
+        "action": "rescue_temp_ssh_password",
+        "username": username,
+        "password_crypt": password_crypt,
+        "ttl_minutes": ttl_minutes,
+    });
+    let command = issue_signed_node_command(IssueSignedCommandInput {
+        state: &state,
+        actor: &actor,
+        session: &session,
+        remote_ip: remote_addr.ip(),
+        headers: &headers,
+        node_id: &node_id,
+        command_type: "remediate_risk",
+        args,
+        expires_in_seconds: Some(180),
+        idempotency_key: "",
+        audit_action: "ssh_rescue_temp_password",
+        request_id: &request_id,
+    })
+    .await?;
+
+    let cmd_id = command["id"].as_str().unwrap_or("");
+    let (final_state, final_detail) = wait_for_signed_command_receipt(
+        &state,
+        cmd_id,
+        12,
+        "已签发限时应急密码指令，正在等待节点 Agent 执行…",
+    )
+    .await;
+
+    let ok = matches!(
+        final_state.as_str(),
+        "succeeded" | "queued" | "delivered" | "accepted" | "running"
+    );
+    let mut payload = json!({
+        "ok": ok,
+        "username": username,
+        "ttl_minutes": ttl_minutes,
+        "command": command,
+        "state": final_state,
+        "detail": final_detail,
+    });
+    if ok {
+        payload["one_time_password"] = json!(one_time_password);
+    }
+
+    let mut resp = json_with_request_id(&request_id, payload);
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::PRAGMA,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    Ok(resp)
+}
+
+/// ZeroGate / MFA reauth-gated, Admin-only Emergency SSH Rescue Revoke & Cloud-Init Shield.
+pub(super) async fn node_ssh_rescue_revoke(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Json(req): Json<SshRescueRevokeRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, session) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !actor.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin_required",
+            "仅限管理员撤销应急 SSH 救援通道或禁用 cloud-init 覆写服务",
+            &request_id,
+        ));
+    }
+
+    let mode = req.mode.trim().to_ascii_lowercase();
+    let (args, audit_action, fallback_detail) = match mode.as_str() {
+        "temp_password" => (
+            json!({ "action": "rescue_revoke_temp_password" }),
+            "ssh_rescue_revoke_temp_password",
+            "已签发立即关闭应急密码指令，正在等待节点恢复原 SSH 配置…",
+        ),
+        "keys" => {
+            let mut a = json!({ "action": "rescue_remove_ssh_keys" });
+            if !req.username.trim().is_empty() {
+                let u = validate_posix_username(req.username.trim()).map_err(|e| {
+                    V2ApiError::new(StatusCode::BAD_REQUEST, "invalid_username", e, &request_id)
+                })?;
+                a["username"] = json!(u);
+            }
+            if !req.rescue_id.trim().is_empty() {
+                a["rescue_id"] = json!(req.rescue_id.trim());
+            }
+            (
+                a,
+                "ssh_rescue_remove_keys",
+                "已签发撤销救援公钥指令，正在等待节点清理…",
+            )
+        }
+        "disable_cloud_init" => (
+            json!({ "action": "disable_cloud_init_authkeys_overwrite" }),
+            "ssh_disable_cloud_init_overwrite",
+            "已签发禁用开机覆写公钥服务指令，正在等待节点执行…",
+        ),
+        _ => {
+            return Err(V2ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_rescue_mode",
+                "mode 必须为 temp_password、keys 或 disable_cloud_init",
+                &request_id,
+            ));
+        }
+    };
+
+    let command = issue_signed_node_command(IssueSignedCommandInput {
+        state: &state,
+        actor: &actor,
+        session: &session,
+        remote_ip: remote_addr.ip(),
+        headers: &headers,
+        node_id: &node_id,
+        command_type: "remediate_risk",
+        args,
+        expires_in_seconds: Some(180),
+        idempotency_key: "",
+        audit_action,
+        request_id: &request_id,
+    })
+    .await?;
+
+    let cmd_id = command["id"].as_str().unwrap_or("");
+    let (final_state, final_detail) =
+        wait_for_signed_command_receipt(&state, cmd_id, 12, fallback_detail).await;
+    let ok = matches!(
+        final_state.as_str(),
+        "succeeded" | "queued" | "delivered" | "accepted" | "running"
+    );
+
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "ok": ok,
+            "mode": mode,
+            "command": command,
+            "state": final_state,
+            "detail": final_detail,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod ssh_rescue_unit_tests {
+    use super::*;
+
+    #[test]
+    fn generates_high_entropy_one_time_password_and_valid_sha512_crypt() {
+        let (pw1, hash1) = generate_one_time_rescue_password().unwrap();
+        let (pw2, hash2) = generate_one_time_rescue_password().unwrap();
+        assert_eq!(pw1.len(), 20);
+        assert_ne!(pw1, pw2);
+        assert_ne!(hash1, hash2);
+        assert!(hash1.starts_with("$6$"));
+        assert!(sentinel_core::control_plane::validate_sha512_crypt_hash(&hash1).is_ok());
+    }
+
+    #[test]
+    fn redacts_password_crypt_and_marks_rescue_actions_admin_only() {
+        let args = json!({
+            "action": "rescue_temp_ssh_password",
+            "username": "root",
+            "password_crypt": "$6$testsalt$hashvalue",
+            "ttl_minutes": 15
+        });
+        assert!(is_admin_only_remote_command("remediate_risk", &args));
+        assert!(sentinel_core::control_plane::is_high_risk_remote_command(
+            "remediate_risk",
+            &args
+        ));
+        let redacted = redact_sensitive_command_args(&args);
+        assert_eq!(redacted["password_crypt"], "[REDACTED_SHA512_CRYPT]");
+        assert_eq!(redacted["username"], "root");
+    }
 }

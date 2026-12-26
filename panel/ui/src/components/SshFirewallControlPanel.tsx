@@ -1,15 +1,21 @@
 "use client";
 
 import {
+  AlertTriangle,
+  Check,
+  Copy,
   FolderLock,
   KeyRound,
+  LifeBuoy,
   Lock,
   RefreshCw,
   RotateCcw,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Terminal,
+  Trash2,
   Unlock,
   Wrench,
 } from "lucide-react";
@@ -21,6 +27,11 @@ import {
   fetchNetworkInventoryV2,
   fetchNodesV2,
   reauthSession,
+  requestZeroGateApprovalV2,
+  rescueAddSshKeyV2,
+  rescueRevokeSshV2,
+  rescueTempSshPasswordV2,
+  waitZeroGateApprovalV2,
 } from "@/lib/api";
 import { lookupKnownPort } from "@/lib/knownPorts";
 import type {
@@ -30,10 +41,32 @@ import type {
   V2NodeRow,
 } from "@/types";
 
-interface PendingCmd {
+interface PendingAction {
   label: string;
+  riskLevel?: "high" | "critical";
+  actionDetail?: string;
+  run: () => Promise<void>;
+}
+
+interface OneTimePasswordReceipt {
   nodeId: string;
-  args: Record<string, unknown>;
+  nodeName: string;
+  username: string;
+  ttlMinutes: number;
+  password: string;
+  detail: string;
+}
+
+function formatShortTime(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 export function SshFirewallControlPanel({
@@ -60,12 +93,24 @@ export function SshFirewallControlPanel({
   const [manualPort, setManualPort] = useState("");
   const [manualProto, setManualProto] = useState<"tcp" | "udp">("tcp");
 
-  const [pendingCmd, setPendingCmd] = useState<PendingCmd | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [reauthPassword, setReauthPassword] = useState("");
   const [reauthMfa, setReauthMfa] = useState("");
   const [reauthBusy, setReauthBusy] = useState(false);
+  const [zgChallenge, setZgChallenge] = useState<{ code: string; url: string } | null>(null);
 
-  const canOperate = currentUser?.role === "admin" || currentUser?.can_block;
+  // Emergency SSH Rescue state (Admin-only, ZeroGate/MFA reauth-gated)
+  const [rescueKeyUser, setRescueKeyUser] = useState("root");
+  const [rescuePublicKey, setRescuePublicKey] = useState("");
+  const [rescueKeyTtl, setRescueKeyTtl] = useState<number>(120);
+  const [rescueDisableCloudInit, setRescueDisableCloudInit] = useState(true);
+  const [rescuePwdUser, setRescuePwdUser] = useState("root");
+  const [rescuePwdTtl, setRescuePwdTtl] = useState<number>(15);
+  const [oneTimeReceipt, setOneTimeReceipt] = useState<OneTimePasswordReceipt | null>(null);
+  const [copiedPwd, setCopiedPwd] = useState(false);
+
+  const isAdmin = currentUser?.role === "admin";
+  const canOperate = isAdmin || currentUser?.can_block;
 
   useEffect(() => {
     if (selectedNodeId) setActiveNodeId(selectedNodeId);
@@ -151,6 +196,33 @@ export function SshFirewallControlPanel({
     return Array.from(map.values()).sort((a, b) => a.local_port - b.local_port);
   }, [listeners]);
 
+  function handleActionError(
+    err: unknown,
+    retry: PendingAction,
+  ) {
+    if (err instanceof PanelApiError && err.code === "reauth_required") {
+      setPendingAction(retry);
+    } else if (err instanceof PanelApiError && err.code === "totp_required") {
+      setError(
+        text(
+          language,
+          "执行高危操作需要先开启管理员 TOTP 双因素认证或配置 ZeroGate 手机审批，请前往「系统设置」配置。",
+          "Enable Admin TOTP MFA or ZeroGate mobile approval under Settings to execute high-risk actions.",
+        ),
+      );
+    } else if (err instanceof PanelApiError && err.code === "remote_control_disabled") {
+      setError(
+        text(
+          language,
+          "该节点当前为仅监控模式，请在节点终端运行 vps-sentinel control enable 开启远控授权。",
+          "Remote control is disabled on this node.",
+        ),
+      );
+    } else {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function dispatchRemediation(label: string, args: Record<string, unknown>) {
     if (!activeNode) return;
     setBusyKey(label);
@@ -163,7 +235,7 @@ export function SshFirewallControlPanel({
         args,
         expires_in_seconds: 600,
       });
-      setPendingCmd(null);
+      setPendingAction(null);
       setNotice(
         text(
           language,
@@ -173,27 +245,149 @@ export function SshFirewallControlPanel({
       );
       setTimeout(() => void load(), 3000);
     } catch (err) {
-      if (err instanceof PanelApiError && err.code === "reauth_required") {
-        setPendingCmd({ label, nodeId: activeNode.node_id, args });
-      } else if (err instanceof PanelApiError && err.code === "totp_required") {
-        setError(
-          text(
-            language,
-            "远程一键执行需要管理员已开启 TOTP 双因素认证，请前往「系统设置 -> 账户与权限」绑定后即可直接点击生效。",
-            "Enable Admin TOTP MFA under Settings -> Accounts to execute remote fixes directly.",
-          ),
+      handleActionError(err, {
+        label,
+        riskLevel: "high",
+        actionDetail: `目标节点：${activeNode.node_name}\n动作：${label}`,
+        run: () => dispatchRemediation(label, args),
+      });
+    } finally {
+      setBusyKey("");
+    }
+  }
+
+  async function runRescueAddKey(skipValidate = false) {
+    if (!activeNode) return;
+    const pub = rescuePublicKey.trim();
+    const uname = rescueKeyUser.trim() || "root";
+    if (!skipValidate && !pub) {
+      setError(text(language, "请先粘贴一行有效的 OpenSSH 公钥（例如 ssh-ed25519 AAAA...）。", "Paste a valid single-line OpenSSH public key."));
+      return;
+    }
+    const label = `向 ${activeNode.node_name} (${uname}) 补发应急 SSH 公钥`;
+    setBusyKey("rescue_add_key");
+    setError("");
+    setNotice("");
+    try {
+      const res = await rescueAddSshKeyV2(activeNode.node_id, {
+        public_key: pub,
+        username: uname,
+        ttl_minutes: rescueKeyTtl,
+        disable_cloud_init_overwrite: rescueDisableCloudInit,
+      });
+      setPendingAction(null);
+      if (res.ok) {
+        setRescuePublicKey("");
+        setNotice(
+          `${res.detail || text(language, "已写入应急救援公钥", "Rescue SSH key injected")}（指纹：${res.fingerprint}）`,
         );
-      } else if (err instanceof PanelApiError && err.code === "remote_control_disabled") {
-        setError(
-          text(
-            language,
-            "该节点当前为仅监控模式，请在节点终端运行 vps-sentinel control enable 开启远控授权。",
-            "Remote control is disabled on this node.",
-          ),
-        );
+        setTimeout(() => void load(), 2500);
       } else {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(res.detail || text(language, "应急公钥写入失败", "Failed to add rescue key"));
       }
+    } catch (err) {
+      handleActionError(err, {
+        label,
+        riskLevel: "critical",
+        actionDetail: `目标节点：${activeNode.node_name}\n目标账号：${uname}\n有效期：${rescueKeyTtl === 0 ? "永久保留" : `${rescueKeyTtl} 分钟`}\n同时禁用开机覆写：${rescueDisableCloudInit ? "是" : "否"}`,
+        run: () => runRescueAddKey(true),
+      });
+    } finally {
+      setBusyKey("");
+    }
+  }
+
+  async function runRescueTempPassword(skipConfirm = false) {
+    if (!activeNode) return;
+    const uname = rescuePwdUser.trim() || "root";
+    if (
+      !skipConfirm &&
+      typeof window !== "undefined" &&
+      !window.confirm(
+        text(
+          language,
+          `⚠️ 确定为 ${activeNode.node_name} 的 ${uname} 账号开启 ${rescuePwdTtl} 分钟限时应急 SSH 密码登录？\n\n系统将随机生成一次性强密码并仅在屏幕显示一次，到期后 Agent 自动恢复原 SSH 策略并锁定该密码。`,
+          `Enable a ${rescuePwdTtl}-minute one-time emergency SSH password for ${uname} on ${activeNode.node_name}?`,
+        ),
+      )
+    ) {
+      return;
+    }
+    const label = `为 ${activeNode.node_name} (${uname}) 开启 ${rescuePwdTtl} 分钟应急密码`;
+    setBusyKey("rescue_temp_password");
+    setError("");
+    setNotice("");
+    try {
+      const res = await rescueTempSshPasswordV2(activeNode.node_id, {
+        username: uname,
+        ttl_minutes: rescuePwdTtl,
+      });
+      setPendingAction(null);
+      if (res.ok && res.one_time_password) {
+        setCopiedPwd(false);
+        setOneTimeReceipt({
+          nodeId: activeNode.node_id,
+          nodeName: activeNode.node_name,
+          username: res.username || uname,
+          ttlMinutes: res.ttl_minutes || rescuePwdTtl,
+          password: res.one_time_password,
+          detail: res.detail,
+        });
+        setNotice(res.detail);
+        setTimeout(() => void load(), 2500);
+      } else {
+        setError(res.detail || text(language, "开启应急密码通道失败", "Failed to enable emergency password"));
+      }
+    } catch (err) {
+      handleActionError(err, {
+        label,
+        riskLevel: "critical",
+        actionDetail: `目标节点：${activeNode.node_name}\n目标账号：${uname}\n限时：${rescuePwdTtl} 分钟（到期自动恢复原 SSH 策略并锁定密码）`,
+        run: () => runRescueTempPassword(true),
+      });
+    } finally {
+      setBusyKey("");
+    }
+  }
+
+  async function runRescueRevoke(
+    mode: "temp_password" | "keys" | "disable_cloud_init",
+    opts?: { username?: string; rescue_id?: string; label?: string },
+  ) {
+    if (!activeNode) return;
+    const label =
+      opts?.label ||
+      (mode === "temp_password"
+        ? `关闭 ${activeNode.node_name} 应急密码通道`
+        : mode === "disable_cloud_init"
+          ? `禁用 ${activeNode.node_name} 开机覆写公钥服务`
+          : `撤销 ${activeNode.node_name} 救援公钥`);
+    setBusyKey(`rescue_revoke_${mode}_${opts?.rescue_id || ""}`);
+    setError("");
+    setNotice("");
+    try {
+      const res = await rescueRevokeSshV2(activeNode.node_id, {
+        mode,
+        username: opts?.username,
+        rescue_id: opts?.rescue_id,
+      });
+      setPendingAction(null);
+      if (res.ok) {
+        if (mode === "temp_password" && oneTimeReceipt?.nodeId === activeNode.node_id) {
+          setOneTimeReceipt(null);
+        }
+        setNotice(res.detail);
+        setTimeout(() => void load(), 2500);
+      } else {
+        setError(res.detail || text(language, "操作执行失败", "Action failed"));
+      }
+    } catch (err) {
+      handleActionError(err, {
+        label,
+        riskLevel: "high",
+        actionDetail: `目标节点：${activeNode.node_name}\n动作：${label}`,
+        run: () => runRescueRevoke(mode, opts),
+      });
     } finally {
       setBusyKey("");
     }
@@ -201,7 +395,7 @@ export function SshFirewallControlPanel({
 
   async function submitReauth(e: React.FormEvent) {
     e.preventDefault();
-    if (!pendingCmd) return;
+    if (!pendingAction) return;
     setReauthBusy(true);
     setError("");
     try {
@@ -212,10 +406,68 @@ export function SshFirewallControlPanel({
       await onRefreshUser?.();
       setReauthPassword("");
       setReauthMfa("");
-      const next = pendingCmd;
-      setPendingCmd(null);
-      await dispatchRemediation(next.label, next.args);
+      const next = pendingAction;
+      setPendingAction(null);
+      await next.run();
     } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReauthBusy(false);
+    }
+  }
+
+  async function submitZeroGateApproval() {
+    if (!pendingAction) return;
+    setReauthBusy(true);
+    setError("");
+    setZgChallenge(null);
+    try {
+      const ticket = await requestZeroGateApprovalV2({
+        action_title: pendingAction.label,
+        action_detail: pendingAction.actionDetail || pendingAction.label,
+        risk_level: pendingAction.riskLevel || "critical",
+        target_resource: activeNode?.node_name || activeNodeId,
+        ttl_seconds: 180,
+      });
+      setZgChallenge({
+        code: ticket.challenge_code || "",
+        url: ticket.approve_page_url || "",
+      });
+      for (let i = 0; i < 6; i++) {
+        const res = await waitZeroGateApprovalV2(ticket.ticket_id, {
+          timeout: 20,
+          action_title: pendingAction.label,
+        });
+        if (res.status === "approved") {
+          setZgChallenge(null);
+          await onRefreshUser?.();
+          const next = pendingAction;
+          setPendingAction(null);
+          await next.run();
+          return;
+        }
+        if (res.status !== "pending") {
+          setZgChallenge(null);
+          setError(
+            text(
+              language,
+              `ZeroGate 手机审批未通过：${res.status}`,
+              `ZeroGate approval ended: ${res.status}`,
+            ),
+          );
+          return;
+        }
+      }
+      setZgChallenge(null);
+      setError(
+        text(
+          language,
+          "ZeroGate 手机审批超时，请重试。",
+          "ZeroGate mobile approval timed out.",
+        ),
+      );
+    } catch (err) {
+      setZgChallenge(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setReauthBusy(false);
@@ -272,6 +524,9 @@ export function SshFirewallControlPanel({
   const canDisableRoot = ssh ? Boolean(ssh.can_disable_root) : false;
   const cmdGuardEnabled = Boolean(cmdGuard?.enabled);
   const permIssues = permAudit?.issues || [];
+  const cloudInitOverwrites = ssh?.cloud_init_overwrite_services || [];
+  const rescueActiveKeys = ssh?.rescue?.active_keys || [];
+  const rescueTempPwd = ssh?.rescue?.temp_password || null;
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
@@ -302,51 +557,92 @@ export function SshFirewallControlPanel({
         </button>
       </div>
 
-      {canOperate && currentUser && !currentUser.totp_enabled && (
-        <div className="lg-notice warn" style={{ fontSize: 12.5 }}>
-          {text(
-            language,
-            "提示：如需在浏览器直接点击「一键修复/开关」，请先在「系统设置 -> 账户与权限」绑定 TOTP 双因素认证（防误操作安全门禁）。",
-            "Note: Bind TOTP MFA under Settings -> Accounts to enable one-click remote execution from the browser.",
-          )}
-        </div>
-      )}
-
       {error && <div className="lg-notice danger">{error}</div>}
       {notice && <div className="lg-notice success">{notice}</div>}
 
-      {pendingCmd && (
-        <form
-          onSubmit={submitReauth}
+      {pendingAction && (
+        <div
           className="lg-card"
-          style={{ borderColor: "var(--lg-accent, #2563eb)" }}
+          style={{ borderColor: "var(--lg-accent, #2563eb)", boxShadow: "0 4px 18px rgba(37, 99, 235, 0.12)" }}
         >
           <div className="lg-card-head">
-            <h3>{text(language, "安全确认：验证密码与 TOTP 后执行", "Re-authenticate to Execute")}</h3>
-            <button className="lg-btn sm" type="button" onClick={() => setPendingCmd(null)}>
+            <h3 style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <ShieldAlert size={16} />
+              {text(language, `高危安全确认：${pendingAction.label}`, `Security Approval: ${pendingAction.label}`)}
+            </h3>
+            <button
+              className="lg-btn sm"
+              type="button"
+              disabled={reauthBusy}
+              onClick={() => {
+                setPendingAction(null);
+                setZgChallenge(null);
+              }}
+            >
               {text(language, "取消", "Cancel")}
             </button>
           </div>
-          <div className="lg-card-body" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <input
-              className="lg-input"
-              type="password"
-              required
-              value={reauthPassword}
-              onChange={(e) => setReauthPassword(e.target.value)}
-              placeholder={text(language, "管理员密码", "Admin password")}
-            />
-            <input
-              className="lg-input"
-              value={reauthMfa}
-              onChange={(e) => setReauthMfa(e.target.value)}
-              placeholder={text(language, "6 位 TOTP 验证码", "6-digit TOTP code")}
-            />
-            <button className="lg-btn primary" type="submit" disabled={reauthBusy}>
-              {reauthBusy ? text(language, "验证中…", "Verifying…") : text(language, `确认执行：${pendingCmd.label}`, `Confirm: ${pendingCmd.label}`)}
-            </button>
+          <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <button
+                className="lg-btn primary"
+                type="button"
+                disabled={reauthBusy}
+                onClick={() => void submitZeroGateApproval()}
+              >
+                <Smartphone size={14} />
+                {reauthBusy && zgChallenge
+                  ? text(language, "等待手机 Passkey 确认…", "Waiting for Passkey…")
+                  : text(language, "使用 ZeroGate 手机 Passkey 审批（推荐）", "Approve with ZeroGate Passkey")}
+              </button>
+              <span style={{ fontSize: 12, color: "var(--lg-muted)" }}>
+                {text(language, "或使用下方本地管理员密码 / TOTP 二次确认", "Or confirm with local password / TOTP below")}
+              </span>
+            </div>
+
+            {zgChallenge && (
+              <div className="lg-notice warn" style={{ fontSize: 12.5, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+                <span>
+                  {text(language, "请在手机 ZeroGate 核对验证码并批准：", "Verify challenge on ZeroGate mobile:")}{" "}
+                  <strong className="mono" style={{ fontSize: 15, letterSpacing: 1 }}>{zgChallenge.code}</strong>
+                </span>
+                {zgChallenge.url && (
+                  <a
+                    href={zgChallenge.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="lg-btn sm primary"
+                  >
+                    {text(language, "打开 ZeroGate 审批页", "Open Approval Page")}
+                  </a>
+                )}
+              </div>
+            )}
+
+            <form
+              onSubmit={submitReauth}
+              style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+            >
+              <input
+                className="lg-input"
+                type="password"
+                required
+                value={reauthPassword}
+                onChange={(e) => setReauthPassword(e.target.value)}
+                placeholder={text(language, "管理员密码", "Admin password")}
+              />
+              <input
+                className="lg-input"
+                value={reauthMfa}
+                onChange={(e) => setReauthMfa(e.target.value)}
+                placeholder={text(language, "6 位 TOTP 验证码（如已绑定）", "6-digit TOTP code")}
+              />
+              <button className="lg-btn sm" type="submit" disabled={reauthBusy}>
+                {reauthBusy ? text(language, "验证中…", "Verifying…") : text(language, "口令验证并执行", "Verify & Run")}
+              </button>
+            </form>
           </div>
-        </form>
+        </div>
       )}
 
       <StatePanel loading={!nodes.length && loading} error="" empty={!loading && !activeNode} language={language} />
@@ -401,6 +697,43 @@ export function SshFirewallControlPanel({
                   "Anti-lockout: requires valid keys, validates via sshd -t with rollback, reloads without dropping active sessions.",
                 )}
               </div>
+
+              {cloudInitOverwrites.length > 0 && (
+                <div
+                  className="lg-notice danger"
+                  style={{ display: "grid", gap: 6, fontSize: 12 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+                    <AlertTriangle size={14} />
+                    {text(
+                      language,
+                      "检测到云厂商开机覆写 SSH 公钥服务（SCA-025）：机器重启后可能冲掉您手动添加的公钥导致失联！",
+                      "Cloud-init boot-time authorized_keys overwrite unit detected (SCA-025)!",
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
+                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      {cloudInitOverwrites.map((svc) => (
+                        <span key={svc} className="lg-badge high mono">{svc}</span>
+                      ))}
+                    </div>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        className="lg-btn sm primary"
+                        disabled={Boolean(busyKey)}
+                        onClick={() =>
+                          void runRescueRevoke("disable_cloud_init", {
+                            label: `禁用 ${activeNode.node_name} 开机覆写公钥服务`,
+                          })
+                        }
+                      >
+                        {text(language, "一键禁用开机覆写服务", "Disable Overwrite Service")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {canOperate && (
                 <div style={{ display: "grid", gap: 8 }}>
@@ -719,6 +1052,305 @@ export function SshFirewallControlPanel({
                   ))}
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Emergency SSH Rescue Card (Admin-only, ZeroGate/MFA reauth-gated, hard-vetoed for AI) */}
+      {activeNode && isAdmin && (
+        <div className="lg-card">
+          <div className="lg-card-head">
+            <h3 style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <LifeBuoy size={16} />
+              {text(language, "应急 SSH 救援（失联兜底 · ZeroGate 强审批）", "Emergency SSH Rescue (ZeroGate Gated)")}
+            </h3>
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+              {rescueTempPwd ? (
+                <span className="lg-badge high">
+                  {text(language, "限时应急密码生效中", "Temp Password Active")}
+                </span>
+              ) : rescueActiveKeys.length > 0 ? (
+                <span className="lg-badge warn">
+                  {text(language, `含 ${rescueActiveKeys.length} 把救援公钥`, `${rescueActiveKeys.length} Rescue Key(s)`)}
+                </span>
+              ) : (
+                <span className="lg-badge pass">
+                  {text(language, "常态静默（无激活通道）", "Standby")}
+                </span>
+              )}
+              <span className="lg-badge unknown" style={{ fontSize: 11 }}>
+                {text(language, "仅 Admin · AI 严禁调用", "Admin Only · AI Vetoed")}
+              </span>
+            </div>
+          </div>
+
+          <div className="lg-card-body" style={{ display: "grid", gap: 12, fontSize: 13 }}>
+            {/* One-time Password Display Banner (only shown once in memory after generation) */}
+            {oneTimeReceipt && oneTimeReceipt.nodeId === activeNode.node_id && (
+              <div
+                className="lg-notice danger"
+                style={{ display: "grid", gap: 8, padding: "12px 14px", borderWidth: 2 }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <strong style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <KeyRound size={15} />
+                    {text(
+                      language,
+                      `一次性应急 SSH 密码（仅此一次展示，离开页面无法再查看 · ${oneTimeReceipt.ttlMinutes} 分钟有效）`,
+                      `One-Time Emergency SSH Password (Shown ONCE · ${oneTimeReceipt.ttlMinutes} min TTL)`,
+                    )}
+                  </strong>
+                  <button
+                    type="button"
+                    className="lg-btn sm"
+                    onClick={() => setOneTimeReceipt(null)}
+                  >
+                    {text(language, "清除屏幕明文", "Clear from Screen")}
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 10,
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    background: "rgba(0,0,0,0.06)",
+                    padding: "8px 12px",
+                    borderRadius: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 12, color: "var(--lg-muted)" }}>
+                    {text(language, "账号：", "User:")} <strong className="mono">{oneTimeReceipt.username}</strong>
+                  </span>
+                  <code
+                    className="mono"
+                    style={{ fontSize: 16, fontWeight: 700, letterSpacing: 1, userSelect: "all" }}
+                  >
+                    {oneTimeReceipt.password}
+                  </code>
+                  <button
+                    type="button"
+                    className="lg-btn sm primary"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(oneTimeReceipt.password);
+                      setCopiedPwd(true);
+                      setTimeout(() => setCopiedPwd(false), 2000);
+                    }}
+                  >
+                    {copiedPwd ? <Check size={13} /> : <Copy size={13} />}
+                    {copiedPwd ? text(language, "已复制", "Copied") : text(language, "复制密码", "Copy Password")}
+                  </button>
+                  <button
+                    type="button"
+                    className="lg-btn sm danger"
+                    disabled={Boolean(busyKey)}
+                    onClick={() => void runRescueRevoke("temp_password")}
+                  >
+                    <Lock size={13} />
+                    {text(language, "我已登进去，立即关闭并锁死密码", "Close & Lock Password Now")}
+                  </button>
+                </div>
+                <div style={{ fontSize: 12, color: "var(--lg-muted)" }}>
+                  {text(
+                    language,
+                    "安全保证：面板数据库、审计日志和网络传输绝不保存明文（仅签名下发 $6$ SHA-512 密文哈希）；到期后节点 Agent 自动恢复原 SSH 策略并锁定一次性密码。",
+                    "Plaintext is never persisted in DB/logs/wire. Agent auto-reverts SSH config and locks the password upon expiry.",
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Active Rescue State Strip */}
+            {(rescueTempPwd || rescueActiveKeys.length > 0) && (
+              <div style={{ display: "grid", gap: 8 }}>
+                {rescueTempPwd && (
+                  <div
+                    className="lg-notice warn"
+                    style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12.5 }}
+                  >
+                    <span>
+                      <strong>{text(language, "限时应急密码通道已开启：", "Active Temp SSH Password:")}</strong>{" "}
+                      用户 <span className="mono">{rescueTempPwd.username}</span> · 到期自动恢复：
+                      <span className="mono">{formatShortTime(rescueTempPwd.expires_at)}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="lg-btn sm danger"
+                      disabled={Boolean(busyKey)}
+                      onClick={() => void runRescueRevoke("temp_password")}
+                    >
+                      <Lock size={13} /> {text(language, "立即关闭并恢复原策略", "Revoke Now")}
+                    </button>
+                  </div>
+                )}
+
+                {rescueActiveKeys.length > 0 && (
+                  <div style={{ display: "grid", gap: 6 }}>
+                    <strong style={{ fontSize: 12, color: "var(--lg-muted)" }}>
+                      {text(language, "当前由 LiteGuard 托管的应急救援公钥：", "Active LiteGuard-Managed Rescue Keys:")}
+                    </strong>
+                    {rescueActiveKeys.map((rk) => (
+                      <div
+                        key={rk.id}
+                        className="lg-evidence-item"
+                        style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+                      >
+                        <div style={{ fontSize: 12 }}>
+                          <span className="lg-badge info mono">{rk.username}</span>{" "}
+                          <span className="mono" style={{ fontWeight: 600 }}>{rk.fingerprint}</span>{" "}
+                          <span style={{ color: "var(--lg-muted)" }}>
+                            · {rk.expires_at
+                              ? text(language, `到期自动撤销：${formatShortTime(rk.expires_at)}`, `Expires: ${formatShortTime(rk.expires_at)}`)
+                              : text(language, "永久保留", "Permanent")}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="lg-btn sm"
+                          disabled={Boolean(busyKey)}
+                          onClick={() =>
+                            void runRescueRevoke("keys", {
+                              username: rk.username,
+                              rescue_id: rk.id,
+                              label: `撤销 ${activeNode.node_name} 救援公钥 (${rk.username})`,
+                            })
+                          }
+                        >
+                          <Trash2 size={12} /> {text(language, "撤销公钥", "Revoke Key")}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Two-column rescue actions */}
+            <div style={{ display: "grid", gap: 14, gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))" }}>
+              {/* Option 1: Add Emergency Public Key */}
+              <div className="lg-evidence-item" style={{ display: "grid", gap: 8, padding: 12, alignContent: "start" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                  <strong style={{ fontSize: 13 }}>
+                    {text(language, "方式 1：应急补发 SSH 公钥（推荐首选）", "Option 1: Inject Emergency SSH Public Key")}
+                  </strong>
+                  <span className="lg-badge pass">{text(language, "免开密码", "Key-Only")}</span>
+                </div>
+                <p style={{ margin: 0, fontSize: 12, color: "var(--lg-muted)", lineHeight: 1.5 }}>
+                  {text(
+                    language,
+                    "本地证书丢了、换了新电脑或被云厂商重启冲掉 authorized_keys 时，直接通过签名心跳通道安全追加您的新公钥，不降低 SSH 安全等级。",
+                    "Append a new OpenSSH public key directly over the signed Agent channel without enabling password login.",
+                  )}
+                </p>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="lg-input mono"
+                    style={{ width: 120 }}
+                    value={rescueKeyUser}
+                    onChange={(e) => setRescueKeyUser(e.target.value)}
+                    placeholder="root"
+                    title={text(language, "目标系统用户名", "Target POSIX username")}
+                  />
+                  <select
+                    className="lg-select"
+                    value={rescueKeyTtl}
+                    onChange={(e) => setRescueKeyTtl(Number(e.target.value))}
+                  >
+                    <option value={120}>{text(language, "临时 2 小时（到期自动撤销）", "2 Hours (Auto-expire)")}</option>
+                    <option value={1440}>{text(language, "临时 24 小时（到期自动撤销）", "24 Hours (Auto-expire)")}</option>
+                    <option value={0}>{text(language, "永久保留（作为日常新公钥）", "Permanent")}</option>
+                  </select>
+                </div>
+                <textarea
+                  className="lg-input mono"
+                  rows={2}
+                  style={{ width: "100%", fontSize: 11.5, resize: "vertical" }}
+                  value={rescuePublicKey}
+                  onChange={(e) => setRescuePublicKey(e.target.value)}
+                  placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... your-name@device"
+                />
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={rescueDisableCloudInit}
+                    onChange={(e) => setRescueDisableCloudInit(e.target.checked)}
+                  />
+                  {text(
+                    language,
+                    "同时禁用 cloud-init 开机覆写公钥服务（防止下次重启再次丢失）",
+                    "Also disable cloud-init boot-time authorized_keys overwrite service",
+                  )}
+                </label>
+                <div>
+                  <button
+                    type="button"
+                    className="lg-btn sm primary"
+                    disabled={Boolean(busyKey) || !activeNode.remote_control_enabled}
+                    onClick={() => void runRescueAddKey(false)}
+                  >
+                    <KeyRound size={13} />
+                    {busyKey === "rescue_add_key"
+                      ? text(language, "下发执行中…", "Executing…")
+                      : text(language, "写入应急救援公钥", "Inject Rescue Key")}
+                  </button>
+                </div>
+              </div>
+
+              {/* Option 2: 15-Minute One-Time Temporary SSH Password */}
+              <div className="lg-evidence-item" style={{ display: "grid", gap: 8, padding: 12, alignContent: "start" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                  <strong style={{ fontSize: 13 }}>
+                    {text(language, "方式 2：限时一次性应急 SSH 密码", "Option 2: Time-Limited Emergency Password")}
+                  </strong>
+                  <span className="lg-badge warn">{text(language, "到期自动回收", "Auto-Revert")}</span>
+                </div>
+                <p style={{ margin: 0, fontSize: 12, color: "var(--lg-muted)", lineHeight: 1.5 }}>
+                  {text(
+                    language,
+                    "手边没有密钥或无法使用云厂商 VNC 时，临时开启极短时效密码登录。系统在内存中随机生成 20 位高强度密码，仅签名传输 $6$ 密文哈希，超时后 Agent 自动恢复原 SSH 策略并锁死该密码。",
+                    "Temporarily opens password SSH with a 20-char one-time password (only $6$ hash transmitted). Auto-reverts and locks when TTL expires.",
+                  )}
+                </p>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="lg-input mono"
+                    style={{ width: 120 }}
+                    value={rescuePwdUser}
+                    onChange={(e) => setRescuePwdUser(e.target.value)}
+                    placeholder="root"
+                    title={text(language, "目标系统用户名", "Target POSIX username")}
+                  />
+                  <select
+                    className="lg-select"
+                    value={rescuePwdTtl}
+                    onChange={(e) => setRescuePwdTtl(Number(e.target.value))}
+                  >
+                    <option value={15}>{text(language, "15 分钟（推荐）", "15 Minutes (Recommended)")}</option>
+                    <option value={30}>{text(language, "30 分钟", "30 Minutes")}</option>
+                    <option value={60}>{text(language, "60 分钟（最长）", "60 Minutes (Max)")}</option>
+                  </select>
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--lg-muted)" }}>
+                  • {text(language, "需经 ZeroGate 手机审批或管理员二次认证放行", "Requires ZeroGate Passkey or Admin MFA re-auth")}<br />
+                  • {text(language, "明文仅在本次响应展示一次，数据库与日志零留存", "Plaintext shown once, never stored in DB or audit logs")}<br />
+                  • {text(language, "即使中途重启，Agent 启动时也会立即检查并回收过期密码", "Agent enforces expiry even across reboots")}
+                </div>
+                <div>
+                  <button
+                    type="button"
+                    className="lg-btn sm danger"
+                    disabled={Boolean(busyKey) || !activeNode.remote_control_enabled}
+                    onClick={() => void runRescueTempPassword(false)}
+                  >
+                    <Unlock size={13} />
+                    {busyKey === "rescue_temp_password"
+                      ? text(language, "生成并下发中…", "Activating…")
+                      : text(language, "生成一次性密码并临时开启 SSH 登录", "Generate One-Time Emergency Password")}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

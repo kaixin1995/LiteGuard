@@ -175,6 +175,7 @@ pub fn evaluate_sca(
         eval_sca_022_short_lived_exec_telemetry(config, scan_root, now),
         eval_sca_023_ssh_loglevel_verbose(&ssh_cfg, now),
         eval_sca_024_pve_virtualization_audit(config, scan_root, now),
+        eval_sca_025_cloud_init_ssh_key_overwrite(scan_root, now),
     ]
 }
 
@@ -2103,6 +2104,42 @@ fn eval_sca_024_pve_virtualization_audit(
     )
 }
 
+fn eval_sca_025_cloud_init_ssh_key_overwrite(
+    scan_root: &Path,
+    checked_at: DateTime<Utc>,
+) -> ScaCheckResult {
+    let services = crate::remediate::detect_cloud_init_authkeys_overwrite_services(scan_root);
+    let (status, evidence) = if services.is_empty() {
+        (
+            ScaStatus::Pass,
+            "未发现开机覆写 SSH authorized_keys 的 cloud-init 风险服务。".to_string(),
+        )
+    } else {
+        (
+            ScaStatus::Fail,
+            format!(
+                "检测到已启用的开机覆写公钥服务 [{}]：服务器重启时可能强行覆盖 /root/.ssh/authorized_keys，导致您手动添加的常用 SSH 密钥被清空而失联！",
+                services.join(", ")
+            ),
+        )
+    };
+    make_check(
+        CheckMeta {
+            id: "SCA-025",
+            title: "云镜像开机覆写 SSH 公钥失联风险检查",
+            category: "ssh",
+            severity: "high",
+            status,
+            evidence,
+            rationale: "部分云厂商镜像预装了 cloud-init-replace-authkeys 等开机覆写服务，每次重启都会用控制台初始密钥覆盖 /root/.ssh/authorized_keys，清除管理员后续新增的公钥，在纯公钥模式下极易造成重启后失联。",
+            remediation: "前往「主机安全 -> 安全 SSH 与防火墙 -> 应急 SSH 救援」一键禁用该开机覆写服务，或在终端执行 systemctl disable cloud-init-replace-authkeys.service。",
+            impact: "禁用后仅停止每次重启强制覆盖公钥，不影响网络初始化或现有 SSH 登录。",
+            verification: "systemctl is-enabled cloud-init-replace-authkeys.service",
+        },
+        checked_at,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2120,7 +2157,7 @@ mod tests {
 
         let cfg = SentinelConfig::default();
         let checks = evaluate_sca(&cfg, root, &[], &[], None);
-        assert_eq!(checks.len(), 24);
+        assert_eq!(checks.len(), 25);
 
         let sca1 = checks
             .iter()
@@ -2252,7 +2289,7 @@ mod tests {
         ];
 
         let checks = evaluate_sca(&cfg, root, &events, &[], None);
-        assert_eq!(checks.len(), 24);
+        assert_eq!(checks.len(), 25);
         assert_eq!(
             checks
                 .iter()
@@ -2373,5 +2410,35 @@ mod tests {
                 .status,
             ScaStatus::Pass
         );
+    }
+
+    #[test]
+    fn sca_025_detects_cloud_init_authkeys_overwrite_service() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = SentinelConfig::default();
+
+        // Clean host -> Pass
+        let clean = evaluate_sca(&cfg, dir.path(), &[], &[], None);
+        assert_eq!(
+            clean.iter().find(|c| c.check_id == "SCA-025").unwrap().status,
+            ScaStatus::Pass
+        );
+
+        // Enabled cloud-init-replace-authkeys.service -> Fail
+        let wants_dir = dir
+            .path()
+            .join("etc/systemd/system/multi-user.target.wants");
+        fs::create_dir_all(&wants_dir).unwrap();
+        fs::write(
+            wants_dir.join("cloud-init-replace-authkeys.service"),
+            "[Unit]\nDescription=Mock cloud-init authkeys overwrite\n",
+        )
+        .unwrap();
+        let flagged = evaluate_sca(&cfg, dir.path(), &[], &[], None);
+        let sca25 = flagged.iter().find(|c| c.check_id == "SCA-025").unwrap();
+        assert_eq!(sca25.status, ScaStatus::Fail);
+        assert!(sca25
+            .evidence_summary
+            .contains("cloud-init-replace-authkeys.service"));
     }
 }

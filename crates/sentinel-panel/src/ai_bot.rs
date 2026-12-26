@@ -1008,6 +1008,14 @@ fn sanitize_and_filter_proposals(
             } else {
                 json!({})
             };
+            // Hard AI veto: never allow AI Butler to propose SSH rescue or uninstall actions.
+            if cmd_type == "remediate_risk" {
+                let act = args["action"].as_str().unwrap_or("").trim();
+                if act.starts_with("rescue_") || act == "uninstall_agent" {
+                    blocked_count += 1;
+                    continue;
+                }
+            }
             // Defense-in-depth: never let an uncertain "评估/核实/复核/确认" question masquerade as
             // an executable `isolate_mesh_ports` firewall mutation proposal.
             if cmd_type == "remediate_risk"
@@ -2484,6 +2492,17 @@ async fn approve_single_proposal_internal(
             }))
         }
         _ => {
+            if prop.command_type.eq_ignore_ascii_case("remediate_risk") {
+                let act = prop.args["action"].as_str().unwrap_or("").trim();
+                if act.starts_with("rescue_") || act == "uninstall_agent" {
+                    return Err(V2ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "ai_proposal_vetoed",
+                        "触发安全护栏：应急 SSH 救援与卸载动作禁止通过 AI 提案执行",
+                        request_id,
+                    ));
+                }
+            }
             let cmd = issue_signed_node_command(IssueSignedCommandInput {
                 state,
                 actor,

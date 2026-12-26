@@ -207,7 +207,7 @@ pub fn validate_and_apply_policy(
     Ok((lkg, notes))
 }
 
-fn sync_baseline_for_changed_files(store: &SqliteStore, changed_files: &[String]) {
+pub(crate) fn sync_baseline_for_changed_files(store: &SqliteStore, changed_files: &[String]) {
     if changed_files.is_empty() {
         return;
     }

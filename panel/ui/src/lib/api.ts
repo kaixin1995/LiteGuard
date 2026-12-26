@@ -603,6 +603,70 @@ export async function killNodeProcessV2(
   });
 }
 
+export async function rescueAddSshKeyV2(
+  nodeId: string,
+  body: {
+    public_key: string;
+    username?: string;
+    ttl_minutes?: number;
+    disable_cloud_init_overwrite?: boolean;
+  },
+): Promise<{
+  ok: boolean;
+  username: string;
+  fingerprint: string;
+  ttl_minutes: number;
+  command: Record<string, unknown>;
+  state: string;
+  detail: string;
+}> {
+  return fetchV2Json(`/nodes/${encodeURIComponent(nodeId)}/ssh-rescue/add-key`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function rescueTempSshPasswordV2(
+  nodeId: string,
+  body: {
+    username?: string;
+    ttl_minutes?: number;
+  },
+): Promise<{
+  ok: boolean;
+  username: string;
+  ttl_minutes: number;
+  one_time_password?: string;
+  command: Record<string, unknown>;
+  state: string;
+  detail: string;
+}> {
+  return fetchV2Json(`/nodes/${encodeURIComponent(nodeId)}/ssh-rescue/temp-password`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function rescueRevokeSshV2(
+  nodeId: string,
+  body: {
+    mode: "temp_password" | "keys" | "disable_cloud_init";
+    username?: string;
+    rescue_id?: string;
+  },
+): Promise<{
+  ok: boolean;
+  mode: string;
+  command: Record<string, unknown>;
+  state: string;
+  detail: string;
+}> {
+  return fetchV2Json(`/nodes/${encodeURIComponent(nodeId)}/ssh-rescue/revoke`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
 export async function updateNodeMetaV2(
   id: string,
   patch: {

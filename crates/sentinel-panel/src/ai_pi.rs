@@ -5982,6 +5982,10 @@ pub(super) fn risk_metadata_for_action(command_type: &str, args: &Value) -> (&'s
                 "可逆加固",
                 "仅隔离非业务组网横向高危端口，可通过防火墙规则恢复",
             ),
+            "disable_cloud_init_authkeys_overwrite" => (
+                "需复核",
+                "仅禁用重启时重置 authorized_keys 的云厂商脚本服务，可随时通过 systemctl enable 恢复",
+            ),
             _ => ("可逆加固", "支持通过安全防护中心或备份配置回滚"),
         },
         _ => ("需复核", "执行前需人工确认并记录完整操作审计"),
@@ -6009,6 +6013,11 @@ fn sanitize_recommended_action(raw: &Value, default_node_id: &str) -> Option<Val
         args = json!({ "ip": ip_raw.trim(), "ttl_seconds": ttl });
     } else if cmd == "remediate_risk" {
         let act = args["action"].as_str().or_else(|| raw["action"].as_str())?.trim();
+        // Hard AI veto: AI MUST NEVER propose or execute SSH rescue (key injection / temp password)
+        // or agent uninstall actions.
+        if act.starts_with("rescue_") || act == "uninstall_agent" {
+            return None;
+        }
         let mut clean = serde_json::Map::new();
         clean.insert("action".to_string(), json!(act));
         if let Some(p) = args["port"].as_u64().or_else(|| raw["port"].as_u64()) {
@@ -6838,6 +6847,17 @@ pub(super) async fn ai_execute_action(
             &request_id,
         ));
     }
+    if cmd_type == "remediate_risk" {
+        let act = req.args["action"].as_str().unwrap_or("").trim();
+        if act.starts_with("rescue_") || act == "uninstall_agent" {
+            return Err(V2ApiError::new(
+                StatusCode::FORBIDDEN,
+                "ai_action_vetoed",
+                "触发安全护栏：应急 SSH 救援（公钥/密码）与卸载客户端仅限管理员经控制台手动发起，严禁通过 AI 通道执行",
+                &request_id,
+            ));
+        }
+    }
 
     let command =
         super::policy_v2::issue_signed_node_command(super::policy_v2::IssueSignedCommandInput {
@@ -6948,11 +6968,11 @@ pub(super) fn guardrail_filter_copilot_actions(
             let act = args["action"].as_str().unwrap_or("");
             let hc = caps.and_then(|c| c.get("host_control"));
 
-            if act == "uninstall_agent" {
+            if act == "uninstall_agent" || act.starts_with("rescue_") {
                 blocked.push(json!({
                     "node_id": nid,
                     "command_type": act,
-                    "reason": "触发安全护栏：卸载客户端仅限管理员在控制台手动发起，禁止 AI 提议或执行",
+                    "reason": "触发安全护栏：应急 SSH 救援与卸载客户端仅限管理员经 ZeroGate 审批后手动发起，严禁 AI 提议或执行",
                 }));
                 continue;
             }

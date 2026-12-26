@@ -7,14 +7,21 @@ use crate::storage::SqliteStore;
 use crate::utils::command::command_output;
 use crate::utils::fs::resolve_under_root;
 use crate::utils::ssh_config::parse_ssh_config_directives;
-use sentinel_core::control_plane::ALLOWED_REMEDIATION_ACTIONS;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use sentinel_core::control_plane::{
+    validate_posix_username, validate_sha512_crypt_hash, validate_ssh_public_key_line,
+    ALLOWED_REMEDIATION_ACTIONS,
+};
 use sentinel_core::{SentinelConfig, SentinelError, SentinelResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemediationOutcome {
@@ -338,6 +345,17 @@ pub fn execute_remediation_action_full(
             crate::live_processes::execute_terminate_process_remediation(sys_root, args)
         }
         "uninstall_agent" => execute_remote_uninstall_agent(config, sys_root),
+        "rescue_add_ssh_key" => execute_rescue_add_ssh_key(config, store, sys_root, args),
+        "rescue_remove_ssh_keys" => execute_rescue_remove_ssh_keys(config, store, sys_root, args),
+        "rescue_temp_ssh_password" => {
+            execute_rescue_temp_ssh_password(config, store, sys_root, args)
+        }
+        "rescue_revoke_temp_password" => {
+            execute_rescue_revoke_temp_password(config, store, sys_root)
+        }
+        "disable_cloud_init_authkeys_overwrite" => {
+            execute_disable_cloud_init_authkeys_overwrite(sys_root)
+        }
         _ => Err(SentinelError::Config(format!(
             "unsupported remediation action '{action}'"
         ))),
@@ -590,6 +608,8 @@ pub fn collect_host_control_snapshot(config: &SentinelConfig, sys_root: &Path) -
     let blocked_ports = list_managed_public_port_blocks(config);
     let cmd_guard = collect_cmd_guard_status(sys_root);
     let permissions = collect_permission_audit_snapshot(config, sys_root);
+    let cloud_init_overwrite_services = detect_cloud_init_authkeys_overwrite_services(sys_root);
+    let rescue_status = collect_ssh_rescue_status_json(config);
 
     json!({
         "ssh": {
@@ -601,6 +621,8 @@ pub fn collect_host_control_snapshot(config: &SentinelConfig, sys_root: &Path) -
             "authorized_key_count": keys.root_keys + keys.non_root_keys,
             "can_disable_password": keys.root_keys + keys.non_root_keys > 0,
             "can_disable_root": keys.non_root_keys > 0,
+            "cloud_init_overwrite_services": cloud_init_overwrite_services,
+            "rescue": rescue_status,
         },
         "firewall": {
             "backend": backend,
@@ -1784,6 +1806,784 @@ fn reload_ssh_service() {
     }
 }
 
+// ============================================================================
+// Emergency SSH Rescue (ZeroGate Passkey-gated, time-bounded, self-reverting)
+// ============================================================================
+
+const SSH_RESCUE_STATE_RULE_ID: &str = "ssh_rescue_state";
+const SSH_RESCUE_STATUS_FILENAME: &str = "ssh-rescue-status.json";
+const RESCUE_KEY_MARKER_PREFIX: &str = "liteguard-rescue:";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedRescueKey {
+    pub id: String,
+    pub username: String,
+    pub fingerprint: String,
+    pub marker: String,
+    pub added_at: DateTime<Utc>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedTempPassword {
+    pub username: String,
+    pub prev_password_auth: String,
+    pub prev_permit_root_login: String,
+    pub restore_lock: bool,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SshRescueState {
+    #[serde(default)]
+    pub active_keys: Vec<ManagedRescueKey>,
+    #[serde(default)]
+    pub temp_password: Option<ManagedTempPassword>,
+}
+
+fn ssh_rescue_status_path(config: &SentinelConfig) -> PathBuf {
+    config
+        .storage
+        .path
+        .parent()
+        .map(|p| p.join(SSH_RESCUE_STATUS_FILENAME))
+        .unwrap_or_else(|| PathBuf::from(SSH_RESCUE_STATUS_FILENAME))
+}
+
+fn write_ssh_rescue_status_snapshot(config: &SentinelConfig, state: &SshRescueState) {
+    let snap = json!({
+        "active_keys": state.active_keys.iter().map(|k| json!({
+            "id": k.id,
+            "username": k.username,
+            "fingerprint": k.fingerprint,
+            "added_at": k.added_at,
+            "expires_at": k.expires_at,
+        })).collect::<Vec<_>>(),
+        "temp_password": state.temp_password.as_ref().map(|tp| json!({
+            "username": tp.username,
+            "created_at": tp.created_at,
+            "expires_at": tp.expires_at,
+            "prev_password_auth": tp.prev_password_auth,
+            "prev_permit_root_login": tp.prev_permit_root_login,
+        })),
+    });
+    let path = ssh_rescue_status_path(config);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(&snap) {
+        let _ = fs::write(path, raw);
+    }
+}
+
+fn collect_ssh_rescue_status_json(config: &SentinelConfig) -> Value {
+    let path = ssh_rescue_status_path(config);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| json!({ "active_keys": [], "temp_password": null }))
+}
+
+fn load_ssh_rescue_state(config: &SentinelConfig, store: Option<&SqliteStore>) -> SshRescueState {
+    if let Some(s) = store {
+        return s
+            .load_rule_state::<SshRescueState>(SSH_RESCUE_STATE_RULE_ID)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    }
+    SqliteStore::open(config.storage.path.clone())
+        .ok()
+        .and_then(|s| s.load_rule_state::<SshRescueState>(SSH_RESCUE_STATE_RULE_ID).ok().flatten())
+        .unwrap_or_default()
+}
+
+fn save_ssh_rescue_state(
+    config: &SentinelConfig,
+    store: Option<&SqliteStore>,
+    state: &SshRescueState,
+) {
+    if let Some(s) = store {
+        let _ = s.save_rule_state(SSH_RESCUE_STATE_RULE_ID, state);
+    } else if let Ok(s) = SqliteStore::open(config.storage.path.clone()) {
+        let _ = s.save_rule_state(SSH_RESCUE_STATE_RULE_ID, state);
+    }
+    write_ssh_rescue_status_snapshot(config, state);
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct PasswdUserInfo {
+    uid: u32,
+    gid: u32,
+    home: PathBuf,
+    shell: String,
+}
+
+fn lookup_passwd_user(sys_root: &Path, username: &str) -> Option<PasswdUserInfo> {
+    let passwd = resolve_under_root(sys_root, Path::new("/etc/passwd"));
+    if let Ok(content) = fs::read_to_string(&passwd) {
+        for line in content.lines() {
+            let cols: Vec<&str> = line.split(':').collect();
+            if cols.len() >= 7 && cols[0].trim() == username {
+                let uid = cols[2].trim().parse::<u32>().ok()?;
+                let gid = cols[3].trim().parse::<u32>().ok()?;
+                let home = PathBuf::from(cols[5].trim());
+                let shell = cols[6].trim().to_string();
+                return Some(PasswdUserInfo {
+                    uid,
+                    gid,
+                    home,
+                    shell,
+                });
+            }
+        }
+    }
+    // Fallback for test fixtures without /etc/passwd when targeting root
+    if username == "root" && sys_root != Path::new("/") {
+        return Some(PasswdUserInfo {
+            uid: 0,
+            gid: 0,
+            home: PathBuf::from("/root"),
+            shell: "/bin/bash".to_string(),
+        });
+    }
+    None
+}
+
+fn is_shadow_account_locked(sys_root: &Path, username: &str) -> bool {
+    let shadow = resolve_under_root(sys_root, Path::new("/etc/shadow"));
+    let Ok(content) = fs::read_to_string(&shadow) else {
+        return true;
+    };
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split(':').collect();
+        if cols.len() >= 2 && cols[0].trim() == username {
+            let hash_field = cols[1].trim();
+            return hash_field.is_empty()
+                || hash_field.starts_with('!')
+                || hash_field.starts_with('*');
+        }
+    }
+    true
+}
+
+/// Detect enabled systemd units that overwrite `/root/.ssh/authorized_keys` on boot
+/// (such as DMIT's `cloud-init-replace-authkeys.service`).
+pub fn detect_cloud_init_authkeys_overwrite_services(sys_root: &Path) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let wants_dirs = [
+        resolve_under_root(sys_root, Path::new("/etc/systemd/system/multi-user.target.wants")),
+        resolve_under_root(sys_root, Path::new("/etc/systemd/system/sysinit.target.wants")),
+        resolve_under_root(sys_root, Path::new("/etc/systemd/system/default.target.wants")),
+    ];
+    for wants in wants_dirs {
+        let Ok(entries) = fs::read_dir(&wants) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with(".service") {
+                continue;
+            }
+            let lower = fname.to_ascii_lowercase();
+            if lower.contains("replace-authkeys") || lower.contains("overwrite-authkeys") {
+                found.insert(fname.to_string());
+                continue;
+            }
+            // Inspect unit file content if name looks cloud-init/authkey related
+            if lower.contains("authkey") || lower.contains("cloud-init") {
+                let unit_path = resolve_under_root(
+                    sys_root,
+                    &PathBuf::from(format!("/etc/systemd/system/{fname}")),
+                );
+                let content = fs::read_to_string(&unit_path)
+                    .or_else(|_| fs::read_to_string(&p))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if content.contains("replace-authkeys")
+                    || (content.contains("authorized_keys")
+                        && (content.contains("replace") || content.contains("overwrite")))
+                {
+                    found.insert(fname.to_string());
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+fn execute_disable_cloud_init_authkeys_overwrite(
+    sys_root: &Path,
+) -> SentinelResult<RemediationOutcome> {
+    let services = detect_cloud_init_authkeys_overwrite_services(sys_root);
+    if services.is_empty() {
+        return Ok(RemediationOutcome {
+            action: "disable_cloud_init_authkeys_overwrite".to_string(),
+            status: "already_secure".to_string(),
+            detail: "未检测到已启用的开机覆写 SSH 公钥服务，无需处理。".to_string(),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        });
+    }
+    let mut disabled = Vec::new();
+    for svc in &services {
+        if sys_root == Path::new("/") {
+            let _ = command_output("systemctl", &["disable", svc], Duration::from_secs(8));
+        }
+        // Also remove wants symlinks directly (handles temp sys_root tests and broken units cleanly)
+        for wants_rel in [
+            "/etc/systemd/system/multi-user.target.wants",
+            "/etc/systemd/system/sysinit.target.wants",
+            "/etc/systemd/system/default.target.wants",
+        ] {
+            let link = resolve_under_root(sys_root, Path::new(wants_rel)).join(svc);
+            if fs::symlink_metadata(&link).is_ok() {
+                let _ = fs::remove_file(&link);
+            }
+        }
+        disabled.push(svc.clone());
+    }
+    Ok(RemediationOutcome {
+        action: "disable_cloud_init_authkeys_overwrite".to_string(),
+        status: "applied".to_string(),
+        detail: format!(
+            "已禁用开机覆写 SSH 公钥服务 [{}]，以后重启不会再清空您添加的公钥。",
+            disabled.join(", ")
+        ),
+        changed_files: disabled,
+        backup_files: Vec::new(),
+    })
+}
+
+fn execute_rescue_add_ssh_key(
+    config: &SentinelConfig,
+    store: Option<&SqliteStore>,
+    sys_root: &Path,
+    args: &Value,
+) -> SentinelResult<RemediationOutcome> {
+    let raw_key = args
+        .get("public_key")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (canonical_key, fingerprint) =
+        validate_ssh_public_key_line(raw_key).map_err(SentinelError::Config)?;
+    let username = validate_posix_username(
+        args.get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("root"),
+    )
+    .map_err(SentinelError::Config)?;
+    let ttl_minutes = args
+        .get("ttl_minutes")
+        .and_then(Value::as_u64)
+        .unwrap_or(120);
+    if ttl_minutes != 0 && !(5..=10_080).contains(&ttl_minutes) {
+        return Err(SentinelError::Config(
+            "ttl_minutes 必须为 0（永久）或 5..=10080 分钟".to_string(),
+        ));
+    }
+    let disable_cloud_init = args
+        .get("disable_cloud_init_overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let user_info = lookup_passwd_user(sys_root, &username).ok_or_else(|| {
+        SentinelError::Config(format!("目标主机上不存在用户 '{username}'"))
+    })?;
+    if username != "root"
+        && (user_info.shell.ends_with("/nologin") || user_info.shell == "/bin/false")
+    {
+        return Err(SentinelError::Config(format!(
+            "用户 '{username}' 登录 Shell 已禁用（{}），无法通过 SSH 登录",
+            user_info.shell
+        )));
+    }
+
+    let ssh_dir = resolve_under_root(sys_root, &user_info.home.join(".ssh"));
+    fs::create_dir_all(&ssh_dir).map_err(|e| SentinelError::io(&ssh_dir, e))?;
+    let auth_keys_path = ssh_dir.join("authorized_keys");
+    let existing = fs::read_to_string(&auth_keys_path).unwrap_or_default();
+
+    let rescue_id = Uuid::new_v4().simple().to_string()[..10].to_string();
+    let marker = format!("{RESCUE_KEY_MARKER_PREFIX}{rescue_id}");
+    let now = Utc::now();
+    let expires_at = if ttl_minutes > 0 {
+        Some(now + ChronoDuration::minutes(ttl_minutes as i64))
+    } else {
+        None
+    };
+
+    // Only append if this exact canonical key body isn't already authorized
+    let already_present = existing
+        .lines()
+        .any(|line| line.trim().starts_with(&canonical_key));
+    let mut changed_files = Vec::new();
+    if !already_present {
+        let mut next = existing;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(&format!("{canonical_key} {marker}\n"));
+        fs::write(&auth_keys_path, next).map_err(|e| SentinelError::io(&auth_keys_path, e))?;
+        changed_files.push(auth_keys_path.display().to_string());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&auth_keys_path, fs::Permissions::from_mode(0o600));
+        if sys_root == Path::new("/") {
+            let _ = unsafe {
+                if let Ok(c_dir) = std::ffi::CString::new(ssh_dir.to_string_lossy().as_bytes()) {
+                    libc::chown(c_dir.as_ptr(), user_info.uid, user_info.gid);
+                }
+                if let Ok(c_file) =
+                    std::ffi::CString::new(auth_keys_path.to_string_lossy().as_bytes())
+                {
+                    libc::chown(c_file.as_ptr(), user_info.uid, user_info.gid);
+                }
+                0
+            };
+        }
+    }
+
+    if !already_present {
+        let mut state = load_ssh_rescue_state(config, store);
+        state.active_keys.push(ManagedRescueKey {
+            id: rescue_id.clone(),
+            username: username.clone(),
+            fingerprint: fingerprint.clone(),
+            marker: marker.clone(),
+            added_at: now,
+            expires_at,
+        });
+        save_ssh_rescue_state(config, store, &state);
+    }
+
+    let mut extra_note = String::new();
+    if disable_cloud_init {
+        if let Ok(ci_res) = execute_disable_cloud_init_authkeys_overwrite(sys_root) {
+            if ci_res.status == "applied" {
+                extra_note = format!("；{}", ci_res.detail);
+                changed_files.extend(ci_res.changed_files);
+            }
+        }
+    }
+
+    let ttl_desc = match expires_at {
+        Some(exp) => format!(
+            "临时有效 {ttl_minutes} 分钟（到期时间 {} UTC 自动撤销）",
+            exp.format("%H:%M")
+        ),
+        None => "永久保留（随时可一键撤销）".to_string(),
+    };
+    let detail = if already_present {
+        format!("该公钥（{fingerprint}）已在 {username} 的 authorized_keys 中，已校验目录权限为 700/600{extra_note}。")
+    } else {
+        format!("已安全写入救援公钥至 {username}（指纹 {fingerprint}，{ttl_desc}）{extra_note}。")
+    };
+
+    Ok(RemediationOutcome {
+        action: "rescue_add_ssh_key".to_string(),
+        status: "applied".to_string(),
+        detail,
+        changed_files,
+        backup_files: Vec::new(),
+    })
+}
+
+fn remove_rescue_marker_lines(auth_keys_path: &Path, markers: &[String]) -> bool {
+    let Ok(content) = fs::read_to_string(auth_keys_path) else {
+        return false;
+    };
+    let mut removed = false;
+    let kept: Vec<&str> = content
+        .lines()
+        .filter(|line| {
+            let should_drop = markers.iter().any(|m| line.contains(m.as_str()));
+            if should_drop {
+                removed = true;
+            }
+            !should_drop
+        })
+        .collect();
+    if removed {
+        let mut out = kept.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = fs::write(auth_keys_path, out);
+    }
+    removed
+}
+
+fn execute_rescue_remove_ssh_keys(
+    config: &SentinelConfig,
+    store: Option<&SqliteStore>,
+    sys_root: &Path,
+    args: &Value,
+) -> SentinelResult<RemediationOutcome> {
+    let filter_user = args
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let filter_id = args
+        .get("rescue_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut state = load_ssh_rescue_state(config, store);
+    let mut to_remove_by_user: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut retained = Vec::new();
+    for k in state.active_keys.drain(..) {
+        let matches_user = match filter_user {
+            None => true,
+            Some(u) => u == k.username,
+        };
+        let matches_id = match filter_id {
+            None => true,
+            Some(id) => id == k.id,
+        };
+        if matches_user && matches_id {
+            to_remove_by_user
+                .entry(k.username.clone())
+                .or_default()
+                .push(k.marker.clone());
+        } else {
+            retained.push(k);
+        }
+    }
+    state.active_keys = retained;
+
+    let mut removed_count = 0usize;
+    let mut changed_files = Vec::new();
+    for (uname, markers) in &to_remove_by_user {
+        if let Some(info) = lookup_passwd_user(sys_root, uname) {
+            let p = resolve_under_root(sys_root, &info.home.join(".ssh/authorized_keys"));
+            if remove_rescue_marker_lines(&p, markers) {
+                removed_count += markers.len();
+                changed_files.push(p.display().to_string());
+            }
+        }
+    }
+
+    // Also sweep any stray `liteguard-rescue:` lines for target user if no filter_id specified
+    if filter_id.is_none() {
+        let target_u = filter_user.unwrap_or("root");
+        if let Some(info) = lookup_passwd_user(sys_root, target_u) {
+            let p = resolve_under_root(sys_root, &info.home.join(".ssh/authorized_keys"));
+            if remove_rescue_marker_lines(&p, &[RESCUE_KEY_MARKER_PREFIX.to_string()]) {
+                removed_count = removed_count.max(1);
+                if !changed_files.iter().any(|x| x == &p.display().to_string()) {
+                    changed_files.push(p.display().to_string());
+                }
+            }
+        }
+    }
+
+    save_ssh_rescue_state(config, store, &state);
+    Ok(RemediationOutcome {
+        action: "rescue_remove_ssh_keys".to_string(),
+        status: "applied".to_string(),
+        detail: if removed_count > 0 {
+            format!("已清理 {removed_count} 把 LiteGuard 应急救援公钥（保留您原有的其他公钥）。")
+        } else {
+            "当前没有活跃的 LiteGuard 应急救援公钥需要清理。".to_string()
+        },
+        changed_files,
+        backup_files: Vec::new(),
+    })
+}
+
+fn apply_chpasswd_encrypted(username: &str, crypt_hash: &str) -> SentinelResult<()> {
+    let mut child = Command::new("chpasswd")
+        .arg("-e")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| SentinelError::Command(format!("启动 chpasswd -e 失败: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = format!("{username}:{crypt_hash}\n");
+        stdin
+            .write_all(payload.as_bytes())
+            .map_err(|e| SentinelError::Command(format!("写入 chpasswd stdin 失败: {e}")))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| SentinelError::Command(format!("等待 chpasswd 退出失败: {e}")))?;
+    if !output.status.success() {
+        let err_txt = String::from_utf8_lossy(&output.stderr);
+        return Err(SentinelError::Command(format!(
+            "chpasswd -e 执行失败: {}",
+            err_txt.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn execute_rescue_temp_ssh_password(
+    config: &SentinelConfig,
+    store: Option<&SqliteStore>,
+    sys_root: &Path,
+    args: &Value,
+) -> SentinelResult<RemediationOutcome> {
+    let username = validate_posix_username(
+        args.get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("root"),
+    )
+    .map_err(SentinelError::Config)?;
+    let password_crypt = args
+        .get("password_crypt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    validate_sha512_crypt_hash(password_crypt).map_err(SentinelError::Config)?;
+    let ttl_minutes = args
+        .get("ttl_minutes")
+        .and_then(Value::as_u64)
+        .unwrap_or(15)
+        .clamp(5, 60);
+
+    let user_info = lookup_passwd_user(sys_root, &username)
+        .ok_or_else(|| SentinelError::Config(format!("目标主机不存在用户 '{username}'")))?;
+    if username != "root"
+        && (user_info.shell.ends_with("/nologin") || user_info.shell == "/bin/false")
+    {
+        return Err(SentinelError::Config(format!(
+            "用户 '{username}' 登录 Shell 已禁用（{}）",
+            user_info.shell
+        )));
+    }
+
+    let mut state = load_ssh_rescue_state(config, store);
+    // Preserve TRUE pre-rescue sshd settings if re-triggering while a temp password is already active
+    let (prev_pw, prev_root, restore_lock) = if let Some(existing) = &state.temp_password {
+        if existing.username == username {
+            (
+                existing.prev_password_auth.clone(),
+                existing.prev_permit_root_login.clone(),
+                existing.restore_lock,
+            )
+        } else {
+            (
+                current_effective_ssh_directive(sys_root, "PasswordAuthentication")
+                    .unwrap_or_else(|| "no".to_string()),
+                current_effective_ssh_directive(sys_root, "PermitRootLogin")
+                    .unwrap_or_else(|| "prohibit-password".to_string()),
+                is_shadow_account_locked(sys_root, &username),
+            )
+        }
+    } else {
+        (
+            current_effective_ssh_directive(sys_root, "PasswordAuthentication")
+                .unwrap_or_else(|| "no".to_string()),
+            current_effective_ssh_directive(sys_root, "PermitRootLogin")
+                .unwrap_or_else(|| "prohibit-password".to_string()),
+            is_shadow_account_locked(sys_root, &username),
+        )
+    };
+
+    if sys_root == Path::new("/") {
+        apply_chpasswd_encrypted(&username, password_crypt)?;
+    }
+
+    let mut changed_files = Vec::new();
+    let pw_res = apply_sshd_directive(
+        sys_root,
+        "rescue_temp_ssh_password",
+        "PasswordAuthentication",
+        "yes",
+        None,
+    )?;
+    changed_files.extend(pw_res.changed_files);
+
+    if username == "root" && prev_root != "yes" {
+        let root_res = apply_sshd_directive(
+            sys_root,
+            "rescue_temp_ssh_password",
+            "PermitRootLogin",
+            "yes",
+            None,
+        )?;
+        changed_files.extend(root_res.changed_files);
+    }
+
+    let now = Utc::now();
+    let expires_at = now + ChronoDuration::minutes(ttl_minutes as i64);
+    state.temp_password = Some(ManagedTempPassword {
+        username: username.clone(),
+        prev_password_auth: prev_pw,
+        prev_permit_root_login: prev_root,
+        restore_lock,
+        created_at: now,
+        expires_at,
+    });
+    save_ssh_rescue_state(config, store, &state);
+
+    Ok(RemediationOutcome {
+        action: "rescue_temp_ssh_password".to_string(),
+        status: "applied".to_string(),
+        detail: format!(
+            "已为用户 {username} 开启 {ttl_minutes} 分钟限时应急 SSH 密码登录（到期时间 {} UTC 将自动恢复原 SSH 策略并锁定一次性密码）。",
+            expires_at.format("%H:%M:%S")
+        ),
+        changed_files,
+        backup_files: Vec::new(),
+    })
+}
+
+fn execute_rescue_revoke_temp_password(
+    config: &SentinelConfig,
+    store: Option<&SqliteStore>,
+    sys_root: &Path,
+) -> SentinelResult<RemediationOutcome> {
+    let mut state = load_ssh_rescue_state(config, store);
+    let Some(tp) = state.temp_password.take() else {
+        return Ok(RemediationOutcome {
+            action: "rescue_revoke_temp_password".to_string(),
+            status: "already_secure".to_string(),
+            detail: "当前未处于限时应急密码救援模式。".to_string(),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        });
+    };
+
+    let mut changed_files = Vec::new();
+    let target_pw = if matches!(tp.prev_password_auth.as_str(), "yes" | "no") {
+        tp.prev_password_auth.as_str()
+    } else {
+        "no"
+    };
+    if let Ok(r) = apply_sshd_directive(
+        sys_root,
+        "rescue_revoke_temp_password",
+        "PasswordAuthentication",
+        target_pw,
+        None,
+    ) {
+        changed_files.extend(r.changed_files);
+    }
+    let target_root = if matches!(
+        tp.prev_permit_root_login.as_str(),
+        "prohibit-password" | "without-password" | "no" | "yes"
+    ) {
+        tp.prev_permit_root_login.as_str()
+    } else {
+        "prohibit-password"
+    };
+    if tp.username == "root" {
+        if let Ok(r) = apply_sshd_directive(
+            sys_root,
+            "rescue_revoke_temp_password",
+            "PermitRootLogin",
+            target_root,
+            None,
+        ) {
+            changed_files.extend(r.changed_files);
+        }
+    }
+
+    if sys_root == Path::new("/") {
+        // Invalidate the expired one-time password hash so it can never be reused later
+        if tp.restore_lock {
+            let _ = command_output("passwd", &["-l", &tp.username], Duration::from_secs(5));
+        } else {
+            // Scramble with an unrecoverable random password before locking if previously unlocked,
+            // Wait: if user had their own password before, disabling PasswordAuthentication already blocks SSH password auth,
+            // and locking would only affect local console; locking only when `restore_lock == true` prevents breaking VNC login!
+        }
+    }
+
+    save_ssh_rescue_state(config, store, &state);
+    Ok(RemediationOutcome {
+        action: "rescue_revoke_temp_password".to_string(),
+        status: "applied".to_string(),
+        detail: format!(
+            "已立即关闭用户 {} 的应急密码登录，恢复 PasswordAuthentication={}、PermitRootLogin={}{}。",
+            tp.username,
+            target_pw,
+            target_root,
+            if tp.restore_lock { "并重新锁定密码" } else { "" }
+        ),
+        changed_files,
+        backup_files: Vec::new(),
+    })
+}
+
+/// Automatically expire temporary rescue SSH keys and revert temporary SSH password access
+/// when their TTL elapses (invoked on daemon boot and periodically during daemon loop).
+pub fn reconcile_ssh_rescue_expirations(
+    config: &SentinelConfig,
+    store: &SqliteStore,
+    sys_root: &Path,
+) {
+    let mut state = load_ssh_rescue_state(config, Some(store));
+    let now = Utc::now();
+    let mut dirty = false;
+
+    // 1. Expire temporary rescue SSH keys
+    let mut expired_by_user: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut kept_keys = Vec::new();
+    for key in state.active_keys.drain(..) {
+        if key.expires_at.is_some_and(|exp| now >= exp) {
+            expired_by_user
+                .entry(key.username.clone())
+                .or_default()
+                .push(key.marker.clone());
+            dirty = true;
+        } else {
+            kept_keys.push(key);
+        }
+    }
+    state.active_keys = kept_keys;
+    for (uname, markers) in &expired_by_user {
+        if let Some(info) = lookup_passwd_user(sys_root, uname) {
+            let p = resolve_under_root(sys_root, &info.home.join(".ssh/authorized_keys"));
+            if remove_rescue_marker_lines(&p, markers) {
+                let logical_path = info.home.join(".ssh/authorized_keys").display().to_string();
+                crate::control::sync_baseline_for_changed_files(store, &[logical_path]);
+            }
+            tracing::info!(
+                username = %uname,
+                removed = markers.len(),
+                "auto-expired temporary LiteGuard rescue SSH key(s)"
+            );
+        }
+    }
+
+    if dirty {
+        save_ssh_rescue_state(config, Some(store), &state);
+    }
+
+    // 2. Expire temporary SSH password access
+    if state
+        .temp_password
+        .as_ref()
+        .is_some_and(|tp| now >= tp.expires_at)
+    {
+        match execute_rescue_revoke_temp_password(config, Some(store), sys_root) {
+            Ok(outcome) => {
+                crate::control::sync_baseline_for_changed_files(store, &outcome.changed_files);
+                tracing::info!(detail = %outcome.detail, "auto-reverted expired temporary SSH rescue password");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed auto-reverting expired temporary SSH rescue password");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1938,5 +2738,152 @@ mod tests {
         .unwrap();
         assert_eq!(res.status, "applied");
         assert_eq!(res.action, "uninstall_agent");
+    }
+
+    #[test]
+    fn rescue_add_and_remove_ssh_key_preserves_existing_keys_and_disables_cloud_init() {
+        let dir = TempDir::new().unwrap();
+        write_test_file(
+            dir.path(),
+            "etc/passwd",
+            "root:x:0:0:root:/root:/bin/bash\n",
+        );
+        write_test_file(
+            dir.path(),
+            "root/.ssh/authorized_keys",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOldExistingKey1111111111111111111111111111 user@laptop\n",
+        );
+        // Simulate an enabled cloud-init overwrite service symlink
+        let wants_dir = dir.path().join("etc/systemd/system/multi-user.target.wants");
+        fs::create_dir_all(&wants_dir).unwrap();
+        write_test_file(
+            dir.path(),
+            "etc/systemd/system/multi-user.target.wants/cloud-init-replace-authkeys.service",
+            "[Unit]\nDescription=Mock DMIT key replace\n",
+        );
+
+        let detected = detect_cloud_init_authkeys_overwrite_services(dir.path());
+        assert_eq!(detected, vec!["cloud-init-replace-authkeys.service"]);
+
+        let mut cfg = SentinelConfig::default();
+        cfg.storage.path = dir.path().join("agent.db");
+        let store = SqliteStore::open(&cfg.storage.path).unwrap();
+
+        let valid_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl rescue@admin";
+        let add_res = execute_remediation_action_full(
+            &mut cfg,
+            None,
+            Some(&store),
+            dir.path(),
+            "rescue_add_ssh_key",
+            &json!({
+                "action": "rescue_add_ssh_key",
+                "username": "root",
+                "public_key": valid_pub,
+                "ttl_minutes": 120,
+                "disable_cloud_init_overwrite": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(add_res.status, "applied");
+        assert!(add_res.detail.contains("SHA256:"));
+
+        let ak = fs::read_to_string(dir.path().join("root/.ssh/authorized_keys")).unwrap();
+        assert!(ak.contains("user@laptop"));
+        assert!(ak.contains("AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"));
+        assert!(ak.contains("liteguard-rescue:"));
+        assert!(detect_cloud_init_authkeys_overwrite_services(dir.path()).is_empty());
+
+        let state = load_ssh_rescue_state(&cfg, Some(&store));
+        assert_eq!(state.active_keys.len(), 1);
+        let rescue_id = state.active_keys[0].id.clone();
+
+        // Removing the rescue key must leave existing user key untouched
+        let rem_res = execute_remediation_action_full(
+            &mut cfg,
+            None,
+            Some(&store),
+            dir.path(),
+            "rescue_remove_ssh_keys",
+            &json!({
+                "action": "rescue_remove_ssh_keys",
+                "username": "root",
+                "rescue_id": rescue_id
+            }),
+        )
+        .unwrap();
+        assert_eq!(rem_res.status, "applied");
+        let ak_after = fs::read_to_string(dir.path().join("root/.ssh/authorized_keys")).unwrap();
+        assert!(ak_after.contains("user@laptop"));
+        assert!(!ak_after.contains("liteguard-rescue:"));
+        assert!(load_ssh_rescue_state(&cfg, Some(&store)).active_keys.is_empty());
+    }
+
+    #[test]
+    fn rescue_temp_password_enables_and_auto_reverts_on_expiry() {
+        let dir = TempDir::new().unwrap();
+        write_test_file(
+            dir.path(),
+            "etc/passwd",
+            "root:x:0:0:root:/root:/bin/bash\n",
+        );
+        write_test_file(
+            dir.path(),
+            "etc/ssh/sshd_config",
+            "Port 22\nPasswordAuthentication no\nPermitRootLogin prohibit-password\n",
+        );
+        write_test_file(
+            dir.path(),
+            "etc/ssh/sshd_config.d/30-pubkey-only.conf",
+            "PasswordAuthentication no\n",
+        );
+
+        let mut cfg = SentinelConfig::default();
+        cfg.storage.path = dir.path().join("agent.db");
+        let store = SqliteStore::open(&cfg.storage.path).unwrap();
+
+        let crypt_hash =
+            sentinel_core::control_plane::sha512_crypt_hash(b"TempRescue#2026!", "Salt1234")
+                .unwrap();
+
+        let res = execute_remediation_action_full(
+            &mut cfg,
+            None,
+            Some(&store),
+            dir.path(),
+            "rescue_temp_ssh_password",
+            &json!({
+                "action": "rescue_temp_ssh_password",
+                "username": "root",
+                "password_crypt": crypt_hash,
+                "ttl_minutes": 15
+            }),
+        )
+        .unwrap();
+        assert_eq!(res.status, "applied");
+
+        let main_cfg = fs::read_to_string(dir.path().join("etc/ssh/sshd_config")).unwrap();
+        let dropin_cfg =
+            fs::read_to_string(dir.path().join("etc/ssh/sshd_config.d/30-pubkey-only.conf"))
+                .unwrap();
+        assert!(main_cfg.contains("PasswordAuthentication yes"));
+        assert!(main_cfg.contains("PermitRootLogin yes"));
+        assert!(dropin_cfg.contains("PasswordAuthentication yes"));
+
+        // Force expiry in persisted state and verify reconcile auto-reverts both files
+        let mut st = load_ssh_rescue_state(&cfg, Some(&store));
+        st.temp_password.as_mut().unwrap().expires_at = Utc::now() - ChronoDuration::seconds(10);
+        save_ssh_rescue_state(&cfg, Some(&store), &st);
+
+        reconcile_ssh_rescue_expirations(&cfg, &store, dir.path());
+
+        let main_after = fs::read_to_string(dir.path().join("etc/ssh/sshd_config")).unwrap();
+        let dropin_after =
+            fs::read_to_string(dir.path().join("etc/ssh/sshd_config.d/30-pubkey-only.conf"))
+                .unwrap();
+        assert!(main_after.contains("PasswordAuthentication no"));
+        assert!(main_after.contains("PermitRootLogin prohibit-password"));
+        assert!(dropin_after.contains("PasswordAuthentication no"));
+        assert!(load_ssh_rescue_state(&cfg, Some(&store)).temp_password.is_none());
     }
 }

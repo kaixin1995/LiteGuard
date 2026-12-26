@@ -66,6 +66,11 @@ pub async fn run_daemon(
     let mut next_storage_maintenance =
         tokio::time::Instant::now() + Duration::from_secs(10 * 60);
 
+    // Immediately reconcile any expired temporary SSH rescue keys/passwords left over from before reboot
+    if let Ok(store) = SqliteStore::open(config.storage.path.clone()) {
+        crate::remediate::reconcile_ssh_rescue_expirations(&config, &store, Path::new("/"));
+    }
+
     // Spawn decoupled 30s lightweight keepalive heartbeat task so slow scans never cause false offline alerts.
     let shared_cfg = Arc::new(RwLock::new(config.clone()));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -128,6 +133,11 @@ pub async fn run_daemon(
         }
         match SqliteStore::open(config.storage.path.clone()) {
             Ok(store) => {
+                crate::remediate::reconcile_ssh_rescue_expirations(
+                    &config,
+                    &store,
+                    Path::new("/"),
+                );
                 let sync_res =
                     crate::control::sync_control_plane(&mut config, reload_path.as_deref(), &store)
                         .await;

@@ -396,6 +396,27 @@ export interface V2AgentRelease {
   file_present: boolean;
 }
 
+export interface V2SshRescueActiveKey {
+  id: string;
+  username: string;
+  fingerprint: string;
+  added_at: string;
+  expires_at?: string | null;
+}
+
+export interface V2SshRescueTempPassword {
+  username: string;
+  created_at: string;
+  expires_at: string;
+  prev_password_auth?: string;
+  prev_permit_root_login?: string;
+}
+
+export interface V2SshRescueStatus {
+  active_keys?: V2SshRescueActiveKey[];
+  temp_password?: V2SshRescueTempPassword | null;
+}
+
 export interface V2HostControlSsh {
   ports?: number[];
   password_auth_enabled?: boolean;
@@ -405,6 +426,8 @@ export interface V2HostControlSsh {
   authorized_key_count?: number;
   can_disable_password?: boolean;
   can_disable_root?: boolean;
+  cloud_init_overwrite_services?: string[];
+  rescue?: V2SshRescueStatus;
 }
 
 export interface V2HostControlFirewallPort {

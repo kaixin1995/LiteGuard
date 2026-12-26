@@ -43,7 +43,246 @@ pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
     "restore_quarantined_file",
     "terminate_process",
     "uninstall_agent",
+    "rescue_add_ssh_key",
+    "rescue_remove_ssh_keys",
+    "rescue_temp_ssh_password",
+    "rescue_revoke_temp_password",
+    "disable_cloud_init_authkeys_overwrite",
 ];
+
+/// Strictly validate a POSIX login username for SSH rescue (rejects spaces, path traversal, shell metachars).
+pub fn validate_posix_username(raw: &str) -> Result<String, String> {
+    let u = raw.trim();
+    if u.is_empty() || u.len() > 32 {
+        return Err("用户名长度需在 1..=32 字符之间".to_string());
+    }
+    let bytes = u.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0] == b'_') {
+        return Err("用户名必须以小写字母或下划线开头".to_string());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return Err("用户名仅允许小写字母、数字、下划线与连字符".to_string());
+    }
+    Ok(u.to_string())
+}
+
+/// Strictly validate a single-line OpenSSH public key WITHOUT any leading options (blocks `command=`, `from=`, newlines, etc.).
+/// Returns `(canonical_key_type_and_body, sha256_fingerprint)`.
+pub fn validate_ssh_public_key_line(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("SSH 公钥不能为空且长度不能超过 2048 字节".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\n' || c == '\r') {
+        return Err("SSH 公钥必须为单行，禁止包含换行符或控制字符".to_string());
+    }
+    let mut parts = trimmed.split_whitespace();
+    let algo = parts
+        .next()
+        .ok_or_else(|| "缺少 SSH 公钥算法标识（例如 ssh-ed25519）".to_string())?;
+    if !matches!(
+        algo,
+        "ssh-ed25519"
+            | "ssh-rsa"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+            | "sk-ssh-ed25519@openssh.com"
+            | "sk-ecdsa-sha2-nistp256@openssh.com"
+    ) {
+        return Err(format!(
+            "不支持或存在前置选项的 SSH 公钥格式 '{algo}'（仅允许纯公钥行，禁止 command= 等选项）"
+        ));
+    }
+    let key_b64 = parts
+        .next()
+        .ok_or_else(|| "SSH 公钥缺少 Base64 密钥主体".to_string())?;
+    if key_b64.len() < 40 || key_b64.len() > 1600 {
+        return Err("SSH 公钥 Base64 主体长度异常".to_string());
+    }
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(key_b64)
+        .map_err(|_| "SSH 公钥 Base64 解码失败，请确认复制了完整公钥".to_string())?;
+    if decoded.len() < 24 {
+        return Err("SSH 公钥二进制主体过短".to_string());
+    }
+    // Check OpenSSH wire format prefix length matches declared algo name
+    if decoded.len() >= 4 {
+        let algo_len = u32::from_be_bytes([decoded[0], decoded[1], decoded[2], decoded[3]]) as usize;
+        if decoded.len() < 4 + algo_len || &decoded[4..4 + algo_len] != algo.as_bytes() {
+            return Err("SSH 公钥内部算法头与声明的算法不匹配".to_string());
+        }
+    }
+    let digest = Sha256::digest(&decoded);
+    let fp = format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+    );
+    Ok((format!("{algo} {key_b64}"), fp))
+}
+
+/// Pure-Rust POSIX SHA-512 crypt (`$6$...`) per Ulrich Drepper's specification, compatible with Linux `chpasswd -e`.
+/// Plaintext passwords are NEVER stored in commands/logs; only this salted `$6$` hash is transmitted inside signed commands.
+pub fn sha512_crypt_hash(password: &[u8], salt_raw: &str) -> Result<String, String> {
+    use sha2::Sha512;
+    const B64_CRYPT: &[u8; 64] =
+        b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+    let salt_bytes: Vec<u8> = salt_raw
+        .bytes()
+        .take(16)
+        .filter(|b| B64_CRYPT.contains(b))
+        .collect();
+    if salt_bytes.is_empty() {
+        return Err("invalid sha512-crypt salt".to_string());
+    }
+    let salt_str = String::from_utf8(salt_bytes.clone()).map_err(|e| e.to_string())?;
+    let rounds: usize = 5000;
+
+    // 1-8: Digest B = SHA512(password + salt + password)
+    let mut b_ctx = Sha512::new();
+    b_ctx.update(password);
+    b_ctx.update(&salt_bytes);
+    b_ctx.update(password);
+    let digest_b = b_ctx.finalize();
+
+    // 1-12: Digest A
+    let mut a_ctx = Sha512::new();
+    a_ctx.update(password);
+    a_ctx.update(&salt_bytes);
+    let mut rem = password.len();
+    while rem >= 64 {
+        a_ctx.update(digest_b);
+        rem -= 64;
+    }
+    if rem > 0 {
+        a_ctx.update(&digest_b[..rem]);
+    }
+    let mut n = password.len();
+    while n > 0 {
+        if (n & 1) != 0 {
+            a_ctx.update(digest_b);
+        } else {
+            a_ctx.update(password);
+        }
+        n >>= 1;
+    }
+    let mut digest_c = a_ctx.finalize();
+
+    // 13-16: Digest DP -> sequence P
+    let mut dp_ctx = Sha512::new();
+    for _ in 0..password.len() {
+        dp_ctx.update(password);
+    }
+    let digest_dp = dp_ctx.finalize();
+    let mut seq_p = Vec::with_capacity(password.len());
+    let mut rem_p = password.len();
+    while rem_p >= 64 {
+        seq_p.extend_from_slice(&digest_dp);
+        rem_p -= 64;
+    }
+    if rem_p > 0 {
+        seq_p.extend_from_slice(&digest_dp[..rem_p]);
+    }
+
+    // 17-20: Digest DS -> sequence S
+    let mut ds_ctx = Sha512::new();
+    let s_iters = 16usize + usize::from(digest_c[0]);
+    for _ in 0..s_iters {
+        ds_ctx.update(&salt_bytes);
+    }
+    let digest_ds = ds_ctx.finalize();
+    let mut seq_s = Vec::with_capacity(salt_bytes.len());
+    let mut rem_s = salt_bytes.len();
+    while rem_s >= 64 {
+        seq_s.extend_from_slice(&digest_ds);
+        rem_s -= 64;
+    }
+    if rem_s > 0 {
+        seq_s.extend_from_slice(&digest_ds[..rem_s]);
+    }
+
+    // 21: 5000 stretching rounds
+    for i in 0..rounds {
+        let mut r_ctx = Sha512::new();
+        if (i & 1) != 0 {
+            r_ctx.update(&seq_p);
+        } else {
+            r_ctx.update(digest_c);
+        }
+        if i % 3 != 0 {
+            r_ctx.update(&seq_s);
+        }
+        if i % 7 != 0 {
+            r_ctx.update(&seq_p);
+        }
+        if (i & 1) != 0 {
+            r_ctx.update(digest_c);
+        } else {
+            r_ctx.update(&seq_p);
+        }
+        digest_c = r_ctx.finalize();
+    }
+
+    let mut encoded = String::with_capacity(86);
+    let mut push_group = |b2: u8, b1: u8, b0: u8, count: usize| {
+        let mut w = (u32::from(b2) << 16) | (u32::from(b1) << 8) | u32::from(b0);
+        for _ in 0..count {
+            encoded.push(B64_CRYPT[(w & 0x3f) as usize] as char);
+            w >>= 6;
+        }
+    };
+    let d = &digest_c;
+    push_group(d[0], d[21], d[42], 4);
+    push_group(d[22], d[43], d[1], 4);
+    push_group(d[44], d[2], d[23], 4);
+    push_group(d[3], d[24], d[45], 4);
+    push_group(d[25], d[46], d[4], 4);
+    push_group(d[47], d[5], d[26], 4);
+    push_group(d[6], d[27], d[48], 4);
+    push_group(d[28], d[49], d[7], 4);
+    push_group(d[50], d[8], d[29], 4);
+    push_group(d[9], d[30], d[51], 4);
+    push_group(d[31], d[52], d[10], 4);
+    push_group(d[53], d[11], d[32], 4);
+    push_group(d[12], d[33], d[54], 4);
+    push_group(d[34], d[55], d[13], 4);
+    push_group(d[56], d[14], d[35], 4);
+    push_group(d[15], d[36], d[57], 4);
+    push_group(d[37], d[58], d[16], 4);
+    push_group(d[59], d[17], d[38], 4);
+    push_group(d[18], d[39], d[60], 4);
+    push_group(d[40], d[61], d[19], 4);
+    push_group(d[62], d[20], d[41], 4);
+    push_group(0, 0, d[63], 2);
+
+    Ok(format!("$6${salt_str}${encoded}"))
+}
+
+pub fn validate_sha512_crypt_hash(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("$6$") || trimmed.len() < 95 || trimmed.len() > 140 {
+        return Err("password_crypt 必须是合法的 Linux $6$ SHA-512 哈希".to_string());
+    }
+    let parts: Vec<&str> = trimmed.split('$').collect();
+    if parts.len() != 4 || !parts[0].is_empty() || parts[1] != "6" {
+        return Err("password_crypt 格式不合法".to_string());
+    }
+    let valid_chars = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'/')
+    };
+    if !valid_chars(parts[2]) || parts[2].len() > 16 || parts[3].len() != 86 || !valid_chars(parts[3])
+    {
+        return Err("password_crypt 盐值或摘要字符不合法".to_string());
+    }
+    Ok(())
+}
 
 /// Anti-lockout critical process protection shared by Panel validation and Agent execution.
 /// Returns `Some(reason)` if terminating the process could brick the host or lock out SSH/Panel/Agent.
@@ -921,6 +1160,55 @@ pub fn validate_remote_command(
                     }
                 }
             }
+            if action == "rescue_add_ssh_key" {
+                let key = args
+                    .get("public_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                validate_ssh_public_key_line(key)?;
+                let user = args
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .unwrap_or("root");
+                validate_posix_username(user)?;
+                if let Some(ttl) = args.get("ttl_minutes").and_then(Value::as_u64) {
+                    if ttl != 0 && !(5..=10_080).contains(&ttl) {
+                        return Err(
+                            "rescue_add_ssh_key ttl_minutes 需为 0（永久）或 5..=10080 分钟"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if action == "rescue_remove_ssh_keys" {
+                if let Some(user) = args.get("username").and_then(Value::as_str) {
+                    if !user.trim().is_empty() {
+                        validate_posix_username(user)?;
+                    }
+                }
+            }
+            if action == "rescue_temp_ssh_password" {
+                let user = args
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .unwrap_or("root");
+                validate_posix_username(user)?;
+                let crypt_hash = args
+                    .get("password_crypt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                validate_sha512_crypt_hash(crypt_hash)?;
+                let ttl = args
+                    .get("ttl_minutes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15);
+                if !(5..=60).contains(&ttl) {
+                    return Err("rescue_temp_ssh_password ttl_minutes 必须在 5..=60 分钟内".to_string());
+                }
+            }
+            if action == "rescue_revoke_temp_password" || action == "disable_cloud_init_authkeys_overwrite" {
+                // No extra dangerous args accepted
+            }
             Ok(())
         }
         "upgrade_agent" => validate_upgrade_agent_args(args),
@@ -1575,5 +1863,33 @@ mod tests {
             3600
         )
         .is_err());
+    }
+
+    #[test]
+    fn sha512_crypt_matches_official_drepper_test_vector() {
+        let got = sha512_crypt_hash(b"Hello world!", "saltstring").expect("hash");
+        assert_eq!(
+            got,
+            "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+        );
+        assert!(validate_sha512_crypt_hash(&got).is_ok());
+        assert!(validate_sha512_crypt_hash("plaintext-not-a-hash").is_err());
+    }
+
+    #[test]
+    fn ssh_rescue_validators_reject_command_options_and_injection() {
+        let valid_ed = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINODWjZlCVougUDqPU0x/Y6qCCxKmzVD8ljPvYl6lmvQ ssh-vps";
+        let (canon, fp) = validate_ssh_public_key_line(valid_ed).expect("valid ed25519");
+        assert!(canon.starts_with("ssh-ed25519 "));
+        assert!(fp.starts_with("SHA256:"));
+
+        assert!(validate_ssh_public_key_line(
+            "command=\"/bin/sh\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINODWjZlCVougUDqPU0x/Y6qCCxKmzVD8ljPvYl6lmvQ evil"
+        )
+        .is_err());
+        assert!(validate_ssh_public_key_line(&format!("{valid_ed}\nssh-ed25519 AAAAC3")).is_err());
+        assert!(validate_posix_username("root").is_ok());
+        assert!(validate_posix_username("root;id").is_err());
+        assert!(validate_posix_username("../etc").is_err());
     }
 }
