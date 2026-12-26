@@ -1581,19 +1581,21 @@ fn harden_ssh_root_login(sys_root: &Path) -> SentinelResult<RemediationOutcome> 
 }
 
 fn current_effective_ssh_directive(sys_root: &Path, target_key: &str) -> Option<String> {
+    // OpenSSH uses FIRST-obtained-value-wins semantics: drop-ins under
+    // /etc/ssh/sshd_config.d/*.conf (included at top of sshd_config on Debian/Ubuntu)
+    // take precedence over later directives in /etc/ssh/sshd_config.
     let files = collect_sshd_config_files(sys_root);
-    let mut value = None;
     for path in files {
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
         for directive in parse_ssh_config_directives(&content) {
             if !directive.in_match_block && directive.key.eq_ignore_ascii_case(target_key) {
-                value = Some(directive.value.trim().to_ascii_lowercase());
+                return Some(directive.value.trim().to_ascii_lowercase());
             }
         }
     }
-    value
+    None
 }
 
 fn collect_sshd_config_files(sys_root: &Path) -> Vec<PathBuf> {
@@ -1831,6 +1833,10 @@ pub struct ManagedTempPassword {
     pub prev_password_auth: String,
     pub prev_permit_root_login: String,
     pub restore_lock: bool,
+    /// Original active shadow hash (if user had one before rescue). Stored ONLY in
+    /// root-only local Agent SQLite, NEVER exported to ssh-rescue-status.json or Panel.
+    #[serde(default)]
+    pub prev_shadow_hash: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
@@ -1953,33 +1959,46 @@ fn lookup_passwd_user(sys_root: &Path, username: &str) -> Option<PasswdUserInfo>
     None
 }
 
-fn is_shadow_account_locked(sys_root: &Path, username: &str) -> bool {
+/// Inspect `/etc/shadow` for `username`.
+/// Returns `(is_locked, prev_active_hash_if_any)`.
+fn read_shadow_password_state(sys_root: &Path, username: &str) -> (bool, Option<String>) {
     let shadow = resolve_under_root(sys_root, Path::new("/etc/shadow"));
     let Ok(content) = fs::read_to_string(&shadow) else {
-        return true;
+        return (true, None);
     };
     for line in content.lines() {
         let cols: Vec<&str> = line.split(':').collect();
         if cols.len() >= 2 && cols[0].trim() == username {
             let hash_field = cols[1].trim();
-            return hash_field.is_empty()
+            if hash_field.is_empty()
                 || hash_field.starts_with('!')
-                || hash_field.starts_with('*');
+                || hash_field.starts_with('*')
+            {
+                return (true, None);
+            }
+            if hash_field.starts_with('$') {
+                return (false, Some(hash_field.to_string()));
+            }
+            return (false, None);
         }
     }
-    true
+    (true, None)
 }
+
+const CLOUD_INIT_WANTS_DIRS: &[&str] = &[
+    "/etc/systemd/system/multi-user.target.wants",
+    "/etc/systemd/system/sysinit.target.wants",
+    "/etc/systemd/system/default.target.wants",
+    "/etc/systemd/system/cloud-init.target.wants",
+    "/etc/systemd/system/network-online.target.wants",
+];
 
 /// Detect enabled systemd units that overwrite `/root/.ssh/authorized_keys` on boot
 /// (such as DMIT's `cloud-init-replace-authkeys.service`).
 pub fn detect_cloud_init_authkeys_overwrite_services(sys_root: &Path) -> Vec<String> {
     let mut found = BTreeSet::new();
-    let wants_dirs = [
-        resolve_under_root(sys_root, Path::new("/etc/systemd/system/multi-user.target.wants")),
-        resolve_under_root(sys_root, Path::new("/etc/systemd/system/sysinit.target.wants")),
-        resolve_under_root(sys_root, Path::new("/etc/systemd/system/default.target.wants")),
-    ];
-    for wants in wants_dirs {
+    for wants_rel in CLOUD_INIT_WANTS_DIRS {
+        let wants = resolve_under_root(sys_root, Path::new(wants_rel));
         let Ok(entries) = fs::read_dir(&wants) else {
             continue;
         };
@@ -2037,11 +2056,7 @@ fn execute_disable_cloud_init_authkeys_overwrite(
             let _ = command_output("systemctl", &["disable", svc], Duration::from_secs(8));
         }
         // Also remove wants symlinks directly (handles temp sys_root tests and broken units cleanly)
-        for wants_rel in [
-            "/etc/systemd/system/multi-user.target.wants",
-            "/etc/systemd/system/sysinit.target.wants",
-            "/etc/systemd/system/default.target.wants",
-        ] {
+        for wants_rel in CLOUD_INIT_WANTS_DIRS {
             let link = resolve_under_root(sys_root, Path::new(wants_rel)).join(svc);
             if fs::symlink_metadata(&link).is_ok() {
                 let _ = fs::remove_file(&link);
@@ -2059,6 +2074,48 @@ fn execute_disable_cloud_init_authkeys_overwrite(
         changed_files: disabled,
         backup_files: Vec::new(),
     })
+}
+
+fn write_authorized_keys_atomic(
+    auth_keys_path: &Path,
+    content: &str,
+    user_info: Option<&PasswdUserInfo>,
+    sys_root: &Path,
+) -> SentinelResult<()> {
+    let tmp_name = format!(
+        ".authorized_keys.lg.tmp.{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let tmp_path = auth_keys_path
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+    fs::write(&tmp_path, content).map_err(|e| SentinelError::io(&tmp_path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        if sys_root == Path::new("/") {
+            if let Some(info) = user_info {
+                if let Ok(c_file) = std::ffi::CString::new(tmp_path.to_string_lossy().as_bytes()) {
+                    unsafe {
+                        libc::chown(c_file.as_ptr(), info.uid, info.gid);
+                    }
+                }
+            }
+        }
+    }
+    let _ = (user_info, sys_root);
+    if let Err(err) = fs::rename(&tmp_path, auth_keys_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SentinelError::io(auth_keys_path, err));
+    }
+    Ok(())
+}
+
+fn format_cst_time(dt: DateTime<Utc>) -> String {
+    let cst = dt + ChronoDuration::hours(8);
+    format!("{} (UTC+8)", cst.format("%m-%d %H:%M"))
 }
 
 fn execute_rescue_add_ssh_key(
@@ -2119,10 +2176,14 @@ fn execute_rescue_add_ssh_key(
         None
     };
 
-    // Only append if this exact canonical key body isn't already authorized
-    let already_present = existing
-        .lines()
-        .any(|line| line.trim().starts_with(&canonical_key));
+    // Only append if this exact canonical key (algo + base64 body) isn't already authorized
+    let mut canonical_parts = canonical_key.split_whitespace();
+    let canon_algo = canonical_parts.next().unwrap_or("");
+    let canon_b64 = canonical_parts.next().unwrap_or("");
+    let already_present = existing.lines().any(|line| {
+        let mut p = line.split_whitespace();
+        p.next() == Some(canon_algo) && p.next() == Some(canon_b64)
+    });
     let mut changed_files = Vec::new();
     if !already_present {
         let mut next = existing;
@@ -2130,7 +2191,7 @@ fn execute_rescue_add_ssh_key(
             next.push('\n');
         }
         next.push_str(&format!("{canonical_key} {marker}\n"));
-        fs::write(&auth_keys_path, next).map_err(|e| SentinelError::io(&auth_keys_path, e))?;
+        write_authorized_keys_atomic(&auth_keys_path, &next, Some(&user_info), sys_root)?;
         changed_files.push(auth_keys_path.display().to_string());
     }
 
@@ -2171,16 +2232,24 @@ fn execute_rescue_add_ssh_key(
     if disable_cloud_init {
         if let Ok(ci_res) = execute_disable_cloud_init_authkeys_overwrite(sys_root) {
             if ci_res.status == "applied" {
-                extra_note = format!("；{}", ci_res.detail);
+                extra_note.push_str(&format!("；{}", ci_res.detail));
                 changed_files.extend(ci_res.changed_files);
             }
         }
     }
+    if username == "root"
+        && current_effective_ssh_directive(sys_root, "PermitRootLogin").as_deref() == Some("no")
+    {
+        extra_note.push_str("；注意：当前 PermitRootLogin 为 no，请在上方点击「Root 仅密钥」后再使用 root 登录");
+    }
+    if current_effective_ssh_directive(sys_root, "PubkeyAuthentication").as_deref() == Some("no") {
+        extra_note.push_str("；注意：当前 sshd 已禁用 PubkeyAuthentication，需先恢复公钥认证");
+    }
 
     let ttl_desc = match expires_at {
         Some(exp) => format!(
-            "临时有效 {ttl_minutes} 分钟（到期时间 {} UTC 自动撤销）",
-            exp.format("%H:%M")
+            "临时有效 {ttl_minutes} 分钟（到期 {} 自动撤销）",
+            format_cst_time(exp)
         ),
         None => "永久保留（随时可一键撤销）".to_string(),
     };
@@ -2199,7 +2268,12 @@ fn execute_rescue_add_ssh_key(
     })
 }
 
-fn remove_rescue_marker_lines(auth_keys_path: &Path, markers: &[String]) -> bool {
+fn remove_rescue_marker_lines(
+    auth_keys_path: &Path,
+    markers: &[String],
+    user_info: Option<&PasswdUserInfo>,
+    sys_root: &Path,
+) -> bool {
     let Ok(content) = fs::read_to_string(auth_keys_path) else {
         return false;
     };
@@ -2219,7 +2293,7 @@ fn remove_rescue_marker_lines(auth_keys_path: &Path, markers: &[String]) -> bool
         if !out.is_empty() {
             out.push('\n');
         }
-        let _ = fs::write(auth_keys_path, out);
+        let _ = write_authorized_keys_atomic(auth_keys_path, &out, user_info, sys_root);
     }
     removed
 }
@@ -2269,7 +2343,7 @@ fn execute_rescue_remove_ssh_keys(
     for (uname, markers) in &to_remove_by_user {
         if let Some(info) = lookup_passwd_user(sys_root, uname) {
             let p = resolve_under_root(sys_root, &info.home.join(".ssh/authorized_keys"));
-            if remove_rescue_marker_lines(&p, markers) {
+            if remove_rescue_marker_lines(&p, markers, Some(&info), sys_root) {
                 removed_count += markers.len();
                 changed_files.push(p.display().to_string());
             }
@@ -2281,7 +2355,12 @@ fn execute_rescue_remove_ssh_keys(
         let target_u = filter_user.unwrap_or("root");
         if let Some(info) = lookup_passwd_user(sys_root, target_u) {
             let p = resolve_under_root(sys_root, &info.home.join(".ssh/authorized_keys"));
-            if remove_rescue_marker_lines(&p, &[RESCUE_KEY_MARKER_PREFIX.to_string()]) {
+            if remove_rescue_marker_lines(
+                &p,
+                &[RESCUE_KEY_MARKER_PREFIX.to_string()],
+                Some(&info),
+                sys_root,
+            ) {
                 removed_count = removed_count.max(1);
                 if !changed_files.iter().any(|x| x == &p.display().to_string()) {
                     changed_files.push(p.display().to_string());
@@ -2331,6 +2410,23 @@ fn apply_chpasswd_encrypted(username: &str, crypt_hash: &str) -> SentinelResult<
     Ok(())
 }
 
+fn restore_user_shadow_after_rescue(tp: &ManagedTempPassword, sys_root: &Path) -> &'static str {
+    if sys_root != Path::new("/") {
+        return if tp.prev_shadow_hash.is_some() {
+            "并恢复原密码哈希"
+        } else {
+            "并重新锁定密码"
+        };
+    }
+    if let Some(orig_hash) = tp.prev_shadow_hash.as_deref().filter(|s| s.starts_with('$')) {
+        if apply_chpasswd_encrypted(&tp.username, orig_hash).is_ok() {
+            return "并恢复原账号密码（一次性密码已立即作废）";
+        }
+    }
+    let _ = command_output("passwd", &["-l", &tp.username], Duration::from_secs(5));
+    "并锁定一次性密码"
+}
+
 fn execute_rescue_temp_ssh_password(
     config: &SentinelConfig,
     store: Option<&SqliteStore>,
@@ -2367,32 +2463,38 @@ fn execute_rescue_temp_ssh_password(
     }
 
     let mut state = load_ssh_rescue_state(config, store);
-    // Preserve TRUE pre-rescue sshd settings if re-triggering while a temp password is already active
-    let (prev_pw, prev_root, restore_lock) = if let Some(existing) = &state.temp_password {
-        if existing.username == username {
-            (
-                existing.prev_password_auth.clone(),
-                existing.prev_permit_root_login.clone(),
-                existing.restore_lock,
-            )
+    // Preserve TRUE pre-rescue sshd settings if re-triggering while a temp password is already active.
+    // If switching to a DIFFERENT user, immediately invalidate/restore the previous user's shadow entry first!
+    let (prev_pw, prev_root, restore_lock, prev_shadow_hash) =
+        if let Some(existing) = state.temp_password.take() {
+            if existing.username == username {
+                (
+                    existing.prev_password_auth,
+                    existing.prev_permit_root_login,
+                    existing.restore_lock,
+                    existing.prev_shadow_hash,
+                )
+            } else {
+                let _ = restore_user_shadow_after_rescue(&existing, sys_root);
+                let (locked, shadow_hash) = read_shadow_password_state(sys_root, &username);
+                (
+                    existing.prev_password_auth,
+                    existing.prev_permit_root_login,
+                    locked,
+                    shadow_hash,
+                )
+            }
         } else {
+            let (locked, shadow_hash) = read_shadow_password_state(sys_root, &username);
             (
                 current_effective_ssh_directive(sys_root, "PasswordAuthentication")
                     .unwrap_or_else(|| "no".to_string()),
                 current_effective_ssh_directive(sys_root, "PermitRootLogin")
                     .unwrap_or_else(|| "prohibit-password".to_string()),
-                is_shadow_account_locked(sys_root, &username),
+                locked,
+                shadow_hash,
             )
-        }
-    } else {
-        (
-            current_effective_ssh_directive(sys_root, "PasswordAuthentication")
-                .unwrap_or_else(|| "no".to_string()),
-            current_effective_ssh_directive(sys_root, "PermitRootLogin")
-                .unwrap_or_else(|| "prohibit-password".to_string()),
-            is_shadow_account_locked(sys_root, &username),
-        )
-    };
+        };
 
     if sys_root == Path::new("/") {
         apply_chpasswd_encrypted(&username, password_crypt)?;
@@ -2426,6 +2528,7 @@ fn execute_rescue_temp_ssh_password(
         prev_password_auth: prev_pw,
         prev_permit_root_login: prev_root,
         restore_lock,
+        prev_shadow_hash,
         created_at: now,
         expires_at,
     });
@@ -2435,8 +2538,8 @@ fn execute_rescue_temp_ssh_password(
         action: "rescue_temp_ssh_password".to_string(),
         status: "applied".to_string(),
         detail: format!(
-            "已为用户 {username} 开启 {ttl_minutes} 分钟限时应急 SSH 密码登录（到期时间 {} UTC 将自动恢复原 SSH 策略并锁定一次性密码）。",
-            expires_at.format("%H:%M:%S")
+            "已为用户 {username} 开启 {ttl_minutes} 分钟限时应急 SSH 密码登录（到期 {} 自动恢复原 SSH 策略并作废一次性密码）。",
+            format_cst_time(expires_at)
         ),
         changed_files,
         backup_files: Vec::new(),
@@ -2494,16 +2597,7 @@ fn execute_rescue_revoke_temp_password(
         }
     }
 
-    if sys_root == Path::new("/") {
-        // Invalidate the expired one-time password hash so it can never be reused later
-        if tp.restore_lock {
-            let _ = command_output("passwd", &["-l", &tp.username], Duration::from_secs(5));
-        } else {
-            // Scramble with an unrecoverable random password before locking if previously unlocked,
-            // Wait: if user had their own password before, disabling PasswordAuthentication already blocks SSH password auth,
-            // and locking would only affect local console; locking only when `restore_lock == true` prevents breaking VNC login!
-        }
-    }
+    let shadow_note = restore_user_shadow_after_rescue(&tp, sys_root);
 
     save_ssh_rescue_state(config, store, &state);
     Ok(RemediationOutcome {
@@ -2511,10 +2605,7 @@ fn execute_rescue_revoke_temp_password(
         status: "applied".to_string(),
         detail: format!(
             "已立即关闭用户 {} 的应急密码登录，恢复 PasswordAuthentication={}、PermitRootLogin={}{}。",
-            tp.username,
-            target_pw,
-            target_root,
-            if tp.restore_lock { "并重新锁定密码" } else { "" }
+            tp.username, target_pw, target_root, shadow_note
         ),
         changed_files,
         backup_files: Vec::new(),
@@ -2550,7 +2641,7 @@ pub fn reconcile_ssh_rescue_expirations(
     for (uname, markers) in &expired_by_user {
         if let Some(info) = lookup_passwd_user(sys_root, uname) {
             let p = resolve_under_root(sys_root, &info.home.join(".ssh/authorized_keys"));
-            if remove_rescue_marker_lines(&p, markers) {
+            if remove_rescue_marker_lines(&p, markers, Some(&info), sys_root) {
                 let logical_path = info.home.join(".ssh/authorized_keys").display().to_string();
                 crate::control::sync_baseline_for_changed_files(store, &[logical_path]);
             }
@@ -2885,5 +2976,42 @@ mod tests {
         assert!(main_after.contains("PermitRootLogin prohibit-password"));
         assert!(dropin_after.contains("PasswordAuthentication no"));
         assert!(load_ssh_rescue_state(&cfg, Some(&store)).temp_password.is_none());
+    }
+
+    #[test]
+    fn ssh_directive_follows_openssh_first_wins_and_shadow_hash_capture_works() {
+        let dir = TempDir::new().unwrap();
+        write_test_file(
+            dir.path(),
+            "etc/ssh/sshd_config.d/30-pubkey-only.conf",
+            "PasswordAuthentication no\nPermitRootLogin prohibit-password\n",
+        );
+        write_test_file(
+            dir.path(),
+            "etc/ssh/sshd_config",
+            "PasswordAuthentication yes\nPermitRootLogin yes\n",
+        );
+        assert_eq!(
+            current_effective_ssh_directive(dir.path(), "PasswordAuthentication").as_deref(),
+            Some("no")
+        );
+        assert_eq!(
+            current_effective_ssh_directive(dir.path(), "PermitRootLogin").as_deref(),
+            Some("prohibit-password")
+        );
+
+        write_test_file(
+            dir.path(),
+            "etc/shadow",
+            "root:$6$origsalt$orighash123:20000:0:99999:7:::\nlocked:!*:20000:0:99999:7:::\n",
+        );
+        assert_eq!(
+            read_shadow_password_state(dir.path(), "root"),
+            (false, Some("$6$origsalt$orighash123".to_string()))
+        );
+        assert_eq!(
+            read_shadow_password_state(dir.path(), "locked"),
+            (true, None)
+        );
     }
 }

@@ -7193,3 +7193,305 @@ async fn at_v0101_liveness_policy_keepalive_and_anti_flap_e2e() {
         "multi-day dead host must remain offline even during boot grace window"
     );
 }
+
+#[tokio::test]
+async fn at_v0121_ssh_rescue_rbac_reauth_redaction_ai_veto_and_sealed_423_e2e() {
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let app = build_router(
+        state.clone(),
+        Path::new(crate::DEFAULT_WEB_DIR),
+        64 * 1024,
+        1024 * 1024,
+    );
+
+    // 1. Initialize admin & enable TOTP + create operator with can_block=true
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let (st, init_headers, init_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "admin",
+            "password": "StrongPassword!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = extract_session_cookie(&init_headers);
+    let admin_csrf = init_body["csrf_token"].as_str().unwrap().to_string();
+
+    // Enroll a test node with remote_control_enabled = 1
+    let (st, _, enroll_tok) = send_req(
+        &app,
+        "POST",
+        "/api/v2/enrollments",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({ "label": "rescue-test-node" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, enrolled) = send_req(
+        &app,
+        "POST",
+        "/api/v2/agent/enroll",
+        None,
+        None,
+        Some(json!({
+            "enrollment_token": enroll_tok["enrollment_token"].as_str().unwrap(),
+            "hostname": "rescue-vps",
+            "display_name": "rescue-vps",
+            "agent_version": "0.12.1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let nid = enrolled["node_id"].as_str().unwrap().to_string();
+    let kid = enrolled["key_id"].as_str().unwrap().to_string();
+    let secret = enrolled["node_secret"].as_str().unwrap().to_string();
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        conn.execute(
+            "UPDATE node_meta SET remote_control_enabled = 1 WHERE node_id = ?1",
+            rusqlite::params![nid],
+        )
+        .unwrap();
+    }
+
+    // Create operator with can_block = true; operator MUST still be blocked from SSH rescue
+    let (st, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/v2/users",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({
+            "username": "op-block",
+            "password": "OperatorPassword!2026",
+            "role": "operator",
+            "can_block": true,
+            "all_nodes": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, op_headers, op_login) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/login",
+        None,
+        None,
+        Some(json!({ "username": "op-block", "password": "OperatorPassword!2026" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let op_cookie = extract_session_cookie(&op_headers);
+    let op_csrf = op_login["csrf_token"].as_str().unwrap().to_string();
+
+    let valid_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl rescue@test";
+    let (st, _, body) = send_req(
+        &app,
+        "POST",
+        &format!("/api/v2/nodes/{nid}/ssh-rescue/add-key"),
+        Some(&op_cookie),
+        Some(&op_csrf),
+        Some(json!({ "public_key": valid_pub, "username": "root", "ttl_minutes": 120 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], json!("admin_required"));
+
+    // 2. AI execute-action MUST hard-veto any rescue_* action even for Admin
+    let (st, _, veto_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/ai/execute-action",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({
+            "analysis_id": "test-analysis",
+            "node_id": nid,
+            "command_type": "remediate_risk",
+            "args": { "action": "rescue_add_ssh_key", "public_key": valid_pub }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(veto_body["code"], json!("ai_action_vetoed"));
+
+    // 3. Admin without TOTP / recent reauth MUST be rejected with totp_required or reauth_required
+    let (st, _, gate_body) = send_req(
+        &app,
+        "POST",
+        &format!("/api/v2/nodes/{nid}/ssh-rescue/add-key"),
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({ "public_key": valid_pub, "username": "root", "ttl_minutes": 120 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(gate_body["code"], json!("totp_required"));
+
+    // Enable TOTP via real API flow (which rotates session & stamps reauthenticated_at)
+    let (st, _, setup) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/totp/setup",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({ "current_password": "StrongPassword!2026" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let totp_secret_bytes = data_encoding::BASE32_NOPAD
+        .decode(setup["secret_base32"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let totp_code =
+        totp_code_at_step(&totp_secret_bytes, Utc::now().timestamp().div_euclid(30)).unwrap();
+    let (st, enable_headers, enable_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/totp/enable",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({ "code": totp_code })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = extract_session_cookie(&enable_headers);
+    let admin_csrf = enable_body["csrf_token"].as_str().unwrap().to_string();
+
+    // Reject malicious SSH public key containing command= option
+    let (st, _, bad_key) = send_req(
+        &app,
+        "POST",
+        &format!("/api/v2/nodes/{nid}/ssh-rescue/add-key"),
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({
+            "public_key": format!("command=\"/bin/sh\" {valid_pub}"),
+            "username": "root"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_key["code"], json!("invalid_public_key"));
+
+    // 4. Trigger temp password rescue -> returns Cache-Control: no-store + 20-char plaintext ONCE,
+    // while commands list & audit_log MUST redact password_crypt and NEVER store plaintext!
+    let temp_pw_uri = format!("/api/v2/nodes/{nid}/ssh-rescue/temp-password");
+    // Spawn a tiny background task that immediately cancels/acknowledges via DB isn't needed;
+    // wait_for_signed_command_receipt waits up to 12s unless command finishes — let's simulate fast Agent ack!
+    let state_ack = state.clone();
+    let nid_ack = nid.clone();
+    tokio::spawn(async move {
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let cmd_id_opt: Option<String> = state_ack
+                .repo
+                .connection
+                .lock()
+                .ok()
+                .and_then(|c| {
+                    c.query_row(
+                        "SELECT id FROM commands WHERE node_id = ?1 AND state = 'queued' ORDER BY created_at DESC LIMIT 1",
+                        rusqlite::params![nid_ack],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                });
+            if let Some(cid) = cmd_id_opt {
+                if let Ok(c) = state_ack.repo.connection.lock() {
+                    let now_s = Utc::now().to_rfc3339();
+                    let _ = c.execute(
+                        "UPDATE commands SET state = 'succeeded', updated_at = ?1 WHERE id = ?2",
+                        rusqlite::params![now_s, cid],
+                    );
+                    let _ = c.execute(
+                        "INSERT OR REPLACE INTO command_results (command_id, attempt, state, detail, actual_firewall_state, reported_at)
+                         VALUES (?1, 1, 'succeeded', 'mock agent applied rescue password', 'remediated:rescue_temp_ssh_password:applied', ?2)",
+                        rusqlite::params![cid, now_s],
+                    );
+                }
+                break;
+            }
+        }
+    });
+
+    let (st, pw_headers, pw_body) = send_req(
+        &app,
+        "POST",
+        &temp_pw_uri,
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({ "username": "root", "ttl_minutes": 15 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pw_body["ok"], json!(true));
+    let otp = pw_body["one_time_password"].as_str().unwrap().to_string();
+    assert_eq!(otp.len(), 20);
+    let cache_ctrl = pw_headers
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cache_ctrl.contains("no-store"));
+
+    // Verify GET /api/v2/commands redacts password_crypt AND never leaks plaintext
+    let (st, _, cmds_body) =
+        send_req(&app, "GET", "/api/v2/commands", Some(&admin_cookie), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cmds_str = cmds_body.to_string();
+    assert!(!cmds_str.contains(&otp));
+    assert!(cmds_str.contains("[REDACTED_SHA512_CRYPT]"));
+
+    // Verify audit_log also redacts password_crypt and never leaks plaintext
+    let (st, _, audit_body) =
+        send_req(&app, "GET", "/api/v2/audit", Some(&admin_cookie), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let audit_str = audit_body.to_string();
+    assert!(!audit_str.contains(&otp));
+    assert!(!audit_str.contains("$6$"));
+
+    // 5. Verify sealed vault returns 423 Locked (not 500) on signed Agent heartbeat
+    state
+        .master_key
+        .seal_and_zeroize("test sealed vault".to_string());
+    let hb_body = br#"{"keepalive":true}"#.to_vec();
+    let ts_hb = Utc::now().timestamp();
+    let nonce_hb = "nonce-sealed-423-check";
+    let hash_hb = sentinel_core::panel_auth::panel_body_sha256_hex(&hb_body);
+    let sig_hb = sentinel_core::panel_auth::panel_v2_signature_hex(
+        &secret,
+        "POST",
+        "/api/v2/agent/heartbeat",
+        ts_hb,
+        nonce_hb,
+        &hash_hb,
+        &nid,
+    );
+    let sealed_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/agent/heartbeat")
+                .header("content-type", "application/json")
+                .header("x-liteguard-node-id", &nid)
+                .header("x-liteguard-key-id", &kid)
+                .header("x-liteguard-timestamp", ts_hb.to_string())
+                .header("x-liteguard-nonce", nonce_hb)
+                .header("x-liteguard-body-sha256", &hash_hb)
+                .header("x-liteguard-signature", &sig_hb)
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45681))))
+                .body(Body::from(hb_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sealed_resp.status(), StatusCode::LOCKED);
+}

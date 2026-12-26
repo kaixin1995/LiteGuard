@@ -116,6 +116,15 @@ export function SshFirewallControlPanel({
     if (selectedNodeId) setActiveNodeId(selectedNodeId);
   }, [selectedNodeId]);
 
+  // Clear any pending high-risk approval modal when switching target servers
+  // so an approval can never accidentally execute against the previous host.
+  useEffect(() => {
+    setPendingAction(null);
+    setZgChallenge(null);
+    setError("");
+    setNotice("");
+  }, [activeNodeId]);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError("");

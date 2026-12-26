@@ -1420,6 +1420,27 @@ pub(super) async fn command_cancel(
                 params![now, id, nid],
             )
             .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        if changed > 0 {
+            if let Ok(Some(raw_args)) = conn
+                .query_row(
+                    "SELECT args_json FROM commands WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                if raw_args.contains("password_crypt") {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&raw_args) {
+                        let scrubbed =
+                            canonical_json_string(&redact_sensitive_command_args(&parsed));
+                        let _ = conn.execute(
+                            "UPDATE commands SET args_json = ?1 WHERE id = ?2",
+                            params![scrubbed, id],
+                        );
+                    }
+                }
+            }
+        }
         (nid, changed)
     };
     if affected == 0 {
@@ -1495,6 +1516,28 @@ pub(super) async fn agent_commands_poll(
              WHERE node_id = ?2 AND state IN ('queued', 'delivered') AND expires_at < ?1",
             params![now_str, node_id],
         );
+        // Scrub any password_crypt hashes from newly expired commands
+        let expired_secret_rows: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT id, args_json FROM commands
+                 WHERE node_id = ?1 AND state = 'expired' AND args_json LIKE '%password_crypt%' AND args_json NOT LIKE '%REDACTED_SHA512_CRYPT%'",
+            )
+            .and_then(|mut s| {
+                let iter = s.query_map(params![node_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                Ok(iter.flatten().collect())
+            })
+            .unwrap_or_default();
+        for (exp_id, raw_args) in expired_secret_rows {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw_args) {
+                let scrubbed = canonical_json_string(&redact_sensitive_command_args(&parsed));
+                let _ = tx.execute(
+                    "UPDATE commands SET args_json = ?1 WHERE id = ?2",
+                    params![scrubbed, exp_id],
+                );
+            }
+        }
         let remote_enabled: i64 = tx
             .query_row(
                 "SELECT COALESCE(remote_control_enabled, 0) FROM node_meta WHERE node_id = ?1",

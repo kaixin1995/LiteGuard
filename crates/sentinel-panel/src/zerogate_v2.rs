@@ -1937,7 +1937,17 @@ pub(super) async fn zerogate_kms_unseal(
                 }),
             ))
         }
-        Ok(UnsealOutcome::PendingApproval(challenge)) => {
+        Ok(UnsealOutcome::PendingApproval(mut challenge)) => {
+            if let Some(prev) = state.zerogate.pending_unseal() {
+                if prev.ticket_id == challenge.ticket_id {
+                    if challenge.challenge_code.trim().is_empty() {
+                        challenge.challenge_code = prev.challenge_code;
+                    }
+                    if challenge.approve_page_url.trim().is_empty() {
+                        challenge.approve_page_url = prev.approve_page_url;
+                    }
+                }
+            }
             state.zerogate.set_pending_unseal(Some(challenge.clone()));
             Ok(json_with_request_id(
                 &request_id,

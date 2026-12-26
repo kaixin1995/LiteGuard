@@ -263,6 +263,14 @@ pub(crate) async fn verify_v2_agent_request(
     body: &[u8],
     request_id: &str,
 ) -> Result<(String, String), V2ApiError> {
+    if state.master_key.is_sealed() {
+        return Err(V2ApiError::new(
+            StatusCode::LOCKED,
+            "kms_sealed",
+            "面板主密钥当前处于封印等待解封状态，解封后自动恢复节点心跳与指令同步",
+            request_id,
+        ));
+    }
     let node_id = header_str(headers, "x-liteguard-node-id", request_id)?;
     let key_id = header_str(headers, "x-liteguard-key-id", request_id)?;
     let ts_raw = header_str(headers, "x-liteguard-timestamp", request_id)?;
