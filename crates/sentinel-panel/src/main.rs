@@ -40,6 +40,7 @@ mod http_security;
 mod ingest;
 mod intel_v2;
 mod knowledge_v2;
+mod liveness_v2;
 mod notify_v2;
 mod panel_contract;
 mod policy_v2;
@@ -240,6 +241,8 @@ struct AppState {
     stream_tickets: Arc<Mutex<BTreeMap<String, StreamTicket>>>,
     summary_cache: Arc<Mutex<BTreeMap<String, CachedSummary>>>,
     csp_header: HeaderValue,
+    started_at: DateTime<Utc>,
+    liveness_policy: Arc<std::sync::RwLock<liveness_v2::NodeLivenessPolicy>>,
     master_key: Arc<MasterKeyVault>,
     zerogate: Arc<zerogate_v2::ZeroGateRuntime>,
     password_hasher: PasswordHasher,
@@ -932,6 +935,14 @@ async fn async_main() -> Result<()> {
     let themes = parse_panel_themes(&args.themes);
     let default_timezone = timezone::normalize_timezone(&args.timezone)
         .map_err(|msg| anyhow!("invalid PANEL_TIMEZONE / --timezone: {msg}"))?;
+    let liveness_policy = {
+        let conn = repo
+            .connection
+            .lock()
+            .map_err(|_| anyhow!("failed locking sqlite connection during boot"))?;
+        let _ = liveness_v2::ensure_liveness_table(&conn);
+        liveness_v2::load_liveness_policy(&conn)
+    };
     let state = AppState {
         repo: Arc::new(repo),
         secrets: Arc::new(secrets),
@@ -954,6 +965,8 @@ async fn async_main() -> Result<()> {
         stream_tickets: Arc::new(Mutex::new(BTreeMap::new())),
         summary_cache: Arc::new(Mutex::new(BTreeMap::new())),
         csp_header,
+        started_at: Utc::now(),
+        liveness_policy: Arc::new(std::sync::RwLock::new(liveness_policy)),
         master_key: Arc::new(master_key),
         zerogate,
         password_hasher: PasswordHasher::new(),
@@ -968,6 +981,7 @@ async fn async_main() -> Result<()> {
     ai_bot::spawn_butler_patrol_scheduler(state.clone());
     spawn_memory_and_retention_housekeeper(state.clone());
     zerogate_v2::spawn_zerogate_kms_heartbeat(state.clone());
+    liveness_v2::spawn_node_liveness_monitor(state.clone());
     let app = build_router(state, &web_dir, write_body_limit, args.max_body_bytes);
     info!(bind = %args.bind, "LiteGuard panel started");
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
@@ -1256,6 +1270,12 @@ fn build_router(
         .route(
             "/api/v2/system/retention/run",
             post(v2_api::system_retention_run).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/system/liveness",
+            get(liveness_v2::system_liveness_get)
+                .put(liveness_v2::system_liveness_update)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route(
             "/api/v2/enrollments",
@@ -1635,6 +1655,11 @@ async fn settings(
     let zg = state.zerogate.config();
     let vault = state.master_key.status();
     let pending_unseal = state.zerogate.pending_unseal();
+    let liveness = state
+        .liveness_policy
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "admin_path": admin_path,
@@ -1654,8 +1679,10 @@ async fn settings(
         "csrf_token": csrf_token,
         "display_timezone": display_timezone,
         "default_timezone": state.default_timezone,
-        "freshness_threshold_minutes": DEFAULT_FRESHNESS_THRESHOLD_MINUTES,
-        "offline_threshold_minutes": DEFAULT_OFFLINE_THRESHOLD_MINUTES,
+        "freshness_threshold_minutes": (liveness.suspect_after_seconds / 60).max(1),
+        "offline_threshold_minutes": (liveness.offline_after_seconds / 60).max(2),
+        "suspect_after_seconds": liveness.suspect_after_seconds,
+        "offline_after_seconds": liveness.offline_after_seconds,
         "node_retired_threshold_minutes": DEFAULT_NODE_RETIRED_THRESHOLD_MINUTES,
         "dictionaries": dictionaries_value,
         "server_time": Utc::now().to_rfc3339(),

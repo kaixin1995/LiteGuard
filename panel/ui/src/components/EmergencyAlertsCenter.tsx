@@ -113,7 +113,7 @@ function buildAlertsFromOverview(ov: OverviewV2, language: Language): ActiveEmer
   for (const node of ov.node_rankings || []) {
     if (node.status === "offline") {
       list.push({
-        uid: `offline:${node.node_id}:${node.last_seen_at || ""}`,
+        uid: `offline:${node.node_id}`,
         kind: "node_offline",
         severity: "critical",
         node_id: node.node_id,

@@ -90,10 +90,10 @@ export function NodeStatusBadge({ status, language }: { status: string; language
   const label = norm === "fresh"
     ? text(language, "在线", "Online")
     : norm === "stale"
-      ? text(language, "延迟", "Stale")
+      ? text(language, "波动观察", "Suspect")
       : norm === "archived"
         ? text(language, "已下线", "Decommissioned")
-        : text(language, "离线", "Offline");
+        : text(language, "确认离线", "Offline");
   return <span className={`lg-badge ${norm}`}>{label}</span>;
 }
 

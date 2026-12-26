@@ -9,7 +9,7 @@ use super::geoip::{
     sync_default_country_mmdb, upsert_ip_geo_cache, PanelGeoIpResolver,
 };
 use super::v2_repo::query_params_nonempty;
-use super::{panel_node_status, sqlite_lock_error, AppState, PanelApiError};
+use super::{sqlite_lock_error, AppState, PanelApiError};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -522,17 +522,19 @@ pub(crate) fn build_posture_report_snapshot(
     };
 
     // 1. Node summary
+    let liveness_policy = crate::liveness_v2::load_liveness_policy(conn);
     let mut node_rows = Vec::new();
     let mut online_nodes = 0_i64;
     for (nid, info) in &nodes_info {
         if !matches_node(nid) {
             continue;
         }
-        let status = panel_node_status(
+        let status = crate::liveness_v2::classify_node_liveness_status(
             &info.name,
             &info.agent_version,
             Some(&Value::String(info.last_seen_at.clone())),
             now,
+            &liveness_policy,
         );
         if status == "fresh" {
             online_nodes += 1;
@@ -1751,8 +1753,19 @@ pub(super) async fn node_processes_v2(
         (nname, aver, lseen, ren != 0, metrics_val, summary_val, items_vec, upd)
     };
 
+    let liveness_policy = state
+        .liveness_policy
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let last_seen_val = Value::String(last_seen.clone());
-    let live_status = panel_node_status(&node_name, &agent_ver, Some(&last_seen_val), now);
+    let live_status = crate::liveness_v2::classify_node_liveness_status(
+        &node_name,
+        &agent_ver,
+        Some(&last_seen_val),
+        now,
+        &liveness_policy,
+    );
     let node_online = live_status == "fresh" || live_status == "stale";
     let (items, total) = filter_and_sort_process_items(
         raw_items,

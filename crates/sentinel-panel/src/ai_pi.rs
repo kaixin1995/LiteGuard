@@ -1011,8 +1011,9 @@ fn build_offline_fleet_analysis(conn: &Connection, node_id_filter: &str) -> Pars
                 if !filter_trimmed.is_empty() && nid != filter_trimmed && name != filter_trimmed {
                     continue;
                 }
+                let offline_secs = crate::liveness_v2::load_liveness_policy(conn).offline_after_seconds;
                 let online = chrono::DateTime::parse_from_rfc3339(&last_seen)
-                    .map(|dt| (now_ts - dt.with_timezone(&Utc)).num_seconds() <= 300)
+                    .map(|dt| (now_ts - dt.with_timezone(&Utc)).num_seconds() < offline_secs)
                     .unwrap_or(false);
                 nodes.push((nid, name, last_seen, online));
             }

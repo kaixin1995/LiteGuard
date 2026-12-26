@@ -771,6 +771,10 @@ fn test_state(panel_token: Option<&str>) -> AppState {
         csp_header: HeaderValue::from_static(
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'",
         ),
+        started_at: Utc::now() - chrono::Duration::hours(1),
+        liveness_policy: Arc::new(std::sync::RwLock::new(
+            super::liveness_v2::NodeLivenessPolicy::default(),
+        )),
         master_key: Arc::new(super::auth_v2::MasterKeyVault::from_key(MasterKey::random())),
         zerogate: Arc::new(super::zerogate_v2::ZeroGateRuntime::load("sqlite://:memory:")),
         password_hasher: PasswordHasher::new(),
@@ -6957,4 +6961,156 @@ async fn at_v0100_zerogate_oidc_kms_seal_recover_and_approval_e2e() {
         )
         .unwrap();
     assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn at_v0101_liveness_policy_keepalive_and_anti_flap_e2e() {
+    use rusqlite::params;
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let app = build_router(
+        state.clone(),
+        Path::new(crate::DEFAULT_WEB_DIR),
+        128 * 1024,
+        1024 * 1024,
+    );
+
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let (st, init_headers, init_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "admin",
+            "password": "StrongPassword!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie = extract_session_cookie(&init_headers);
+    let csrf = init_body["csrf_token"].as_str().unwrap().to_string();
+
+    // 1. Default liveness policy is 120s suspect / 300s offline
+    let (st_get, _, get_body) =
+        send_req(&app, "GET", "/api/v2/system/liveness", Some(&cookie), None, None).await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert_eq!(get_body["policy"]["suspect_after_seconds"], json!(120));
+    assert_eq!(get_body["policy"]["offline_after_seconds"], json!(300));
+
+    // 2. Admin can update liveness thresholds cleanly
+    let (st_put, _, put_body) = send_req(
+        &app,
+        "PUT",
+        "/api/v2/system/liveness",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "suspect_after_seconds": 90,
+            "offline_after_seconds": 240,
+            "notify_enabled": true,
+            "notify_recovery": true,
+            "cooldown_seconds": 900,
+            "boot_grace_seconds": 120,
+            "mass_outage_ratio_percent": 60
+        })),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::OK);
+    assert_eq!(put_body["policy"]["suspect_after_seconds"], json!(90));
+    assert_eq!(put_body["policy"]["offline_after_seconds"], json!(240));
+
+    // 3. Enroll a node, seed metrics, send lightweight keepalive -> preserves metrics & refreshes last_seen_at
+    let (_, _, enr_json) = send_req(
+        &app,
+        "POST",
+        "/api/v2/enrollments",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "label": "dmit-test" })),
+    )
+    .await;
+    let raw_tok = enr_json["enrollment_token"].as_str().unwrap().to_string();
+    let (_, _, creds) = send_req(
+        &app,
+        "POST",
+        "/api/v2/agent/enroll",
+        None,
+        None,
+        Some(json!({
+            "enrollment_token": raw_tok,
+            "hostname": "dmit-test",
+            "display_name": "dmit-test",
+            "agent_version": "0.10.1"
+        })),
+    )
+    .await;
+    let nid = creds["node_id"].as_str().unwrap().to_string();
+    let kid = creds["key_id"].as_str().unwrap().to_string();
+    let secret = creds["node_secret"].as_str().unwrap().to_string();
+
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        let stale_ts = (Utc::now() - chrono::Duration::seconds(180)).to_rfc3339();
+        conn.execute(
+            "UPDATE nodes SET metrics_json = ?1, last_seen_at = ?2 WHERE node_id = ?3",
+            params![json!({"cpu_percent": 12.5}).to_string(), stale_ts, nid],
+        )
+        .unwrap();
+    }
+
+    // At 180s age (between 90s suspect and 240s offline): node must be "stale", NOT "offline"!
+    let (_, _, nodes_mid) =
+        send_req(&app, "GET", "/api/v2/nodes?status=all", Some(&cookie), None, None).await;
+    assert_eq!(nodes_mid["items"][0]["status"], json!("stale"));
+
+    // Send signed lightweight keepalive heartbeat
+    let keepalive_body = serde_json::to_vec(&json!({
+        "node_id": nid,
+        "agent_version": "0.10.1",
+        "privacy_mode": "strict",
+        "keepalive": true,
+        "sent_at": Utc::now(),
+    }))
+    .unwrap();
+    let ts_now = Utc::now().timestamp();
+    let nonce = format!("ka-{}", uuid::Uuid::new_v4());
+    let body_hash = sentinel_core::panel_auth::panel_body_sha256_hex(&keepalive_body);
+    let sig = sentinel_core::panel_auth::panel_v2_signature_hex(
+        &secret,
+        "POST",
+        "/api/v2/agent/heartbeat",
+        ts_now,
+        &nonce,
+        &body_hash,
+        &nid,
+    );
+    let ka_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/agent/heartbeat")
+                .header("content-type", "application/json")
+                .header("x-liteguard-node-id", &nid)
+                .header("x-liteguard-key-id", &kid)
+                .header("x-liteguard-timestamp", ts_now.to_string())
+                .header("x-liteguard-nonce", &nonce)
+                .header("x-liteguard-body-sha256", &body_hash)
+                .header("x-liteguard-signature", &sig)
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45679))))
+                .body(Body::from(keepalive_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ka_resp.status(), StatusCode::OK);
+
+    // Keepalive must have refreshed status back to "fresh" AND preserved existing metrics_json
+    let (_, _, nodes_after) =
+        send_req(&app, "GET", "/api/v2/nodes?status=all", Some(&cookie), None, None).await;
+    assert_eq!(nodes_after["items"][0]["status"], json!("fresh"));
+    assert_eq!(nodes_after["items"][0]["metrics"]["cpu_percent"], json!(12.5));
 }

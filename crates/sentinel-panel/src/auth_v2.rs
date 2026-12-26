@@ -350,6 +350,7 @@ pub(crate) struct VaultStatusSnapshot {
     pub heartbeat_seconds: u64,
     pub last_heartbeat_at: Option<DateTime<Utc>>,
     pub last_heartbeat_error: Option<String>,
+    pub last_unsealed_at: Option<DateTime<Utc>>,
 }
 
 struct MasterKeyVaultInner {
@@ -360,6 +361,7 @@ struct MasterKeyVaultInner {
     heartbeat_seconds: u64,
     last_heartbeat_at: Option<DateTime<Utc>>,
     last_heartbeat_error: Option<String>,
+    last_unsealed_at: Option<DateTime<Utc>>,
 }
 
 /// Thread-safe, zeroizable master key vault supporting ZeroGate remote KMS unseal & freeze.
@@ -378,6 +380,7 @@ impl MasterKeyVault {
                 heartbeat_seconds: 45,
                 last_heartbeat_at: None,
                 last_heartbeat_error: None,
+                last_unsealed_at: Some(Utc::now()),
             }),
         }
     }
@@ -392,6 +395,7 @@ impl MasterKeyVault {
                 heartbeat_seconds: 45,
                 last_heartbeat_at: None,
                 last_heartbeat_error: None,
+                last_unsealed_at: None,
             }),
         }
     }
@@ -413,6 +417,7 @@ impl MasterKeyVault {
                 heartbeat_seconds: guard.heartbeat_seconds,
                 last_heartbeat_at: guard.last_heartbeat_at,
                 last_heartbeat_error: guard.last_heartbeat_error.clone(),
+                last_unsealed_at: guard.last_unsealed_at,
             },
             Err(_) => VaultStatusSnapshot {
                 sealed: true,
@@ -422,6 +427,7 @@ impl MasterKeyVault {
                 heartbeat_seconds: 45,
                 last_heartbeat_at: None,
                 last_heartbeat_error: None,
+                last_unsealed_at: None,
             },
         }
     }
@@ -467,6 +473,7 @@ impl MasterKeyVault {
             guard.heartbeat_seconds = heartbeat_seconds.clamp(10, 300);
             guard.last_heartbeat_at = Some(Utc::now());
             guard.last_heartbeat_error = None;
+            guard.last_unsealed_at = Some(Utc::now());
         }
     }
 
@@ -477,6 +484,7 @@ impl MasterKeyVault {
             }
             guard.sealed_reason = Some(reason.into());
             guard.lease_id = None;
+            guard.last_unsealed_at = None;
         }
     }
 

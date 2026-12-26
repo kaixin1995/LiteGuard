@@ -1878,6 +1878,51 @@ export async function cancelZeroGateApprovalV2(ticketId: string): Promise<{ canc
   });
 }
 
+export interface NodeLivenessPolicyV2 {
+  suspect_after_seconds: number;
+  offline_after_seconds: number;
+  notify_enabled: boolean;
+  notify_recovery: boolean;
+  cooldown_seconds: number;
+  boot_grace_seconds: number;
+  mass_outage_ratio_percent: number;
+  mass_outage_min_nodes: number;
+}
+
+export interface SystemLivenessStatusV2 {
+  policy: NodeLivenessPolicyV2;
+  enabled_notification_channels: number;
+  runtime: {
+    kms_sealed: boolean;
+    boot_grace_remaining_seconds: number;
+    maintenance_active: boolean;
+    monitor_interval_seconds: number;
+  };
+  nodes: Array<{
+    node_id: string;
+    node_name: string;
+    state: string;
+    offline_since?: string | null;
+    last_notified_offline_at?: string | null;
+    last_recovered_at?: string | null;
+    flap_count_1h: number;
+    updated_at: string;
+  }>;
+}
+
+export async function fetchSystemLivenessV2(): Promise<SystemLivenessStatusV2> {
+  return fetchV2Json("/system/liveness");
+}
+
+export async function updateSystemLivenessV2(
+  policy: Partial<NodeLivenessPolicyV2>,
+): Promise<SystemLivenessStatusV2> {
+  return fetchV2Json("/system/liveness", {
+    method: "PUT",
+    body: JSON.stringify(policy),
+  });
+}
+
 function authHeader(): Record<string, string> {
   const token = panelToken();
   return token ? { authorization: `Bearer ${token}` } : {};

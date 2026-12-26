@@ -36,7 +36,7 @@ const PANEL_V2_EVENTS_PATH: &str = "/api/v2/agent/events";
 const PANEL_V2_ENROLL_PATH: &str = "/api/v2/agent/enroll";
 const PANEL_V2_EVENT_BATCH_LIMIT: usize = 100;
 const PANEL_SCHEMA_VERSION: u16 = 2;
-const MAX_RETRY_PER_SCAN: usize = 3;
+const MAX_RETRY_PER_SCAN: usize = 10;
 const MAX_AGENT_SIGNED_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(crate) fn build_panel_http_client(
@@ -1324,17 +1324,104 @@ async fn send_v2_signed(
     creds: &PanelV2Credentials,
     body_bytes: Vec<u8>,
 ) -> SentinelResult<()> {
-    let (status, body) =
-        send_v2_signed_request(client, base_url, "POST", path, creds, body_bytes).await?;
-    if !status.is_success() {
-        return Err(SentinelError::Notify(format!(
-            "panel v2 {} returned HTTP {}{}",
-            path,
-            status,
-            panel_error_detail(&body)
-        )));
+    let mut last_err = None;
+    for attempt in 0..2 {
+        match send_v2_signed_request(client, base_url, "POST", path, creds, body_bytes.clone())
+            .await
+        {
+            Ok((status, _body)) if status.is_success() => return Ok(()),
+            Ok((status, body)) => {
+                let transient = status.is_server_error()
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                let err = SentinelError::Notify(format!(
+                    "panel v2 {} returned HTTP {}{}",
+                    path,
+                    status,
+                    panel_error_detail(&body)
+                ));
+                if !transient || attempt == 1 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+            Err(err) => {
+                if attempt == 1 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
-    Ok(())
+    Err(last_err.unwrap_or_else(|| SentinelError::Notify("panel v2 request failed".to_string())))
+}
+
+/// Send an ultra-lightweight (~200 bytes) keepalive heartbeat decoupled from heavy security scans.
+/// Retries twice quickly (3s, 6s) on transient packet loss / timeouts to prevent false offline alerts.
+pub async fn send_lightweight_keepalive(
+    config: &SentinelConfig,
+    store: &SqliteStore,
+) -> SentinelResult<bool> {
+    let Some(creds) = load_v2_credentials(config, store)? else {
+        return Ok(false);
+    };
+    let base_url = if creds.panel_base_url.trim().is_empty() {
+        normalize_panel_base_url(config.panel.url.trim(), false)?
+    } else {
+        creds.panel_base_url.trim_end_matches('/').to_string()
+    };
+    let client = build_panel_http_client(
+        config.panel.request_timeout_seconds.clamp(5, 12),
+        &base_url,
+    )?;
+
+    let retry_delays_secs = [3_u64, 6_u64];
+    for attempt in 0..=retry_delays_secs.len() {
+        let keepalive_body = serde_json::json!({
+            "node_id": creds.node_id,
+            "agent_version": env!("CARGO_PKG_VERSION"),
+            "privacy_mode": config.panel.privacy_mode,
+            "keepalive": true,
+            "sent_at": Utc::now(),
+        });
+        let hb_bytes = serde_json::to_vec(&keepalive_body)
+            .map_err(|err| SentinelError::Notify(err.to_string()))?;
+        match send_v2_signed_request(
+            &client,
+            &base_url,
+            "POST",
+            PANEL_V2_HEARTBEAT_PATH,
+            &creds,
+            hb_bytes,
+        )
+        .await
+        {
+            Ok((status, _)) if status.is_success() => {
+                debug!("lightweight keepalive heartbeat delivered");
+                return Ok(true);
+            }
+            Ok((status, body)) => {
+                let transient = status.is_server_error()
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                if !transient || attempt >= retry_delays_secs.len() {
+                    return Err(SentinelError::Notify(format!(
+                        "keepalive heartbeat returned HTTP {}{}",
+                        status,
+                        panel_error_detail(&body)
+                    )));
+                }
+            }
+            Err(err) => {
+                if attempt >= retry_delays_secs.len() {
+                    return Err(err);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(retry_delays_secs[attempt])).await;
+    }
+    Ok(false)
 }
 
 async fn send_v1_envelope(config: &SentinelConfig, payload: &PanelEnvelope) -> SentinelResult<()> {

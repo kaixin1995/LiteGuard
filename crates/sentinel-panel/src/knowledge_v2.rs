@@ -10,10 +10,7 @@ use super::policy_v2::{
     ensure_control_signing_key, issue_signed_node_command, IssueSignedCommandInput,
 };
 use super::v2_repo::{EventReviewV2Input, EventsV2Filter};
-use super::{
-    invalidate_summary_cache, panel_node_status, sqlite_lock_error, AppState, PanelRole,
-    PanelStreamEvent,
-};
+use super::{invalidate_summary_cache, sqlite_lock_error, AppState, PanelRole, PanelStreamEvent};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -1010,8 +1007,15 @@ pub(super) async fn knowledge_overview_get(
             if !user.allows_node(&nid) {
                 continue;
             }
+            let liveness_policy = crate::liveness_v2::load_liveness_policy(&conn);
             let last_seen_val = json!(last_seen);
-            let status = panel_node_status(&nname, &agent_ver, Some(&last_seen_val), now);
+            let status = crate::liveness_v2::classify_node_liveness_status(
+                &nname,
+                &agent_ver,
+                Some(&last_seen_val),
+                now,
+                &liveness_policy,
+            );
             let caps: Value = serde_json::from_str(&caps_str).unwrap_or_else(|_| json!({}));
             let lb = &caps["local_brain"];
             let node_pack_ver = lb["pack_version"].as_u64().unwrap_or(0);

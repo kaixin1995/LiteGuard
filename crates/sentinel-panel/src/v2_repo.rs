@@ -1,6 +1,4 @@
-use super::{
-    panel_node_status, sqlite_lock_error, PanelApiError, Repository, ReviewTargetType,
-};
+use super::{sqlite_lock_error, PanelApiError, Repository, ReviewTargetType};
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use rusqlite::{params, OptionalExtension};
@@ -394,9 +392,15 @@ impl Repository {
             } else {
                 display_name.clone()
             };
+            let liveness_policy = crate::liveness_v2::load_liveness_policy(&connection);
             let last_seen_val = Value::String(last_seen_at.clone());
-            let health_status =
-                panel_node_status(&node_name, &agent_version, Some(&last_seen_val), now);
+            let health_status = crate::liveness_v2::classify_node_liveness_status(
+                &node_name,
+                &agent_version,
+                Some(&last_seen_val),
+                now,
+                &liveness_policy,
+            );
             match health_status {
                 "fresh" => online_nodes += 1,
                 "stale" => stale_nodes += 1,
@@ -1022,11 +1026,18 @@ impl Repository {
                     continue;
                 }
             }
+            let liveness_policy = crate::liveness_v2::load_liveness_policy(&connection);
             let last_seen_val = Value::String(last_seen_at.clone());
             let live_status = if meta_status == "archived" || meta_status == "revoked" {
                 "archived"
             } else {
-                panel_node_status(&node_name, &agent_version, Some(&last_seen_val), now)
+                crate::liveness_v2::classify_node_liveness_status(
+                    &node_name,
+                    &agent_version,
+                    Some(&last_seen_val),
+                    now,
+                    &liveness_policy,
+                )
             };
             if st_norm.is_empty() || st_norm == "all" {
                 if live_status == "archived" {
@@ -1247,11 +1258,18 @@ impl Repository {
                 None,
             ),
         };
+        let liveness_policy = crate::liveness_v2::load_liveness_policy(&connection);
         let last_seen_val = Value::String(last_seen_at.clone());
         let live_status = if meta_status == "archived" || meta_status == "revoked" {
             "archived"
         } else {
-            panel_node_status(&node_name, &agent_version, Some(&last_seen_val), now)
+            crate::liveness_v2::classify_node_liveness_status(
+                &node_name,
+                &agent_version,
+                Some(&last_seen_val),
+                now,
+                &liveness_policy,
+            )
         };
         let effective_name = if display_name.is_empty() {
             node_name.clone()
@@ -3009,11 +3027,16 @@ impl Repository {
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap_or(0)
         };
+        let liveness_policy = crate::liveness_v2::load_liveness_policy(&connection);
         let mut online = 0_i64;
         let mut stale = 0_i64;
         let mut offline = 0_i64;
-        let mut n_stmt =
-            connection.prepare("SELECT node_name, agent_version, last_seen_at FROM nodes")?;
+        let mut n_stmt = connection.prepare(
+            "SELECT n.node_name, n.agent_version, n.last_seen_at
+             FROM nodes n
+             LEFT JOIN node_meta m ON m.node_id = n.node_id
+             WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')",
+        )?;
         for row in n_stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -3022,7 +3045,13 @@ impl Repository {
             ))
         })? {
             let (name, ver, seen) = row?;
-            match panel_node_status(&name, &ver, Some(&Value::String(seen)), now) {
+            match crate::liveness_v2::classify_node_liveness_status(
+                &name,
+                &ver,
+                Some(&Value::String(seen)),
+                now,
+                &liveness_policy,
+            ) {
                 "fresh" => online += 1,
                 "stale" => stale += 1,
                 _ => offline += 1,

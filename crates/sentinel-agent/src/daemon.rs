@@ -7,9 +7,11 @@ use sentinel_core::{NotificationTimeZone, SentinelConfig, SentinelResult};
 use serde::{Deserialize, Serialize};
 use std::future;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::sleep;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const SCHEDULED_REPORT_STATE_RULE_ID: &str = "scheduled_report_state";
 
@@ -63,6 +65,34 @@ pub async fn run_daemon(
     let mut healthy_upgrade_ticks: u8 = 0;
     let mut next_storage_maintenance =
         tokio::time::Instant::now() + Duration::from_secs(10 * 60);
+
+    // Spawn decoupled 30s lightweight keepalive heartbeat task so slow scans never cause false offline alerts.
+    let shared_cfg = Arc::new(RwLock::new(config.clone()));
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let keepalive_cfg = Arc::clone(&shared_cfg);
+    let keepalive_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.tick().await; // skip immediate boot tick (first scan reports right away)
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let cfg_snap = keepalive_cfg.read().ok().map(|g| g.clone());
+                    if let Some(cfg) = cfg_snap {
+                        if let Ok(store) = SqliteStore::open(cfg.storage.path.clone()) {
+                            if let Err(err) = crate::panel::send_lightweight_keepalive(&cfg, &store).await {
+                                debug!(error = %err, "lightweight keepalive heartbeat attempt failed");
+                            }
+                        }
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 
     loop {
         reconcile_runtime_probe(&mut runtime_probe, &config);
@@ -164,6 +194,9 @@ pub async fn run_daemon(
                 _ = recv_reload_signal(&mut reload_signal), if reload_path.is_some() => {
                     if let Some(path) = &reload_path {
                         reload_config(&mut config, path);
+                        if let Ok(mut guard) = shared_cfg.write() {
+                            *guard = config.clone();
+                        }
                         reconcile_runtime_probe(&mut runtime_probe, &config);
                     }
                 }
@@ -173,6 +206,8 @@ pub async fn run_daemon(
             break;
         }
     }
+    let _ = shutdown_tx.send(true);
+    keepalive_handle.abort();
     Ok(())
 }
 

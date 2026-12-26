@@ -91,6 +91,7 @@ import {
   fetchPoliciesV2,
   fetchPolicyDiffV2,
   fetchSystemHealthV2,
+  fetchSystemLivenessV2,
   fetchSystemRetentionV2,
   fetchSystemSettingsV2,
   fetchWhitelistV2,
@@ -99,8 +100,11 @@ import {
   runSystemRetentionCleanupV2,
   testNotificationChannelV2,
   updateNotificationChannelV2,
+  updateSystemLivenessV2,
   updateSystemRetentionV2,
   updateSystemSettingsV2,
+  type NodeLivenessPolicyV2,
+  type SystemLivenessStatusV2,
 } from "@/lib/api";
 import { bytes, formatClockNow, formatTime, formatTrendBucket, number } from "@/lib/format";
 import { localizeEventSubject, localizeRuleTitle, translate } from "@/lib/i18n";
@@ -3946,6 +3950,20 @@ export function SettingsConsoleView({
   const [runningCleanup, setRunningCleanup] = useState(false);
   const [retentionNotice, setRetentionNotice] = useState("");
   const [retentionError, setRetentionError] = useState("");
+  const [liveness, setLiveness] = useState<SystemLivenessStatusV2 | null>(null);
+  const [livenessForm, setLivenessForm] = useState<NodeLivenessPolicyV2>({
+    suspect_after_seconds: 120,
+    offline_after_seconds: 300,
+    notify_enabled: true,
+    notify_recovery: true,
+    cooldown_seconds: 1800,
+    boot_grace_seconds: 180,
+    mass_outage_ratio_percent: 60,
+    mass_outage_min_nodes: 3,
+  });
+  const [savingLiveness, setSavingLiveness] = useState(false);
+  const [livenessNotice, setLivenessNotice] = useState("");
+  const [livenessError, setLivenessError] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -4002,15 +4020,50 @@ export function SettingsConsoleView({
     }
   }, [isAdmin]);
 
+  const loadLiveness = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const res = await fetchSystemLivenessV2();
+      setLiveness(res);
+      setLivenessForm(res.policy);
+    } catch (err) {
+      setLivenessError(err instanceof Error ? err.message : String(err));
+    }
+  }, [isAdmin]);
+
   useEffect(() => {
     if (tab === "general") {
       void loadSystemSettings();
       if (isAdmin) {
         void loadHealth();
         void loadRetention();
+        void loadLiveness();
       }
     }
-  }, [tab, isAdmin, loadSystemSettings, loadHealth, loadRetention, refreshTick]);
+  }, [tab, isAdmin, loadSystemSettings, loadHealth, loadRetention, loadLiveness, refreshTick]);
+
+  async function saveLivenessPolicy() {
+    setSavingLiveness(true);
+    setLivenessError("");
+    setLivenessNotice("");
+    try {
+      const res = await updateSystemLivenessV2(livenessForm);
+      setLiveness(res);
+      setLivenessForm(res.policy);
+      setLivenessNotice(
+        text(
+          language,
+          `节点在线检测与防误报策略已保存：${Math.round(res.policy.suspect_after_seconds / 60)} 分钟标黄观察 → ${Math.round(res.policy.offline_after_seconds / 60)} 分钟确认离线并推送。`,
+          `Liveness policy saved (${res.policy.suspect_after_seconds}s suspect / ${res.policy.offline_after_seconds}s offline).`,
+        ),
+      );
+      void loadHealth();
+    } catch (err) {
+      setLivenessError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingLiveness(false);
+    }
+  }
 
   async function saveRetentionPolicy() {
     setSavingRetention(true);
@@ -4395,6 +4448,137 @@ export function SettingsConsoleView({
                     onClick={() => void handleRunRetentionCleanup()}
                   >
                     <Trash2 size={14} /> {runningCleanup ? text(language, "清理压缩中...", "Cleaning & Vacuuming...") : text(language, "立即清理并压缩数据库", "Run Cleanup & Compact Now")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isAdmin && (
+            <div className="lg-card">
+              <div className="lg-card-head">
+                <div>
+                  <h3>{text(language, "节点在线检测与离线防误报策略", "Node Liveness & Anti-Flap Policy")}</h3>
+                  <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--lg-muted)" }}>
+                    {text(
+                      language,
+                      "采集端每 30 秒发送轻量保活心跳（失败自动快重试）；面板每 30 秒主动巡检，支持「波动观察 → 确认离线 → 恢复上线」防抖与全网同断熔断。",
+                      "Agents send 30s lightweight keepalives with fast retry; panel monitors every 30s with hysteresis and mass-outage guard.",
+                    )}
+                  </p>
+                </div>
+                <span className={`lg-badge ${livenessForm.notify_enabled ? "ok" : "medium"}`}>
+                  {livenessForm.notify_enabled ? text(language, "主动离线推送已开启", "Active Push ON") : text(language, "仅页面展示", "UI Only")}
+                </span>
+              </div>
+              <div className="lg-card-body" style={{ display: "grid", gap: 12 }}>
+                {livenessError && <div className="lg-notice danger">{livenessError}</div>}
+                {livenessNotice && <div className="lg-notice success">{livenessNotice}</div>}
+                {liveness && liveness.enabled_notification_channels === 0 && (
+                  <div className="lg-notice warn">
+                    {text(
+                      language,
+                      "提示：当前尚未启用任何外部通知渠道（Telegram / 飞书 / Webhook / 邮箱），关闭浏览器后将无法推送到手机。请前往左侧「通知推送」添加一个渠道即可实时接收离线与恢复提醒。",
+                      "No enabled external notification channel yet. Add Telegram / Webhook / SMTP under Notifications to receive offline alerts while away.",
+                    )}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", gap: 18, flexWrap: "wrap" }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={livenessForm.notify_enabled}
+                      onChange={(e) => setLivenessForm((prev) => ({ ...prev, notify_enabled: e.target.checked }))}
+                    />
+                    {text(language, "确认离线时主动推送外部告警", "Push external alert on confirmed offline")}
+                  </label>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={livenessForm.notify_recovery}
+                      disabled={!livenessForm.notify_enabled}
+                      onChange={(e) => setLivenessForm((prev) => ({ ...prev, notify_recovery: e.target.checked }))}
+                    />
+                    {text(language, "节点恢复上线时发送恢复通知（附离线时长）", "Send recovery alert with total downtime")}
+                  </label>
+                </div>
+
+                <div className="lg-grid-2" style={{ gap: 10 }}>
+                  <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                    <span style={{ color: "var(--lg-muted)" }}>
+                      {text(language, "波动观察阈值（秒，默认 120s / 2 分钟，仅标黄不推送）", "Suspect threshold (seconds, default 120s — yellow only)")}
+                    </span>
+                    <input
+                      className="lg-input mono"
+                      type="number"
+                      min={60}
+                      max={3600}
+                      value={livenessForm.suspect_after_seconds}
+                      onChange={(e) => setLivenessForm((prev) => ({ ...prev, suspect_after_seconds: Number(e.target.value) || 120 }))}
+                    />
+                  </label>
+                  <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                    <span style={{ color: "var(--lg-muted)" }}>
+                      {text(language, "确认离线阈值（秒，默认 300s / 5 分钟，触发推送）", "Confirmed offline threshold (seconds, default 300s)")}
+                    </span>
+                    <input
+                      className="lg-input mono"
+                      type="number"
+                      min={120}
+                      max={7200}
+                      value={livenessForm.offline_after_seconds}
+                      onChange={(e) => setLivenessForm((prev) => ({ ...prev, offline_after_seconds: Number(e.target.value) || 300 }))}
+                    />
+                  </label>
+                  <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                    <span style={{ color: "var(--lg-muted)" }}>
+                      {text(language, "单机防抖冷却期（秒，默认 1800s / 30 分钟内不重复轰炸）", "Per-node cooldown (seconds, default 1800s)")}
+                    </span>
+                    <input
+                      className="lg-input mono"
+                      type="number"
+                      min={300}
+                      max={86400}
+                      value={livenessForm.cooldown_seconds}
+                      onChange={(e) => setLivenessForm((prev) => ({ ...prev, cooldown_seconds: Number(e.target.value) || 1800 }))}
+                    />
+                  </label>
+                  <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                    <span style={{ color: "var(--lg-muted)" }}>
+                      {text(language, "重启/KMS解封静默期（秒，默认 180s）· 全网同断熔断比例（%）", "Boot/Unseal grace (s) · Mass-outage guard (%)")}
+                    </span>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <input
+                        className="lg-input mono"
+                        type="number"
+                        min={60}
+                        max={1800}
+                        value={livenessForm.boot_grace_seconds}
+                        onChange={(e) => setLivenessForm((prev) => ({ ...prev, boot_grace_seconds: Number(e.target.value) || 180 }))}
+                        title={text(language, "重启/解封静默秒数", "Boot/unseal grace seconds")}
+                      />
+                      <input
+                        className="lg-input mono"
+                        type="number"
+                        min={50}
+                        max={100}
+                        value={livenessForm.mass_outage_ratio_percent}
+                        onChange={(e) => setLivenessForm((prev) => ({ ...prev, mass_outage_ratio_percent: Number(e.target.value) || 60 }))}
+                        title={text(language, "全网同时失联熔断百分比", "Mass-outage guard percent")}
+                      />
+                    </div>
+                  </label>
+                </div>
+
+                <div>
+                  <button
+                    className="lg-btn primary"
+                    type="button"
+                    disabled={savingLiveness}
+                    onClick={() => void saveLivenessPolicy()}
+                  >
+                    <Check size={14} /> {savingLiveness ? text(language, "保存中...", "Saving...") : text(language, "保存在线检测策略", "Save Liveness Policy")}
                   </button>
                 </div>
               </div>
