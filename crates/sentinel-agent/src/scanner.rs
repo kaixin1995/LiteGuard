@@ -173,7 +173,7 @@ pub async fn run_scan(config: SentinelConfig, options: ScanOptions) -> SentinelR
     record_scan_stage(&mut stage_durations_ms, "event_enrichment", stage_started);
 
     let stage_started = Instant::now();
-    let intel = threat_intel::load_threat_intel(&config).await;
+    let intel = threat_intel::load_threat_intel_with_store(&config, store.as_ref()).await;
     threat_intel::annotate_network_events(&mut detection_events, &intel);
     let detect_context = DetectContext::new(Arc::clone(&config));
     let event_index = EventIndex::new(&detection_events);

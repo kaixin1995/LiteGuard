@@ -955,6 +955,7 @@ pub async fn sync_control_plane(
         )
         .await;
     }
+    sync_threat_intel_from_panel(&client, &base_url, &creds, config, store).await;
     if !auth.enabled {
         return Ok(summary);
     }
@@ -1101,6 +1102,64 @@ async fn sync_knowledge_pack_from_panel(
         }
         Err(err) => {
             warn!(error = %err, "failed to parse Knowledge Pack payload from panel");
+        }
+    }
+}
+
+async fn sync_threat_intel_from_panel(
+    client: &reqwest::Client,
+    base_url: &str,
+    creds: &crate::panel::PanelV2Credentials,
+    config: &SentinelConfig,
+    store: &SqliteStore,
+) {
+    let current_version = crate::threat_intel::load_synced_threat_intel_bundle(store).version;
+    let req_bytes = serde_json::to_vec(&serde_json::json!({
+        "current_version": current_version,
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec());
+    let Ok((status, body)) = send_v2_signed_request(
+        client,
+        base_url,
+        "POST",
+        "/api/v2/agent/threat-intel",
+        creds,
+        req_bytes,
+    )
+    .await
+    else {
+        return;
+    };
+    if !status.is_success() {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return;
+    };
+    if val["unchanged"].as_bool() == Some(true) {
+        crate::threat_intel::touch_synced_threat_intel_timestamp(config, store);
+        return;
+    }
+    match serde_json::from_value::<crate::threat_intel::PersistedThreatIntelBundle>(val) {
+        Ok(bundle) if bundle.version > 0 => {
+            let hashes = bundle.malicious_sha256.len();
+            let ips = bundle.malicious_ips.len();
+            let cidrs = bundle.malicious_cidrs.len();
+            if let Ok(ver) =
+                crate::threat_intel::save_synced_threat_intel_bundle(config, store, bundle)
+            {
+                info!(
+                    version = ver,
+                    hashes,
+                    ips,
+                    cidrs,
+                    "synced upstream Threat Intel & Malware Hash DB bundle from panel"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, "failed to parse Threat Intel bundle payload from panel");
         }
     }
 }

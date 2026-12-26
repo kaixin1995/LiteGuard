@@ -1,12 +1,162 @@
+use crate::storage::SqliteStore;
 use crate::utils::ip::ip_in_cidr;
+use chrono::{DateTime, Utc};
 use sentinel_core::control_plane::unwrap_mapped_ip;
 use sentinel_core::{Evidence, Finding, SentinelConfig};
-use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 use tracing::warn;
+
+const PANEL_THREAT_INTEL_RULE_ID: &str = "panel_threat_intel_bundle";
+const THREAT_INTEL_STATUS_FILENAME: &str = "threat-intel-status.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncedSha256Entry {
+    pub sha256: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncedIpEntry {
+    pub ip: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub scenario: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncedCidrEntry {
+    pub cidr: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub scenario: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedThreatIntelBundle {
+    #[serde(default)]
+    pub version: u64,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub synced_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub malicious_sha256: Vec<SyncedSha256Entry>,
+    #[serde(default)]
+    pub malicious_ips: Vec<SyncedIpEntry>,
+    #[serde(default)]
+    pub malicious_cidrs: Vec<SyncedCidrEntry>,
+    #[serde(default)]
+    pub malicious_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThreatIntelBundleStatusSnapshot {
+    pub version: u64,
+    pub hashes_count: usize,
+    pub ips_count: usize,
+    pub cidrs_count: usize,
+    pub domains_count: usize,
+    #[serde(default)]
+    pub synced_at: Option<DateTime<Utc>>,
+}
+
+fn threat_intel_status_path(config: &SentinelConfig) -> PathBuf {
+    config
+        .storage
+        .path
+        .parent()
+        .map(|p| p.join(THREAT_INTEL_STATUS_FILENAME))
+        .unwrap_or_else(|| PathBuf::from(THREAT_INTEL_STATUS_FILENAME))
+}
+
+fn write_threat_intel_status_snapshot(
+    config: &SentinelConfig,
+    bundle: &PersistedThreatIntelBundle,
+) {
+    let snap = ThreatIntelBundleStatusSnapshot {
+        version: bundle.version,
+        hashes_count: bundle.malicious_sha256.len(),
+        ips_count: bundle.malicious_ips.len(),
+        cidrs_count: bundle.malicious_cidrs.len(),
+        domains_count: bundle.malicious_domains.len(),
+        synced_at: bundle.synced_at,
+    };
+    let path = threat_intel_status_path(config);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(&snap) {
+        let _ = fs::write(path, raw);
+    }
+}
+
+pub fn load_synced_threat_intel_bundle(store: &SqliteStore) -> PersistedThreatIntelBundle {
+    store
+        .load_rule_state::<PersistedThreatIntelBundle>(PANEL_THREAT_INTEL_RULE_ID)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+pub fn save_synced_threat_intel_bundle(
+    config: &SentinelConfig,
+    store: &SqliteStore,
+    mut bundle: PersistedThreatIntelBundle,
+) -> Result<u64, String> {
+    bundle.synced_at = Some(Utc::now());
+    let ver = bundle.version;
+    store
+        .save_rule_state(PANEL_THREAT_INTEL_RULE_ID, &bundle)
+        .map_err(|e| format!("failed saving synced threat intel bundle: {e}"))?;
+    write_threat_intel_status_snapshot(config, &bundle);
+    Ok(ver)
+}
+
+pub fn touch_synced_threat_intel_timestamp(config: &SentinelConfig, store: &SqliteStore) {
+    let mut bundle = load_synced_threat_intel_bundle(store);
+    if bundle.version > 0 {
+        bundle.synced_at = Some(Utc::now());
+        let _ = store.save_rule_state(PANEL_THREAT_INTEL_RULE_ID, &bundle);
+        write_threat_intel_status_snapshot(config, &bundle);
+    }
+}
+
+pub fn collect_threat_intel_status_json(config: &SentinelConfig) -> Value {
+    let path = threat_intel_status_path(config);
+    let snap = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ThreatIntelBundleStatusSnapshot>(&raw).ok())
+        .unwrap_or_default();
+    serde_json::to_value(snap).unwrap_or_else(|_| json!({}))
+}
+
+pub fn load_synced_malware_hash_map(store: Option<&SqliteStore>) -> HashMap<String, String> {
+    let Some(store) = store else {
+        return HashMap::new();
+    };
+    let bundle = load_synced_threat_intel_bundle(store);
+    let mut map = HashMap::with_capacity(bundle.malicious_sha256.len());
+    for entry in bundle.malicious_sha256 {
+        let key = entry.sha256.trim().to_ascii_lowercase();
+        if key.len() == 64 {
+            map.insert(key, entry.label);
+        }
+    }
+    map
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IntelIndicatorMeta {
@@ -54,10 +204,70 @@ struct CrowdSecDecision {
 }
 
 pub async fn load_threat_intel(config: &SentinelConfig) -> ThreatIntelSet {
-    if !config.threat_intel.enabled {
-        return ThreatIntelSet::default();
-    }
+    load_threat_intel_with_store(config, None).await
+}
+
+pub async fn load_threat_intel_with_store(
+    config: &SentinelConfig,
+    store: Option<&SqliteStore>,
+) -> ThreatIntelSet {
     let mut set = ThreatIntelSet::default();
+    if let Some(store) = store {
+        let bundle = load_synced_threat_intel_bundle(store);
+        if bundle.version > 0 {
+            for item in bundle.malicious_ips {
+                if let Ok(ip) = item.ip.trim().parse::<IpAddr>() {
+                    let norm = unwrap_mapped_ip(ip).to_string();
+                    set.ips.insert(norm.clone());
+                    set.ip_meta.insert(
+                        norm,
+                        IntelIndicatorMeta {
+                            provider: if item.provider.is_empty() {
+                                "panel-intel".to_string()
+                            } else {
+                                item.provider
+                            },
+                            scenario: item.scenario,
+                            reason: item.reason,
+                        },
+                    );
+                }
+            }
+            for item in bundle.malicious_cidrs {
+                if let Some((norm_cidr, network, prefix)) = parse_safe_cidr(&item.cidr) {
+                    set.cidrs.push(IntelCidrEntry {
+                        cidr: norm_cidr,
+                        network,
+                        prefix,
+                        meta: IntelIndicatorMeta {
+                            provider: if item.provider.is_empty() {
+                                "panel-intel".to_string()
+                            } else {
+                                item.provider
+                            },
+                            scenario: item.scenario,
+                            reason: item.reason,
+                        },
+                    });
+                }
+            }
+            for item in bundle.malicious_sha256 {
+                let h = item.sha256.trim().to_ascii_lowercase();
+                if h.len() == 64 {
+                    set.hashes.insert(h);
+                }
+            }
+            for dom in bundle.malicious_domains {
+                let d = dom.trim().to_ascii_lowercase();
+                if !d.is_empty() {
+                    set.domains.insert(d);
+                }
+            }
+        }
+    }
+    if !config.threat_intel.enabled {
+        return set;
+    }
     for path in &config.threat_intel.indicator_paths {
         match fs::read_to_string(path) {
             Ok(text) => set.extend(parse_indicators(&text)),

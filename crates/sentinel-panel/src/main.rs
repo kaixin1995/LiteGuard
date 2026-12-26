@@ -35,6 +35,7 @@ mod auth_handlers;
 mod auth_repo;
 mod auth_v2;
 mod backup;
+mod cve_v2;
 mod fleet_v2;
 mod http_security;
 mod ingest;
@@ -941,6 +942,7 @@ async fn async_main() -> Result<()> {
             .lock()
             .map_err(|_| anyhow!("failed locking sqlite connection during boot"))?;
         let _ = liveness_v2::ensure_liveness_table(&conn);
+        let _ = intel_v2::ensure_default_upstream_feeds_seeded(&conn);
         liveness_v2::load_liveness_policy(&conn)
     };
     let state = AppState {
@@ -982,6 +984,7 @@ async fn async_main() -> Result<()> {
     spawn_memory_and_retention_housekeeper(state.clone());
     zerogate_v2::spawn_zerogate_kms_heartbeat(state.clone());
     liveness_v2::spawn_node_liveness_monitor(state.clone());
+    cve_v2::spawn_upstream_intel_and_cve_scheduler(state.clone());
     let app = build_router(state, &web_dir, write_body_limit, args.max_body_bytes);
     info!(bind = %args.bind, "LiteGuard panel started");
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
@@ -1353,6 +1356,11 @@ fn build_router(
                 .layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route(
+            "/api/v2/agent/threat-intel",
+            post(intel_v2::agent_threat_intel_sync)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
             "/api/v2/knowledge/overview",
             get(knowledge_v2::knowledge_overview_get),
         )
@@ -1459,7 +1467,17 @@ fn build_router(
             "/api/v2/intel/feeds/:id/sync",
             post(intel_v2::intel_feeds_sync).layer(DefaultBodyLimit::max(write_body_limit)),
         )
+        .route(
+            "/api/v2/intel/sync-all",
+            post(intel_v2::intel_feeds_sync_all).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
         .route("/api/v2/intel/lookup", get(intel_v2::intel_lookup))
+        .route("/api/v2/cve/summary", get(cve_v2::cve_summary))
+        .route("/api/v2/cve/list", get(cve_v2::cve_list))
+        .route(
+            "/api/v2/cve/sync",
+            post(cve_v2::cve_sync_trigger).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
         .route(
             "/api/v2/intel/ai-refresh",
             post(ai_bot::intel_ai_refresh).layer(DefaultBodyLimit::max(write_body_limit)),
@@ -1493,6 +1511,10 @@ fn build_router(
         .route(
             "/api/v2/ai/providers/:id/test",
             post(ai_pi::ai_providers_test).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/ai/providers/:id/reset-health",
+            post(ai_pi::ai_providers_reset_health).layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route(
             "/api/v2/ai/analyze-event",

@@ -8,6 +8,7 @@ import {
   deleteAiProviderV2,
   fetchAiProvidersV2,
   probeAiProviderModelsV2,
+  resetAiProviderHealthV2,
   setDefaultAiProviderV2,
   testAiProviderV2,
   updateAiProviderV2,
@@ -65,6 +66,8 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
   const [provAllowPrivate, setProvAllowPrivate] = useState(false);
   const [provEnabled, setProvEnabled] = useState(true);
   const [provIsDefault, setProvIsDefault] = useState(true);
+  const [provIsFallback, setProvIsFallback] = useState(true);
+  const [provPriority, setProvPriority] = useState(100);
   const [provRpcBin, setProvRpcBin] = useState("");
   const [provContextWindow, setProvContextWindow] = useState(262144);
   const [provMaxTokens, setProvMaxTokens] = useState(2048);
@@ -105,7 +108,9 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
     setProvClearKey(false);
     setProvAllowPrivate(false);
     setProvEnabled(true);
-    setProvIsDefault(true);
+    setProvIsDefault(providers.length === 0);
+    setProvIsFallback(true);
+    setProvPriority(providers.length === 0 ? 10 : Math.min(999, (providers.length + 1) * 10));
     setProvRpcBin("");
     setProvContextWindow(262144);
     setProvMaxTokens(2048);
@@ -130,6 +135,8 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
     setProvAllowPrivate(Boolean(p.allow_private_network));
     setProvEnabled(Boolean(p.enabled));
     setProvIsDefault(Boolean(p.is_default));
+    setProvIsFallback(p.is_fallback !== false);
+    setProvPriority(typeof p.priority === "number" ? p.priority : 100);
     setProvRpcBin(p.rpc_bin_path || "");
     setProvContextWindow(p.context_window || 262144);
     setProvMaxTokens(p.max_tokens || 2048);
@@ -235,6 +242,8 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
       allow_private_network: provAllowPrivate,
       enabled: provEnabled,
       is_default: provIsDefault,
+      is_fallback: provIsFallback,
+      priority: Math.max(1, Math.min(999, Number(provPriority) || 100)),
       rpc_bin_path: provProtocol === "pi-rpc" ? provRpcBin.trim() : "",
       context_window: Number(provContextWindow) || 262144,
       max_tokens: Number(provMaxTokens) || 2048,
@@ -311,13 +320,50 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
     }
   }
 
+  async function handleResetHealth(id: string) {
+    setError("");
+    setNotice("");
+    try {
+      await resetAiProviderHealthV2(id);
+      setNotice(text(language, "已重置该模型通道的熔断与失败计数。", "Provider health & circuit breaker reset."));
+      await loadProviders();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const enabledProviders = providers.filter((p) => p.enabled);
+  const primaryProvider = enabledProviders.find((p) => p.is_default) || enabledProviders[0] || null;
+  const backupProviders = enabledProviders.filter(
+    (p) => p.id !== primaryProvider?.id && p.is_fallback !== false,
+  );
+
   return (
     <div className="lg-stack">
-      <div className="lg-notice">
-        {text(
-          language,
-          "未内置任何默认模型或厂商预设；配置名称、接口协议、访问地址、模型 ID 与 API Key 均需由您手动填写（API Key 通过中心主密钥 AES-GCM 加密落盘）。",
-          "No built-in models or vendor presets are included. Manually enter provider name, protocol, endpoint URL, model ID, and API Key (stored encrypted at rest).",
+      <div className={`lg-notice ${backupProviders.length > 0 ? "success" : ""}`}>
+        {primaryProvider ? (
+          <>
+            <strong>{text(language, "多通道容灾状态：", "Failover Status: ")}</strong>
+            {text(
+              language,
+              `主通道「${primaryProvider.name}」 · 备用容灾通道 ${backupProviders.length} 个。${
+                backupProviders.length > 0
+                  ? "主通道超时或连续异常时，系统将自动秒切备用通道并启用 3 分钟熔断保护。"
+                  : "建议再新增 1 个不同网络或厂商的备用模型（取消勾选「设为默认」并保持「作为备用通道」勾选），主通道超时即可自动无缝接管。"
+              }`,
+              `Primary "${primaryProvider.name}" · ${backupProviders.length} backup channel(s). ${
+                backupProviders.length > 0
+                  ? "Automatic failover & 3-min circuit breaker active."
+                  : "Add 1 more enabled provider with backup enabled for automatic failover."
+              }`,
+            )}
+          </>
+        ) : (
+          text(
+            language,
+            "未内置任何默认模型或厂商预设；配置名称、接口协议、访问地址、模型 ID 与 API Key 均需由您手动填写（API Key 通过中心主密钥 AES-GCM 加密落盘），支持配置多个备用通道自动容灾切换。",
+            "No built-in models or vendor presets are included. Manually configure primary and optional backup AI channels for automatic failover.",
+          )
         )}
       </div>
 
@@ -586,6 +632,19 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
                   onChange={(e) => setProvMaxToolTurns(Number(e.target.value))}
                 />
               </label>
+
+              <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                <span>{text(language, "备用优先级 (越小越优先)", "Failover Priority (lower=first)")}</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={999}
+                  step={1}
+                  className="lg-input mono"
+                  value={provPriority}
+                  onChange={(e) => setProvPriority(Number(e.target.value) || 100)}
+                />
+              </label>
             </div>
 
             <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
@@ -642,7 +701,16 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
                 checked={provIsDefault}
                 onChange={(e) => setProvIsDefault(e.target.checked)}
               />
-              {text(language, "设为默认模型", "Set as default")}
+              {text(language, "设为默认主通道", "Set as primary")}
+            </label>
+
+            <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <input
+                type="checkbox"
+                checked={provIsFallback}
+                onChange={(e) => setProvIsFallback(e.target.checked)}
+              />
+              {text(language, "作为备用容灾通道（主通道失败时自动切换）", "Participate in automatic failover")}
             </label>
 
             {editingProviderId && editingHasKey && (
@@ -702,13 +770,21 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {providers.map((p) => (
+                  {providers.map((p) => {
+                    const backupIdx = backupProviders.findIndex((b) => b.id === p.id);
+                    return (
                     <tr key={p.id}>
                       <td>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                           <strong>{p.name}</strong>
-                          {p.is_default && <span className="lg-badge low">{text(language, "默认", "Default")}</span>}
-                          {!p.enabled && <span className="lg-badge medium">{text(language, "已停用", "Disabled")}</span>}
+                          {p.is_default && <span className="lg-badge low">{text(language, "主通道", "Primary")}</span>}
+                          {!p.is_default && p.enabled && p.is_fallback !== false && (
+                            <span className="lg-badge medium">
+                              {text(language, `备用 #${backupIdx + 1} (P${p.priority ?? 100})`, `Backup #${backupIdx + 1} (P${p.priority ?? 100})`)}
+                            </span>
+                          )}
+                          {p.in_cooldown && <span className="lg-badge high">{text(language, "熔断冷却中", "Circuit Open")}</span>}
+                          {!p.enabled && <span className="lg-badge unknown">{text(language, "已停用", "Disabled")}</span>}
                         </div>
                         <small className="mono">
                           {p.protocol}
@@ -744,14 +820,35 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
                         </div>
                       </td>
                       <td style={{ fontSize: 12 }}>
-                        {p.last_test_ok === true ? (
-                          <span className="lg-badge low">{text(language, "正常", "OK")}</span>
-                        ) : p.last_test_ok === false ? (
-                          <span className="lg-badge high">{text(language, "异常", "Failed")}</span>
-                        ) : (
-                          <span className="lg-badge medium">{text(language, "未测试", "Untested")}</span>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          {p.last_test_ok === true ? (
+                            <span className="lg-badge low">{text(language, "连通正常", "OK")}</span>
+                          ) : p.last_test_ok === false ? (
+                            <span className="lg-badge high">{text(language, "测试异常", "Failed")}</span>
+                          ) : (
+                            <span className="lg-badge medium">{text(language, "未测试", "Untested")}</span>
+                          )}
+                          {typeof p.success_rate_pct === "number" && (
+                            <span className="lg-badge unknown mono">
+                              {text(language, `可用率 ${p.success_rate_pct}% (${p.total_successes}/${p.total_requests})`, `${p.success_rate_pct}% (${p.total_successes}/${p.total_requests})`)}
+                            </span>
+                          )}
+                          {(p.last_latency_ms ?? 0) > 0 && (
+                            <span className="mono" style={{ color: "var(--lg-muted)", fontSize: 11 }}>
+                              {p.last_latency_ms}ms
+                            </span>
+                          )}
+                        </div>
+                        {(p.total_failovers_from ?? 0) > 0 && (
+                          <div style={{ marginTop: 3, color: "var(--lg-muted)", fontSize: 11.5 }}>
+                            {text(language, `已触发故障转移 ${p.total_failovers_from} 次`, `Failed over ${p.total_failovers_from}x`)}
+                          </div>
                         )}
-                        {p.last_test_message && <div style={{ marginTop: 4 }}>{p.last_test_message}</div>}
+                        {(p.last_error || p.last_test_message) && (
+                          <div style={{ marginTop: 3, fontSize: 11.5, color: p.last_error ? "var(--lg-danger)" : "var(--lg-muted)" }}>
+                            {p.last_error || p.last_test_message}
+                          </div>
+                        )}
                       </td>
                       <td>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -760,7 +857,12 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
                           </button>
                           {!p.is_default && (
                             <button type="button" className="lg-btn sm" onClick={() => void handleSetDefaultProvider(p.id)}>
-                              <Star size={12} /> {text(language, "设为默认", "Default")}
+                              <Star size={12} /> {text(language, "设为主通道", "Primary")}
+                            </button>
+                          )}
+                          {(p.in_cooldown || (p.consecutive_failures ?? 0) > 0) && (
+                            <button type="button" className="lg-btn sm" onClick={() => void handleResetHealth(p.id)}>
+                              {text(language, "重置熔断", "Reset")}
                             </button>
                           )}
                           <button type="button" className="lg-btn sm primary" onClick={() => void handleTestProvider(p.id)}>
@@ -772,7 +874,8 @@ export function AiModelSettingsPanel({ language }: { language: Language }) {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

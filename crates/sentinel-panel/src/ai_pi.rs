@@ -71,6 +71,11 @@ pub(super) struct LoadedAiProvider {
     pub(super) api_key: String,
     pub(super) allow_private_network: bool,
     pub(super) enabled: bool,
+    pub(super) is_default: bool,
+    pub(super) is_fallback: bool,
+    pub(super) priority: i64,
+    pub(super) consecutive_failures: i64,
+    pub(super) cooldown_until: String,
     pub(super) rpc_bin_path: String,
     pub(super) context_window: i64,
     pub(super) max_tokens: i64,
@@ -101,6 +106,10 @@ pub(super) struct CreateAiProviderRequest {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub is_default: bool,
+    #[serde(default = "default_true")]
+    pub is_fallback: bool,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
     #[serde(default)]
     pub rpc_bin_path: String,
     #[serde(default = "default_context_window")]
@@ -226,6 +235,10 @@ fn default_auto() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_priority() -> i64 {
+    100
 }
 
 fn default_context_window() -> i64 {
@@ -832,9 +845,38 @@ fn map_loaded_provider_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(LoadedAiP
             timeout_seconds: r.get(14)?,
             max_tool_turns: r.get(15)?,
             system_prompt: r.get(16)?,
+            is_default: r.get::<_, i64>(17)? != 0,
+            is_fallback: r.get::<_, i64>(18)? != 0,
+            priority: r.get(19)?,
+            consecutive_failures: r.get(20)?,
+            cooldown_until: r.get(21)?,
         },
         r.get::<_, String>(6)?,
     ))
+}
+
+const LOADED_PROVIDER_SELECT_COLS: &str =
+    "id, name, protocol, COALESCE(NULLIF(endpoint_mode, ''), 'auto'), base_url, model, api_key_cipher,
+     allow_private_network, enabled, rpc_bin_path, context_window, max_tokens, temperature, top_p,
+     timeout_seconds, max_tool_turns, system_prompt,
+     COALESCE(is_default, 0), COALESCE(is_fallback, 1), COALESCE(priority, 100),
+     COALESCE(consecutive_failures, 0), COALESCE(cooldown_until, '')";
+
+fn decrypt_provider_secret(
+    state: &AppState,
+    provider: &mut LoadedAiProvider,
+    cipher: &str,
+) -> Result<(), String> {
+    if cipher.is_empty() {
+        provider.api_key = String::new();
+        return Ok(());
+    }
+    let bytes = state
+        .master_key
+        .decrypt_with_aad(&format!("ai-provider:{}", provider.id), cipher)
+        .map_err(|e| e.to_string())?;
+    provider.api_key = String::from_utf8_lossy(&bytes).to_string();
+    Ok(())
 }
 
 fn load_provider_with_secret(
@@ -843,9 +885,7 @@ fn load_provider_with_secret(
     require_enabled: bool,
     request_id: &str,
 ) -> Result<LoadedAiProvider, V2ApiError> {
-    let cols = "id, name, protocol, COALESCE(NULLIF(endpoint_mode, ''), 'auto'), base_url, model, api_key_cipher,
-                allow_private_network, enabled, rpc_bin_path, context_window, max_tokens, temperature, top_p,
-                timeout_seconds, max_tool_turns, system_prompt";
+    let cols = LOADED_PROVIDER_SELECT_COLS;
     let conn = state
         .repo
         .connection
@@ -857,7 +897,7 @@ fn load_provider_with_secret(
             &format!(
                 "SELECT {cols} FROM ai_providers
                  WHERE enabled = 1
-                 ORDER BY is_default DESC, updated_at DESC
+                 ORDER BY is_default DESC, COALESCE(priority, 100) ASC, updated_at DESC
                  LIMIT 1"
             ),
             [],
@@ -893,24 +933,250 @@ fn load_provider_with_secret(
         ));
     }
 
-    provider.api_key = if cipher.is_empty() {
-        String::new()
-    } else {
-        let bytes = state
-            .master_key
-            .decrypt_with_aad(&format!("ai-provider:{}", provider.id), &cipher)
-            .map_err(|e| {
-                V2ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "decrypt_failed",
-                    e.to_string(),
-                    request_id,
-                )
-            })?;
-        String::from_utf8_lossy(&bytes).to_string()
-    };
+    decrypt_provider_secret(state, &mut provider, &cipher).map_err(|e| {
+        V2ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "decrypt_failed",
+            e,
+            request_id,
+        )
+    })?;
 
     Ok(provider)
+}
+
+fn is_provider_in_cooldown(cooldown_until: &str, now_rfc3339: &str) -> bool {
+    let trimmed = cooldown_until.trim();
+    !trimmed.is_empty() && trimmed > now_rfc3339
+}
+
+/// Load ordered failover chain of enabled AI providers:
+/// - If `requested_provider_id` is explicit, tries it first, followed by healthy `is_fallback = 1` backups sorted by `priority ASC`.
+/// - Otherwise puts healthy default first, then healthy backups by `priority ASC`, and cooling-down providers last as emergency probe.
+pub(super) fn load_provider_failover_chain(
+    state: &AppState,
+    requested_provider_id: &str,
+) -> Vec<LoadedAiProvider> {
+    let req_id = requested_provider_id.trim();
+    if req_id.eq_ignore_ascii_case("offline") || req_id == OFFLINE_PROVIDER_ID {
+        return Vec::new();
+    }
+    let rows: Vec<(LoadedAiProvider, String)> = {
+        let Ok(conn) = state.repo.connection.lock() else {
+            return Vec::new();
+        };
+        let sql = format!(
+            "SELECT {LOADED_PROVIDER_SELECT_COLS} FROM ai_providers
+             WHERE enabled = 1
+             ORDER BY is_default DESC, COALESCE(priority, 100) ASC, updated_at DESC"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        stmt.query_map([], map_loaded_provider_row)
+            .ok()
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
+    };
+
+    let now_str = Utc::now().to_rfc3339();
+    let mut all_decrypted = Vec::new();
+    for (mut p, cipher) in rows {
+        if decrypt_provider_secret(state, &mut p, &cipher).is_ok() {
+            all_decrypted.push(p);
+        }
+    }
+
+    let mut ordered = Vec::new();
+    if !req_id.is_empty() {
+        if let Some(pos) = all_decrypted.iter().position(|p| p.id == req_id) {
+            ordered.push(all_decrypted.remove(pos));
+        }
+        let mut backups: Vec<LoadedAiProvider> = all_decrypted
+            .into_iter()
+            .filter(|p| p.is_fallback || p.is_default)
+            .collect();
+        backups.sort_by_key(|p| {
+            (
+                is_provider_in_cooldown(&p.cooldown_until, &now_str),
+                !p.is_default,
+                p.priority,
+                p.consecutive_failures,
+            )
+        });
+        ordered.extend(backups);
+    } else {
+        let mut eligible: Vec<LoadedAiProvider> = all_decrypted
+            .into_iter()
+            .filter(|p| p.is_default || p.is_fallback)
+            .collect();
+        eligible.sort_by_key(|p| {
+            (
+                is_provider_in_cooldown(&p.cooldown_until, &now_str),
+                !p.is_default,
+                p.priority,
+                p.consecutive_failures,
+            )
+        });
+        ordered = eligible;
+    }
+    ordered.truncate(4);
+    ordered
+}
+
+fn record_provider_call_outcome(
+    state: &AppState,
+    provider_id: &str,
+    ok: bool,
+    latency_ms: i64,
+    err_msg: &str,
+    failed_over_away: bool,
+) {
+    let Ok(conn) = state.repo.connection.lock() else {
+        return;
+    };
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    if ok {
+        let _ = conn.execute(
+            "UPDATE ai_providers
+             SET total_requests = COALESCE(total_requests, 0) + 1,
+                 total_successes = COALESCE(total_successes, 0) + 1,
+                 consecutive_failures = 0,
+                 cooldown_until = '',
+                 last_error = '',
+                 last_latency_ms = ?1
+             WHERE id = ?2",
+            params![latency_ms.max(0), provider_id],
+        );
+    } else {
+        let prev_fails: i64 = conn
+            .query_row(
+                "SELECT COALESCE(consecutive_failures, 0) FROM ai_providers WHERE id = ?1",
+                params![provider_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let next_fails = prev_fails.saturating_add(1);
+        let cooldown = if next_fails >= 3 {
+            (now + chrono::Duration::seconds(180)).to_rfc3339()
+        } else {
+            String::new()
+        };
+        let short_err = truncate_str(err_msg.trim(), 240);
+        let failover_inc = if failed_over_away { 1i64 } else { 0i64 };
+        let _ = conn.execute(
+            "UPDATE ai_providers
+             SET total_requests = COALESCE(total_requests, 0) + 1,
+                 consecutive_failures = ?1,
+                 cooldown_until = CASE WHEN ?2 != '' THEN ?2 ELSE COALESCE(cooldown_until, '') END,
+                 last_error = ?3,
+                 last_latency_ms = ?4,
+                 total_failovers_from = COALESCE(total_failovers_from, 0) + ?5
+             WHERE id = ?6",
+            params![
+                next_fails,
+                cooldown,
+                short_err,
+                latency_ms.max(0),
+                failover_inc,
+                provider_id,
+            ],
+        );
+        let _ = now_str;
+    }
+}
+
+pub(super) struct FailoverRunResult {
+    pub(super) text: String,
+    pub(super) tool_calls: usize,
+    pub(super) compacted: bool,
+    pub(super) trace: Vec<PiToolTraceEntry>,
+    pub(super) used_provider: LoadedAiProvider,
+    pub(super) failover_used: bool,
+    pub(super) failover_notes: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_pi_conversation_with_failover(
+    state: &AppState,
+    requested_provider_id: &str,
+    base_system_prompt: &str,
+    extra_system_suffix: &str,
+    history: &[(String, String)],
+    enable_tools: bool,
+    tool_ctx: &PiToolContext,
+    min_tool_turns: i64,
+) -> Result<FailoverRunResult, String> {
+    let chain = load_provider_failover_chain(state, requested_provider_id);
+    if chain.is_empty() {
+        return Err("尚未配置可用的 AI 模型通道".to_string());
+    }
+    let mut failover_notes: Vec<String> = Vec::new();
+    let total = chain.len();
+    for (idx, mut provider) in chain.into_iter().enumerate() {
+        if min_tool_turns > 0 && provider.max_tool_turns > 0 && provider.max_tool_turns < min_tool_turns
+        {
+            provider.max_tool_turns = min_tool_turns;
+        }
+        let mut sys = compose_system_prompt(base_system_prompt, &provider);
+        if !extra_system_suffix.is_empty() {
+            sys.push_str(extra_system_suffix);
+        }
+        let started = Instant::now();
+        match run_pi_conversation_with_trace(
+            state,
+            &provider,
+            &sys,
+            history,
+            enable_tools,
+            tool_ctx,
+        )
+        .await
+        {
+            Ok((text, tool_calls, compacted, trace)) => {
+                let elapsed = started.elapsed().as_millis() as i64;
+                record_provider_call_outcome(state, &provider.id, true, elapsed, "", false);
+                let failover_used = idx > 0;
+                if failover_used {
+                    tracing::info!(
+                        backup_provider = %provider.name,
+                        backup_model = %provider.model,
+                        attempts = idx + 1,
+                        "AI failover succeeded via backup channel"
+                    );
+                }
+                return Ok(FailoverRunResult {
+                    text,
+                    tool_calls,
+                    compacted,
+                    trace,
+                    used_provider: provider,
+                    failover_used,
+                    failover_notes,
+                });
+            }
+            Err(err) => {
+                let elapsed = started.elapsed().as_millis() as i64;
+                let has_next = idx + 1 < total;
+                record_provider_call_outcome(state, &provider.id, false, elapsed, &err, has_next);
+                let short_err = truncate_str(&err, 120);
+                tracing::warn!(
+                    provider = %provider.name,
+                    model = %provider.model,
+                    has_backup = has_next,
+                    error = %short_err,
+                    "AI provider call failed"
+                );
+                failover_notes.push(format!("{}（{}）", provider.name, short_err));
+            }
+        }
+    }
+    Err(format!(
+        "全部 {} 个可用 AI 通道均调用失败：{}",
+        total,
+        failover_notes.join(" → ")
+    ))
 }
 
 fn offline_virtual_provider() -> LoadedAiProvider {
@@ -924,6 +1190,11 @@ fn offline_virtual_provider() -> LoadedAiProvider {
         api_key: String::new(),
         allow_private_network: false,
         enabled: true,
+        is_default: false,
+        is_fallback: false,
+        priority: 999,
+        consecutive_failures: 0,
+        cooldown_until: String::new(),
         rpc_bin_path: String::new(),
         context_window: DEFAULT_CONTEXT_WINDOW,
         max_tokens: 2048,
@@ -1624,13 +1895,28 @@ pub(super) async fn ai_providers_list(
                         (api_key_cipher != '') AS has_key,
                         allow_private_network, enabled, is_default, rpc_bin_path,
                         context_window, max_tokens, temperature, top_p, timeout_seconds, max_tool_turns, system_prompt,
-                        last_test_at, last_test_ok, last_test_message, created_at, updated_at
+                        last_test_at, last_test_ok, last_test_message, created_at, updated_at,
+                        COALESCE(priority, 100), COALESCE(is_fallback, 1),
+                        COALESCE(consecutive_failures, 0), COALESCE(cooldown_until, ''),
+                        COALESCE(total_requests, 0), COALESCE(total_successes, 0),
+                        COALESCE(total_failovers_from, 0), COALESCE(last_error, ''),
+                        COALESCE(last_latency_ms, 0)
                  FROM ai_providers
-                 ORDER BY is_default DESC, updated_at DESC",
+                 ORDER BY is_default DESC, COALESCE(priority, 100) ASC, updated_at DESC",
             )
             .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        let now_str = Utc::now().to_rfc3339();
         let rows: Vec<Value> = stmt
             .query_map([], |r| {
+                let cooldown_until: String = r.get(26)?;
+                let in_cooldown = is_provider_in_cooldown(&cooldown_until, &now_str);
+                let total_req: i64 = r.get(27)?;
+                let total_ok: i64 = r.get(28)?;
+                let success_rate = if total_req > 0 {
+                    Some(((total_ok as f64 / total_req as f64) * 1000.0).round() / 10.0)
+                } else {
+                    None
+                };
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "name": r.get::<_, String>(1)?,
@@ -1655,6 +1941,17 @@ pub(super) async fn ai_providers_list(
                     "last_test_message": r.get::<_, String>(20)?,
                     "created_at": r.get::<_, String>(21)?,
                     "updated_at": r.get::<_, String>(22)?,
+                    "priority": r.get::<_, i64>(23)?,
+                    "is_fallback": r.get::<_, i64>(24)? != 0,
+                    "consecutive_failures": r.get::<_, i64>(25)?,
+                    "cooldown_until": cooldown_until,
+                    "in_cooldown": in_cooldown,
+                    "total_requests": total_req,
+                    "total_successes": total_ok,
+                    "success_rate_pct": success_rate,
+                    "total_failovers_from": r.get::<_, i64>(29)?,
+                    "last_error": r.get::<_, String>(30)?,
+                    "last_latency_ms": r.get::<_, i64>(31)?,
                 }))
             })
             .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?
@@ -1680,6 +1977,8 @@ struct NormalizedProviderInput {
     timeout_seconds: i64,
     max_tool_turns: i64,
     system_prompt: String,
+    priority: i64,
+    is_fallback: bool,
 }
 
 async fn validate_provider_input(
@@ -1738,6 +2037,7 @@ async fn validate_provider_input(
     let timeout_seconds = req.timeout_seconds.clamp(10, 600);
     let max_tool_turns = req.max_tool_turns.clamp(0, 12);
     let system_prompt: String = req.system_prompt.trim().chars().take(2000).collect();
+    let priority = req.priority.clamp(1, 999);
 
     Ok(NormalizedProviderInput {
         name,
@@ -1753,6 +2053,8 @@ async fn validate_provider_input(
         timeout_seconds,
         max_tool_turns,
         system_prompt,
+        priority,
+        is_fallback: req.is_fallback,
     })
 }
 
@@ -1773,6 +2075,8 @@ fn provider_summary_json(
         "allow_private_network": req.allow_private_network,
         "enabled": req.enabled,
         "is_default": req.is_default,
+        "is_fallback": norm.is_fallback,
+        "priority": norm.priority,
         "rpc_bin_path": norm.rpc_bin_path,
         "context_window": norm.context_window,
         "max_tokens": norm.max_tokens,
@@ -1838,9 +2142,9 @@ pub(super) async fn ai_providers_create(
         tx.execute(
             "INSERT INTO ai_providers
              (id, name, protocol, endpoint_mode, base_url, model, api_key_cipher, allow_private_network,
-              enabled, is_default, rpc_bin_path, context_window, max_tokens, temperature, top_p,
+              enabled, is_default, is_fallback, priority, rpc_bin_path, context_window, max_tokens, temperature, top_p,
               timeout_seconds, max_tool_turns, system_prompt, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)",
             params![
                 id,
                 norm.name,
@@ -1852,6 +2156,8 @@ pub(super) async fn ai_providers_create(
                 i64::from(req.allow_private_network),
                 i64::from(req.enabled),
                 i64::from(req.is_default),
+                i64::from(norm.is_fallback),
+                norm.priority,
                 norm.rpc_bin_path,
                 norm.context_window,
                 norm.max_tokens,
@@ -1985,10 +2291,11 @@ pub(super) async fn ai_providers_update(
             "UPDATE ai_providers
              SET name = ?1, protocol = ?2, endpoint_mode = ?3, base_url = ?4, model = ?5,
                  api_key_cipher = ?6, allow_private_network = ?7, enabled = ?8, is_default = ?9,
-                 rpc_bin_path = ?10, context_window = ?11, max_tokens = ?12, temperature = ?13,
-                 top_p = ?14, timeout_seconds = ?15, max_tool_turns = ?16, system_prompt = ?17,
-                 updated_at = ?18
-             WHERE id = ?19",
+                 is_fallback = ?10, priority = ?11,
+                 rpc_bin_path = ?12, context_window = ?13, max_tokens = ?14, temperature = ?15,
+                 top_p = ?16, timeout_seconds = ?17, max_tool_turns = ?18, system_prompt = ?19,
+                 updated_at = ?20
+             WHERE id = ?21",
             params![
                 norm.name,
                 norm.protocol,
@@ -1999,6 +2306,8 @@ pub(super) async fn ai_providers_update(
                 i64::from(req.allow_private_network),
                 i64::from(req.enabled),
                 i64::from(req.is_default),
+                i64::from(norm.is_fallback),
+                norm.priority,
                 norm.rpc_bin_path,
                 norm.context_window,
                 norm.max_tokens,
@@ -2124,6 +2433,53 @@ pub(super) async fn ai_providers_set_default(
     Ok(json_with_request_id(
         &request_id,
         json!({ "default_provider_id": id.trim() }),
+    ))
+}
+
+pub(super) async fn ai_providers_reset_health(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !matches!(actor.role, UserRole::Admin) {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "仅管理员可重置模型健康与熔断状态",
+            &request_id,
+        ));
+    }
+
+    let updated = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        conn.execute(
+            "UPDATE ai_providers
+             SET consecutive_failures = 0, cooldown_until = '', last_error = ''
+             WHERE id = ?1",
+            params![id.trim()],
+        )
+        .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?
+    };
+    if updated == 0 {
+        return Err(V2ApiError::new(
+            StatusCode::NOT_FOUND,
+            "provider_not_found",
+            "模型配置不存在",
+            &request_id,
+        ));
+    }
+    Ok(json_with_request_id(
+        &request_id,
+        json!({ "ok": true, "provider_id": id.trim() }),
     ))
 }
 
@@ -4592,29 +4948,18 @@ async fn run_pi_completion(
     enable_tools: bool,
 ) -> Result<(String, usize, bool), String> {
     let history = vec![("user".to_string(), user_prompt.to_string())];
-    run_pi_conversation(
+    let res = run_pi_conversation_with_failover(
         state,
-        provider,
+        &provider.id,
         system_prompt,
+        "",
         &history,
         enable_tools,
         &PiToolContext::default(),
+        0,
     )
-    .await
-}
-
-pub(super) async fn run_pi_conversation(
-    state: &AppState,
-    provider: &LoadedAiProvider,
-    system_prompt: &str,
-    history: &[(String, String)],
-    enable_tools: bool,
-    tool_ctx: &PiToolContext,
-) -> Result<(String, usize, bool), String> {
-    let (text, calls, compacted, _trace) =
-        run_pi_conversation_with_trace(state, provider, system_prompt, history, enable_tools, tool_ctx)
-            .await?;
-    Ok((text, calls, compacted))
+    .await?;
+    Ok((res.text, res.tool_calls, res.compacted))
 }
 
 enum PiLoopError {

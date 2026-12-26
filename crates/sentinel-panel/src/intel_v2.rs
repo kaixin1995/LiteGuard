@@ -4,13 +4,15 @@ use super::auth_handlers::{
 };
 use super::auth_repo::AuditLogEntry;
 use super::auth_v2::{effective_client_ip, UserRole};
+use super::fleet_v2::verify_v2_agent_request;
 use super::notify_v2::is_non_public_ip;
 use super::{sqlite_lock_error, AppState, PanelApiError};
+use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use axum::Json;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use reqwest::redirect::Policy;
 use rusqlite::{params, Connection, OptionalExtension};
 use sentinel_core::control_plane::unwrap_mapped_ip;
@@ -21,8 +23,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration as StdDuration;
 use uuid::Uuid;
 
-const MAX_FEED_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FEED_BODY_BYTES: usize = 6 * 1024 * 1024;
 const MAX_INDICATORS_PER_FEED: usize = 25_000;
+const SETTING_INTEL_BUNDLE_VERSION: &str = "threat_intel_bundle_version";
+const SETTING_INTEL_LAST_AUTO_SYNC: &str = "threat_intel_last_auto_sync_at";
+const SETTING_UPSTREAM_FEEDS_SEEDED: &str = "upstream_feeds_seeded_v1";
 
 #[derive(Debug, Clone)]
 pub(super) struct ParsedIndicator {
@@ -294,6 +299,16 @@ pub(super) fn humanize_crowdsec_scenario(scenario: &str) -> &'static str {
         "全端口横向扫描探测源"
     } else if lower.contains("sbl") || lower.contains("spamhaus") {
         "Spamhaus DROP 恶意僵尸网络/黑产网段"
+    } else if lower.contains("firehol") {
+        "FireHOL Level 1 综合高危威胁网段"
+    } else if lower.contains("feodo") {
+        "Abuse.ch Feodo 僵尸网络 C2 控制服务器"
+    } else if lower.contains("ipsum") {
+        "IPsum 多引擎确认恶意攻击源 IP"
+    } else if lower.contains("malware_hash") || lower.contains("signature-base") || lower.contains("loki") {
+        "恶意软件/木马/挖矿病毒 SHA256 特征"
+    } else if lower.contains("c2_ioc") || lower.contains("c2-") {
+        "恶意远控 C2 域名/服务器指标"
     } else if lower.contains("emerging") || lower.contains("compromised") {
         "EmergingThreats 已被攻陷的恶意跳板 IP"
     } else if lower.is_empty() {
@@ -301,6 +316,29 @@ pub(super) fn humanize_crowdsec_scenario(scenario: &str) -> &'static str {
     } else {
         "社区联合威胁情报封禁目标"
     }
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_ioc_domain(s: &str) -> bool {
+    let trimmed = s.trim().trim_end_matches('.');
+    if trimmed.len() < 4 || trimmed.len() > 253 || !trimmed.contains('.') {
+        return false;
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 pub(super) fn parse_feed_indicators(text: &str, provider_kind: &str) -> Vec<ParsedIndicator> {
@@ -355,10 +393,34 @@ pub(super) fn parse_feed_indicators(text: &str, provider_kind: &str) -> Vec<Pars
         } else {
             (line, "")
         };
-        let token = left.split_whitespace().next().unwrap_or("");
+        let mut parts = left.split_whitespace();
+        let token = parts.next().unwrap_or("");
         if token.is_empty() {
             continue;
         }
+
+        // Malware SHA256 virus hash feed (e.g. Neo23x0/signature-base hash-iocs.txt: `<sha256>;<comment>`)
+        if provider_kind == "malware_hash_feed" {
+            let lower_tok = token.to_ascii_lowercase();
+            if is_valid_sha256_hex(&lower_tok) {
+                let reason = if comment.is_empty() {
+                    "已知恶意软件/木马病毒 SHA256 特征".to_string()
+                } else {
+                    comment.chars().take(160).collect()
+                };
+                out.push(ParsedIndicator {
+                    indicator_type: "sha256".to_string(),
+                    value: lower_tok,
+                    network_cidr: String::new(),
+                    scenario: "malware_hash_feed".to_string(),
+                    reason,
+                    confidence: "high".to_string(),
+                });
+            }
+            continue;
+        }
+
+        // IPsum `ip\tscore` or bare IP/CIDR
         if token.contains('/') {
             if let Some((norm_cidr, _, _)) = safe_cidr_network_and_prefix(token) {
                 let scenario = if comment.is_empty() {
@@ -377,19 +439,44 @@ pub(super) fn parse_feed_indicators(text: &str, provider_kind: &str) -> Vec<Pars
             }
         } else if let Ok(ip) = token.parse::<IpAddr>() {
             let norm = unwrap_mapped_ip(ip).to_string();
-            let scenario = if comment.is_empty() {
-                provider_kind.to_string()
-            } else {
+            let extra_score = parts.next().unwrap_or("");
+            let scenario = if !comment.is_empty() {
                 comment.chars().take(120).collect()
+            } else if provider_kind == "ipsum_l3" && !extra_score.is_empty() {
+                format!("ipsum/lists-{extra_score}")
+            } else {
+                provider_kind.to_string()
+            };
+            let reason = if provider_kind == "ipsum_l3" && !extra_score.is_empty() {
+                format!("IPsum 被 {extra_score} 家国际威胁黑名单同时标记的恶意攻击源")
+            } else {
+                humanize_crowdsec_scenario(&scenario).to_string()
             };
             out.push(ParsedIndicator {
                 indicator_type: "ip".to_string(),
                 value: norm,
                 network_cidr: String::new(),
-                reason: humanize_crowdsec_scenario(&scenario).to_string(),
+                reason,
                 scenario,
                 confidence: "high".to_string(),
             });
+        } else if provider_kind == "c2_ioc_feed" {
+            let lower_tok = token.to_ascii_lowercase();
+            if is_valid_ioc_domain(&lower_tok) {
+                let reason = if comment.is_empty() {
+                    "已知远控 C2 恶意域名".to_string()
+                } else {
+                    comment.chars().take(160).collect()
+                };
+                out.push(ParsedIndicator {
+                    indicator_type: "domain".to_string(),
+                    value: lower_tok,
+                    network_cidr: String::new(),
+                    scenario: "c2_ioc_feed".to_string(),
+                    reason,
+                    confidence: "high".to_string(),
+                });
+            }
         }
     }
     out
@@ -515,14 +602,6 @@ pub(super) fn lookup_ip_intel(conn: &Connection, raw_ip: &str) -> Vec<Value> {
 fn preset_feed_catalog() -> Vec<Value> {
     vec![
         json!({
-            "key": "crowdsec_lapi",
-            "name": "CrowdSec 本地决策引擎 (LAPI)",
-            "provider_kind": "crowdsec_lapi",
-            "url": "http://127.0.0.1:8080/v1/decisions",
-            "allow_private_network": true,
-            "description": "直接同步本机或内网 CrowdSec LAPI /v1/decisions 决策列表，获取 SSH 暴力破解、Web 漏洞扫描等社区实时情报（需填写 Bouncer X-Api-Key）。"
-        }),
-        json!({
             "key": "spamhaus_drop",
             "name": "Spamhaus DROP 高危黑产网段",
             "provider_kind": "spamhaus_drop",
@@ -531,12 +610,60 @@ fn preset_feed_catalog() -> Vec<Value> {
             "description": "权威公开恶意网络列表，自动识别并拦截已知僵尸网络/控制节点 CIDR，内置 /16 安全前缀上限防误伤。"
         }),
         json!({
+            "key": "firehol_level1",
+            "name": "FireHOL Level 1 综合威胁网段",
+            "provider_kind": "firehol_level1",
+            "url": "https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_level1.netset",
+            "allow_private_network": false,
+            "description": "汇聚 Spamhaus、Feodo、DShield、勒索软件与高危扫描源的精选高置信度网段列表（极低误报）。"
+        }),
+        json!({
             "key": "emerging_threats",
             "name": "EmergingThreats 已失陷攻击源 IP",
             "provider_kind": "emerging_threats",
             "url": "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
             "allow_private_network": false,
-            "description": "追踪全球公开扫描与入侵跳板 IP，自动丰富面板告警背景。"
+            "description": "追踪全球公开扫描与入侵跳板 IP，自动丰富面板告警背景并推送至各节点。"
+        }),
+        json!({
+            "key": "feodo_tracker",
+            "name": "Abuse.ch Feodo 僵尸网络 C2",
+            "provider_kind": "feodo_tracker",
+            "url": "https://feodotracker.abuse.ch/downloads/ipblocklist.txt",
+            "allow_private_network": false,
+            "description": "Abuse.ch 实时追踪的僵尸网络控制服务器（C2）IP 黑名单。"
+        }),
+        json!({
+            "key": "ipsum_l3",
+            "name": "IPsum L3 多引擎确认攻击 IP",
+            "provider_kind": "ipsum_l3",
+            "url": "https://cdn.jsdelivr.net/gh/stamparm/ipsum@master/levels/3.txt",
+            "allow_private_network": false,
+            "description": "每日自动汇总全球 30+ 情报源，仅收录被 3 家以上独立黑名单共同确认的恶意公网 IP。"
+        }),
+        json!({
+            "key": "signature_base_hashes",
+            "name": "Signature-Base 恶意软件/木马病毒库 (SHA256)",
+            "provider_kind": "malware_hash_feed",
+            "url": "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/iocs/hash-iocs.txt",
+            "allow_private_network": false,
+            "description": "Florian Roth (LOKI/Thor) 开源恶意软件与 APT/WebShell/挖矿哈希病毒库，自动下发至 Agent 本地秒级查杀隔离。"
+        }),
+        json!({
+            "key": "signature_base_c2",
+            "name": "Signature-Base 远控 C2 指标库",
+            "provider_kind": "c2_ioc_feed",
+            "url": "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/iocs/c2-iocs.txt",
+            "allow_private_network": false,
+            "description": "追踪恶意远控服务器 IP 与 C2 域名，用于识别服务器异常外联回连。"
+        }),
+        json!({
+            "key": "crowdsec_lapi",
+            "name": "CrowdSec 本地决策引擎 (LAPI)",
+            "provider_kind": "crowdsec_lapi",
+            "url": "http://127.0.0.1:8080/v1/decisions",
+            "allow_private_network": true,
+            "description": "直接同步本机或内网 CrowdSec LAPI /v1/decisions 决策列表，获取 SSH 暴力破解、Web 漏洞扫描等社区实时情报（需填写 Bouncer X-Api-Key）。"
         }),
         json!({
             "key": "manual_crowdsec_sample",
@@ -556,7 +683,12 @@ fn normalize_provider_kind(raw: &str, request_id: &str) -> Result<String, V2ApiE
         "crowdsec_lapi"
             | "crowdsec_blocklist"
             | "spamhaus_drop"
+            | "firehol_level1"
             | "emerging_threats"
+            | "feodo_tracker"
+            | "ipsum_l3"
+            | "malware_hash_feed"
+            | "c2_ioc_feed"
             | "ai_butler_kb"
             | "manual"
             | "custom_cidr_list"
@@ -572,6 +704,117 @@ fn normalize_provider_kind(raw: &str, request_id: &str) -> Result<String, V2ApiE
     }
 }
 
+pub(super) fn read_intel_bundle_version(conn: &Connection) -> u64 {
+    conn.query_row(
+        "SELECT value FROM panel_settings WHERE key = ?1",
+        params![SETTING_INTEL_BUNDLE_VERSION],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|s| s.trim().parse::<u64>().ok())
+    .unwrap_or(0)
+}
+
+pub(super) fn bump_intel_bundle_version(conn: &Connection) -> u64 {
+    let next = read_intel_bundle_version(conn).saturating_add(1).max(1);
+    let now = Utc::now().to_rfc3339();
+    let _ = conn.execute(
+        "INSERT INTO panel_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![SETTING_INTEL_BUNDLE_VERSION, next.to_string(), now],
+    );
+    next
+}
+
+/// Idempotently pre-seed verified, zero-API-key authoritative upstream Threat Intel & Virus Hash feeds once.
+/// Respects subsequent user edits/deletions (tracked via `upstream_feeds_seeded_v1`).
+pub(super) fn ensure_default_upstream_feeds_seeded(conn: &Connection) -> Result<usize, rusqlite::Error> {
+    let already_seeded: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM panel_settings WHERE key = ?1",
+            params![SETTING_UPSTREAM_FEEDS_SEEDED],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    if already_seeded {
+        return Ok(0);
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let defaults: &[(&str, &str, &str, &str, i64)] = &[
+        (
+            "builtin-spamhaus-drop",
+            "Spamhaus DROP 高危黑产网段",
+            "spamhaus_drop",
+            "https://www.spamhaus.org/drop/drop.txt",
+            21_600,
+        ),
+        (
+            "builtin-firehol-level1",
+            "FireHOL Level 1 综合威胁网段",
+            "firehol_level1",
+            "https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_level1.netset",
+            21_600,
+        ),
+        (
+            "builtin-emerging-threats",
+            "EmergingThreats 已失陷攻击源 IP",
+            "emerging_threats",
+            "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
+            21_600,
+        ),
+        (
+            "builtin-feodo-tracker",
+            "Abuse.ch Feodo 僵尸网络 C2",
+            "feodo_tracker",
+            "https://feodotracker.abuse.ch/downloads/ipblocklist.txt",
+            21_600,
+        ),
+        (
+            "builtin-ipsum-l3",
+            "IPsum L3 多引擎确认攻击 IP",
+            "ipsum_l3",
+            "https://cdn.jsdelivr.net/gh/stamparm/ipsum@master/levels/3.txt",
+            43_200,
+        ),
+        (
+            "builtin-signature-base-hashes",
+            "Signature-Base 恶意软件/木马病毒库 (SHA256)",
+            "malware_hash_feed",
+            "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/iocs/hash-iocs.txt",
+            43_200,
+        ),
+        (
+            "builtin-signature-base-c2",
+            "Signature-Base 远控 C2 指标库",
+            "c2_ioc_feed",
+            "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/iocs/c2-iocs.txt",
+            43_200,
+        ),
+    ];
+
+    let mut inserted = 0usize;
+    for (id, name, kind, url, interval) in defaults {
+        let rows = conn.execute(
+            "INSERT OR IGNORE INTO threat_intel_feeds
+             (id, name, provider_kind, url, api_key_cipher, allow_private_network, enabled, sync_interval_seconds,
+              last_sync_at, last_status, last_error, indicator_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, '', 0, 1, ?5, NULL, 'pending', '', 0, ?6, ?6)",
+            params![id, name, kind, url, interval, now],
+        )?;
+        inserted += rows;
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO panel_settings (key, value, updated_at) VALUES (?1, 'true', ?2)",
+        params![SETTING_UPSTREAM_FEEDS_SEEDED, now],
+    )?;
+    Ok(inserted)
+}
+
 pub(super) async fn intel_summary(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -579,7 +822,20 @@ pub(super) async fn intel_summary(
     let request_id = request_id_from_headers(&headers);
     let _ = require_session(&state, &headers, &request_id).await?;
 
-    let (feed_count, enabled_feeds, indicator_count, top_scenarios, recent_hits, kb_entries) = {
+    let (
+        feed_count,
+        enabled_feeds,
+        indicator_count,
+        ip_count,
+        cidr_count,
+        hash_count,
+        domain_count,
+        bundle_version,
+        last_auto_sync_at,
+        top_scenarios,
+        recent_hits,
+        kb_entries,
+    ) = {
         let conn = state
             .repo
             .connection
@@ -601,6 +857,45 @@ pub(super) async fn intel_summary(
                 r.get(0)
             })
             .unwrap_or(0);
+        let ip_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM threat_intel_indicators WHERE indicator_type = 'ip'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let cidr_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM threat_intel_indicators WHERE indicator_type = 'cidr'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let hash_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM threat_intel_indicators WHERE indicator_type = 'sha256'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let domain_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM threat_intel_indicators WHERE indicator_type = 'domain'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let bundle_version = read_intel_bundle_version(&conn);
+        let last_auto_sync_at: Option<String> = conn
+            .query_row(
+                "SELECT value FROM panel_settings WHERE key = ?1",
+                params![SETTING_INTEL_LAST_AUTO_SYNC],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
 
         let mut scen_stmt = conn
             .prepare(
@@ -669,6 +964,12 @@ pub(super) async fn intel_summary(
             feed_count,
             enabled_feeds,
             indicator_count,
+            ip_count,
+            cidr_count,
+            hash_count,
+            domain_count,
+            bundle_version,
+            last_auto_sync_at,
             top_scenarios,
             recent_hits,
             kb_entries,
@@ -681,6 +982,13 @@ pub(super) async fn intel_summary(
             "feed_count": feed_count,
             "enabled_feeds": enabled_feeds,
             "indicator_count": indicator_count,
+            "ip_count": ip_count,
+            "cidr_count": cidr_count,
+            "hash_count": hash_count,
+            "domain_count": domain_count,
+            "bundle_version": bundle_version,
+            "auto_sync_enabled": true,
+            "last_auto_sync_at": last_auto_sync_at,
             "top_scenarios": top_scenarios,
             "recent_hits": recent_hits,
             "kb_entries": kb_entries,
@@ -1156,6 +1464,7 @@ pub(super) async fn intel_feeds_sync(
         .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
         tx.commit()
             .map_err(|e| V2ApiError::from_panel_error(e.into(), &request_id))?;
+        let _ = bump_intel_bundle_version(&conn);
     }
 
     let client_ip =
@@ -1735,6 +2044,9 @@ pub(super) fn upsert_ai_threat_kb_internal(
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    if added_indicators > 0 {
+        let _ = bump_intel_bundle_version(&conn);
+    }
 
     Ok(json!({
         "ok": true,
@@ -1746,15 +2058,25 @@ pub(super) fn upsert_ai_threat_kb_internal(
     }))
 }
 
-/// Sync all enabled remote threat intelligence feeds (CrowdSec LAPI, Spamhaus DROP, EmergingThreats, etc.).
+/// Sync all enabled remote threat intelligence feeds (or only those due by `sync_interval_seconds`).
 pub(super) async fn sync_all_enabled_feeds_internal(state: &AppState) -> Value {
-    let feeds: Vec<(String, String, String, String, String, bool)> = {
+    sync_enabled_feeds_internal(state, false).await
+}
+
+pub(super) async fn sync_due_enabled_feeds_internal(state: &AppState) -> Value {
+    sync_enabled_feeds_internal(state, true).await
+}
+
+async fn sync_enabled_feeds_internal(state: &AppState, due_only: bool) -> Value {
+    type FeedRow = (String, String, String, String, String, bool, i64, Option<String>);
+    let feeds: Vec<FeedRow> = {
         let Ok(conn) = state.repo.connection.lock() else {
             return json!({ "ok": false, "error": "db_lock" });
         };
         let mut out = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, name, provider_kind, url, api_key_cipher, allow_private_network
+            "SELECT id, name, provider_kind, url, api_key_cipher, allow_private_network,
+                    sync_interval_seconds, last_sync_at
              FROM threat_intel_feeds
              WHERE enabled = 1 AND provider_kind NOT IN ('manual', 'ai_butler_kb') AND url != ''",
         ) {
@@ -1766,17 +2088,44 @@ pub(super) async fn sync_all_enabled_feeds_internal(state: &AppState) -> Value {
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, i64>(5)? != 0,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
                 ))
             }) {
-                out.extend(rows.flatten());
+                let now_utc = Utc::now();
+                for row in rows.flatten() {
+                    if due_only {
+                        let interval = row.6.clamp(300, 86_400);
+                        let is_due = row
+                            .7
+                            .as_deref()
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| now_utc - dt.with_timezone(&Utc) >= Duration::seconds(interval))
+                            .unwrap_or(true);
+                        if !is_due {
+                            continue;
+                        }
+                    }
+                    out.push(row);
+                }
             }
         }
         out
     };
 
+    if feeds.is_empty() {
+        return json!({
+            "ok": true,
+            "feeds_synced": 0,
+            "total_indicators": 0,
+            "results": [],
+        });
+    }
+
     let mut results = Vec::new();
     let mut synced_total = 0i64;
-    for (feed_id, name, kind, url, cipher, allow_private) in feeds {
+    let mut any_ok = false;
+    for (feed_id, name, kind, url, cipher, allow_private, _, _) in feeds {
         let api_key = if cipher.is_empty() {
             None
         } else {
@@ -1799,10 +2148,12 @@ pub(super) async fn sync_all_enabled_feeds_internal(state: &AppState) -> Value {
             results.push(json!({ "feed_id": feed_id, "name": name, "ok": false, "error": msg }));
             continue;
         };
-        let Ok(client) = build_pinned_http_client(&parsed_url, &addrs, 15) else {
+        let Ok(client) = build_pinned_http_client(&parsed_url, &addrs, 20) else {
             continue;
         };
-        let mut req = client.get(parsed_url);
+        let mut req = client
+            .get(parsed_url)
+            .header(reqwest::header::USER_AGENT, "LiteGuard-Panel/0.11");
         if let Some(key) = api_key {
             if kind == "crowdsec_lapi" || url.contains("/v1/decisions") {
                 req = req.header("X-Api-Key", key);
@@ -1829,7 +2180,7 @@ pub(super) async fn sync_all_enabled_feeds_internal(state: &AppState) -> Value {
             .content_length()
             .is_some_and(|len| len as usize > MAX_FEED_BODY_BYTES)
         {
-            let msg = "响应超过 4 MiB 上限";
+            let msg = "响应超过 6 MiB 上限";
             let _ = record_feed_sync_error(state, &feed_id, msg);
             results.push(json!({ "feed_id": feed_id, "name": name, "ok": false, "error": msg }));
             continue;
@@ -1841,7 +2192,7 @@ pub(super) async fn sync_all_enabled_feeds_internal(state: &AppState) -> Value {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
                     if bytes.len().saturating_add(chunk.len()) > MAX_FEED_BODY_BYTES {
-                        body_err = Some("响应超过 4 MiB 上限".to_string());
+                        body_err = Some("响应超过 6 MiB 上限".to_string());
                         break;
                     }
                     bytes.extend_from_slice(&chunk);
@@ -1896,13 +2247,279 @@ pub(super) async fn sync_all_enabled_feeds_internal(state: &AppState) -> Value {
             }
         }
         synced_total += count;
+        any_ok = true;
         results.push(json!({ "feed_id": feed_id, "name": name, "ok": true, "indicator_count": count }));
+    }
+
+    let mut bundle_version = 0u64;
+    if any_ok {
+        if let Ok(conn) = state.repo.connection.lock() {
+            bundle_version = bump_intel_bundle_version(&conn);
+            let now = Utc::now().to_rfc3339();
+            let _ = conn.execute(
+                "INSERT INTO panel_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![SETTING_INTEL_LAST_AUTO_SYNC, now, now],
+            );
+        }
     }
 
     json!({
         "ok": true,
         "feeds_synced": results.len(),
         "total_indicators": synced_total,
+        "bundle_version": bundle_version,
         "results": results,
     })
+}
+
+pub(super) async fn intel_feeds_sync_all(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !matches!(actor.role, UserRole::Admin | UserRole::Operator) {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "仅管理员或运维员可批量同步上游威胁情报源",
+            &request_id,
+        ));
+    }
+
+    let result = sync_all_enabled_feeds_internal(&state).await;
+    let client_ip =
+        effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&actor.id),
+            actor: &actor.username,
+            action: "intel_feeds_sync_all",
+            target_type: "threat_intel_feed",
+            target_id: "all",
+            result: "success",
+            detail: result.clone(),
+            source_ip: &client_ip,
+            request_id: &request_id,
+        })
+        .await;
+
+    Ok(json_with_request_id(&request_id, result))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct AgentThreatIntelSyncRequest {
+    #[serde(default)]
+    current_version: u64,
+}
+
+/// Authenticated Agent sync endpoint delivering a compact, anti-lockout-filtered bundle of:
+/// - Malware SHA256 virus signatures (`malicious_sha256`)
+/// - Malicious public attacker IPs & CIDRs (`malicious_ips`, `malicious_cidrs`)
+/// - Known C2 domains (`malicious_domains`)
+pub(super) async fn agent_threat_intel_sync(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    method: Method,
+    body: Bytes,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let path = "/api/v2/agent/threat-intel";
+    let _auth = verify_v2_agent_request(
+        &state,
+        remote_addr.ip(),
+        &headers,
+        path,
+        method.as_str(),
+        &body,
+        &request_id,
+    )
+    .await?;
+    let req: AgentThreatIntelSyncRequest = if body.is_empty() {
+        AgentThreatIntelSyncRequest { current_version: 0 }
+    } else {
+        serde_json::from_slice(&body).unwrap_or(AgentThreatIntelSyncRequest { current_version: 0 })
+    };
+
+    let payload = {
+        let conn = state
+            .repo
+            .connection
+            .lock()
+            .map_err(sqlite_lock_error)
+            .map_err(|e| V2ApiError::from_panel_error(e, &request_id))?;
+        let version = read_intel_bundle_version(&conn);
+        if version == 0 {
+            return Ok(json_with_request_id(
+                &request_id,
+                json!({ "unchanged": true, "version": 0 }),
+            ));
+        }
+        if req.current_version >= version {
+            return Ok(json_with_request_id(
+                &request_id,
+                json!({ "unchanged": true, "version": version }),
+            ));
+        }
+
+        let protected = collect_protected_ips_for_kb(&conn);
+
+        // 1. Malware SHA256 virus hashes (up to 6,000 compact entries)
+        let mut hashes: Vec<Value> = Vec::new();
+        let mut seen_hashes = BTreeSet::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT i.value, i.reason
+             FROM threat_intel_indicators i
+             JOIN threat_intel_feeds f ON f.id = i.feed_id
+             WHERE f.enabled = 1 AND i.indicator_type = 'sha256'
+             LIMIT 6500",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (h, reason) in rows.flatten() {
+                    let clean = h.trim().to_ascii_lowercase();
+                    if is_valid_sha256_hex(&clean) && seen_hashes.insert(clean.clone()) {
+                        hashes.push(json!({
+                            "sha256": clean,
+                            "label": reason.chars().take(100).collect::<String>(),
+                        }));
+                        if hashes.len() >= 6000 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Malicious public IPs (prioritizing ai_butler_kb, feodo_tracker, emerging_threats, c2_ioc_feed, crowdsec, then ipsum_l3)
+        let mut ips: Vec<Value> = Vec::new();
+        let mut seen_ips = BTreeSet::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT i.value, f.provider_kind, i.scenario, i.reason
+             FROM threat_intel_indicators i
+             JOIN threat_intel_feeds f ON f.id = i.feed_id
+             WHERE f.enabled = 1 AND i.indicator_type = 'ip'
+             ORDER BY CASE f.provider_kind
+               WHEN 'ai_butler_kb' THEN 0
+               WHEN 'feodo_tracker' THEN 1
+               WHEN 'c2_ioc_feed' THEN 2
+               WHEN 'crowdsec_lapi' THEN 3
+               WHEN 'emerging_threats' THEN 4
+               ELSE 5
+             END ASC
+             LIMIT 8000",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                for (val, kind, scen, reason) in rows.flatten() {
+                    let Ok(parsed_ip) = val.trim().parse::<IpAddr>() else {
+                        continue;
+                    };
+                    if is_protected_against_kb(parsed_ip, &protected) {
+                        continue;
+                    }
+                    let norm = unwrap_mapped_ip(parsed_ip).to_string();
+                    if seen_ips.insert(norm.clone()) {
+                        ips.push(json!({
+                            "ip": norm,
+                            "provider": kind,
+                            "scenario": scen.chars().take(80).collect::<String>(),
+                            "reason": reason.chars().take(120).collect::<String>(),
+                        }));
+                        if ips.len() >= 6000 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Malicious CIDRs (Spamhaus DROP + FireHOL Level 1, anti-lockout filtered)
+        let mut cidrs: Vec<Value> = Vec::new();
+        let mut seen_cidrs = BTreeSet::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT i.network_cidr, f.provider_kind, i.scenario, i.reason
+             FROM threat_intel_indicators i
+             JOIN threat_intel_feeds f ON f.id = i.feed_id
+             WHERE f.enabled = 1 AND i.indicator_type = 'cidr'
+             LIMIT 3500",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                for (cidr_raw, kind, scen, reason) in rows.flatten() {
+                    let Some((norm_cidr, net_ip, prefix)) = safe_cidr_network_and_prefix(&cidr_raw)
+                    else {
+                        continue;
+                    };
+                    if is_cidr_protected_against_kb(net_ip, prefix, &protected) {
+                        continue;
+                    }
+                    if seen_cidrs.insert(norm_cidr.clone()) {
+                        cidrs.push(json!({
+                            "cidr": norm_cidr,
+                            "provider": kind,
+                            "scenario": scen.chars().take(80).collect::<String>(),
+                            "reason": reason.chars().take(120).collect::<String>(),
+                        }));
+                        if cidrs.len() >= 2500 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Malicious C2 domains
+        let mut domains: Vec<String> = Vec::new();
+        let mut seen_domains = BTreeSet::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT i.value
+             FROM threat_intel_indicators i
+             JOIN threat_intel_feeds f ON f.id = i.feed_id
+             WHERE f.enabled = 1 AND i.indicator_type = 'domain'
+             LIMIT 2500",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for dom in rows.flatten() {
+                    let clean = dom.trim().to_ascii_lowercase();
+                    if is_valid_ioc_domain(&clean) && seen_domains.insert(clean.clone()) {
+                        domains.push(clean);
+                        if domains.len() >= 2000 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        json!({
+            "unchanged": false,
+            "version": version,
+            "updated_at": Utc::now().to_rfc3339(),
+            "malicious_sha256": hashes,
+            "malicious_ips": ips,
+            "malicious_cidrs": cidrs,
+            "malicious_domains": domains,
+        })
+    };
+
+    Ok(json_with_request_id(&request_id, payload))
 }

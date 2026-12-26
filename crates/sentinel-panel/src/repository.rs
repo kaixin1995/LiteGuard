@@ -91,6 +91,27 @@ impl Repository {
                 "INTEGER NOT NULL DEFAULT 2",
             ),
             ("ai_providers", "system_prompt", "TEXT NOT NULL DEFAULT ''"),
+            ("ai_providers", "priority", "INTEGER NOT NULL DEFAULT 100"),
+            ("ai_providers", "is_fallback", "INTEGER NOT NULL DEFAULT 1"),
+            (
+                "ai_providers",
+                "consecutive_failures",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("ai_providers", "cooldown_until", "TEXT NOT NULL DEFAULT ''"),
+            ("ai_providers", "total_requests", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "ai_providers",
+                "total_successes",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "ai_providers",
+                "total_failovers_from",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("ai_providers", "last_error", "TEXT NOT NULL DEFAULT ''"),
+            ("ai_providers", "last_latency_ms", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             self.ensure_column(table, column, sqlite_definition).await?;
         }
@@ -165,6 +186,7 @@ impl Repository {
         self.ensure_table_ai_bot_tables().await?;
         self.ensure_table_knowledge_engine_tables().await?;
         self.ensure_table_node_live_processes().await?;
+        self.ensure_table_cve_tables().await?;
         self.ensure_column(
             "ai_bot_messages",
             "tool_trace_json",
@@ -202,6 +224,50 @@ impl Repository {
                items_json TEXT NOT NULL DEFAULT '[]',
                updated_at TEXT NOT NULL
              );",
+        )?;
+        Ok(())
+    }
+
+    async fn ensure_table_cve_tables(&self) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|err| anyhow!("sqlite connection lock poisoned: {err}"))?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cve_kev_catalog (
+               cve_id TEXT PRIMARY KEY,
+               vendor_project TEXT NOT NULL DEFAULT '',
+               product TEXT NOT NULL DEFAULT '',
+               vulnerability_name TEXT NOT NULL DEFAULT '',
+               date_added TEXT NOT NULL DEFAULT '',
+               due_date TEXT NOT NULL DEFAULT '',
+               short_description TEXT NOT NULL DEFAULT '',
+               required_action TEXT NOT NULL DEFAULT '',
+               known_ransomware TEXT NOT NULL DEFAULT '',
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS node_vulnerabilities (
+               id TEXT PRIMARY KEY,
+               node_id TEXT NOT NULL,
+               cve_id TEXT NOT NULL,
+               osv_id TEXT NOT NULL DEFAULT '',
+               ecosystem TEXT NOT NULL DEFAULT '',
+               package_name TEXT NOT NULL,
+               installed_version TEXT NOT NULL DEFAULT '',
+               fixed_version TEXT NOT NULL DEFAULT '',
+               severity TEXT NOT NULL DEFAULT 'medium',
+               is_kev INTEGER NOT NULL DEFAULT 0,
+               summary TEXT NOT NULL DEFAULT '',
+               reference_url TEXT NOT NULL DEFAULT '',
+               status TEXT NOT NULL DEFAULT 'open',
+               first_seen_at TEXT NOT NULL,
+               last_seen_at TEXT NOT NULL,
+               UNIQUE(node_id, cve_id, package_name)
+             );
+             CREATE INDEX IF NOT EXISTS idx_node_vulns_node_status
+               ON node_vulnerabilities(node_id, status, is_kev DESC);
+             CREATE INDEX IF NOT EXISTS idx_node_vulns_kev
+               ON node_vulnerabilities(is_kev DESC, severity, last_seen_at DESC);",
         )?;
         Ok(())
     }

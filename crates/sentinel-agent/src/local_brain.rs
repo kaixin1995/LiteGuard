@@ -872,6 +872,7 @@ pub fn evaluate_findings_with_local_brain(
     let restored_trust = store
         .map(load_restored_trust_hashes)
         .unwrap_or_default();
+    let synced_malware_hashes = crate::threat_intel::load_synced_malware_hash_map(store);
 
     let mut active_rules: Vec<&KnowledgeRule> = pack
         .rules
@@ -995,6 +996,24 @@ pub fn evaluate_findings_with_local_brain(
                 } else {
                     rule.explanation_zh.clone()
                 },
+            ))
+        } else if let Some(virus_label) = dna
+            .as_ref()
+            .and_then(|d| synced_malware_hashes.get(&d.sha256))
+        {
+            Some((
+                "malicious".to_string(),
+                99u8,
+                "auto_quarantine".to_string(),
+                "upstream-virus-sha256".to_string(),
+                format!(
+                    "命中上游权威恶意软件病毒库 SHA256：{}",
+                    if virus_label.trim().is_empty() {
+                        "已知恶意程序样本"
+                    } else {
+                        virus_label.trim()
+                    }
+                ),
             ))
         } else if let Some(ref d) = dna {
             if d.malicious_score >= pack.auto_quarantine_threshold {

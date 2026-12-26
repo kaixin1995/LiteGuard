@@ -315,6 +315,139 @@ pub fn canonical_host_arch() -> &'static str {
     }
 }
 
+fn detect_osv_ecosystem() -> String {
+    let Ok(raw) = fs::read_to_string("/etc/os-release") else {
+        return String::new();
+    };
+    let mut id = String::new();
+    let mut ver_id = String::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("ID=") {
+            id = v.trim_matches(['"', '\'']).to_ascii_lowercase();
+        } else if let Some(v) = line.strip_prefix("VERSION_ID=") {
+            ver_id = v.trim_matches(['"', '\'']).to_string();
+        }
+    }
+    let major = ver_id.split('.').next().unwrap_or("").trim();
+    match id.as_str() {
+        "debian" if !major.is_empty() => format!("Debian:{major}"),
+        "ubuntu" if !ver_id.is_empty() => format!("Ubuntu:{ver_id}"),
+        "alpine" if !ver_id.is_empty() => {
+            let mm: Vec<&str> = ver_id.split('.').take(2).collect();
+            format!("Alpine:v{}", mm.join("."))
+        }
+        "almalinux" if !major.is_empty() => format!("AlmaLinux:{major}"),
+        "rocky" if !major.is_empty() => format!("Rocky Linux:{major}"),
+        _ => String::new(),
+    }
+}
+
+fn is_priority_security_package(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "openssh", "openssl", "nginx", "apache", "php", "mysql", "mariadb", "postgres", "redis",
+        "docker", "containerd", "runc", "sudo", "curl", "libcurl", "libc6", "glibc", "linux-image",
+        "systemd", "postfix", "dovecot", "exim", "bind9", "xz-utils", "liblzma", "gnutls", "zlib",
+        "tailscale", "python3", "nodejs", "git", "bash", "tar", "rsync", "nftables", "iptables",
+        "ufw", "fail2ban", "ca-certificates", "libxml2", "libssl", "sqlite",
+    ]
+    .iter()
+    .any(|kw| lower.starts_with(kw) || lower.contains(kw))
+}
+
+fn collect_os_packages_snapshot_cached() -> serde_json::Value {
+    static PKG_CACHE: OnceLock<std::sync::Mutex<(Option<DateTime<Utc>>, serde_json::Value)>> =
+        OnceLock::new();
+    let lock = PKG_CACHE.get_or_init(|| std::sync::Mutex::new((None, serde_json::json!({}))));
+    if let Ok(guard) = lock.lock() {
+        if let Some(ts) = guard.0 {
+            if Utc::now().signed_duration_since(ts).num_seconds() < 6 * 3600 {
+                return guard.1.clone();
+            }
+        }
+    }
+
+    let ecosystem = detect_osv_ecosystem();
+    let mut priority_pkgs: Vec<(String, String)> = Vec::new();
+    let mut other_pkgs: Vec<(String, String)> = Vec::new();
+
+    if ecosystem.starts_with("Debian:") || ecosystem.starts_with("Ubuntu:") {
+        if let Ok(output) = std::process::Command::new("dpkg-query")
+            .args(["-W", "-f=${Package}\t${Version}\t${Status}\n"])
+            .output()
+        {
+            if output.status.success() {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    let mut parts = line.split('\t');
+                    let name = parts.next().unwrap_or("").trim();
+                    let ver = parts.next().unwrap_or("").trim();
+                    let status = parts.next().unwrap_or("");
+                    if name.is_empty()
+                        || ver.is_empty()
+                        || !status.contains("install ok installed")
+                    {
+                        continue;
+                    }
+                    if is_priority_security_package(name) {
+                        priority_pkgs.push((name.to_string(), ver.to_string()));
+                    } else if other_pkgs.len() < 300 {
+                        other_pkgs.push((name.to_string(), ver.to_string()));
+                    }
+                }
+            }
+        }
+    } else if ecosystem.starts_with("AlmaLinux:") || ecosystem.starts_with("Rocky Linux:") {
+        if let Ok(output) = std::process::Command::new("rpm")
+            .args(["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"])
+            .output()
+        {
+            if output.status.success() {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    let Some((name, ver)) = line.split_once('\t') else {
+                        continue;
+                    };
+                    let name = name.trim();
+                    let ver = ver.trim();
+                    if name.is_empty() || ver.is_empty() {
+                        continue;
+                    }
+                    if is_priority_security_package(name) {
+                        priority_pkgs.push((name.to_string(), ver.to_string()));
+                    } else if other_pkgs.len() < 300 {
+                        other_pkgs.push((name.to_string(), ver.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut combined = priority_pkgs;
+    for item in other_pkgs {
+        if combined.len() >= 320 {
+            break;
+        }
+        combined.push(item);
+    }
+    let pkg_json: Vec<serde_json::Value> = combined
+        .into_iter()
+        .take(320)
+        .map(|(n, v)| serde_json::json!({ "name": n, "version": v }))
+        .collect();
+
+    let snapshot = serde_json::json!({
+        "ecosystem": ecosystem,
+        "count": pkg_json.len(),
+        "collected_at": Utc::now().to_rfc3339(),
+        "packages": pkg_json,
+    });
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = (Some(Utc::now()), snapshot.clone());
+    }
+    snapshot
+}
+
 fn collect_posture_inventory() -> serde_json::Value {
     let mut docker_available = false;
     let mut active_containers = std::collections::BTreeSet::new();
@@ -1069,7 +1202,9 @@ async fn send_v2_envelope(
             "anti_lockout": anti_lockout.summary_json(),
             "host_control": crate::remediate::collect_host_control_snapshot(config, std::path::Path::new("/")),
             "posture_inventory": collect_posture_inventory(),
+            "os_packages": collect_os_packages_snapshot_cached(),
             "local_brain": crate::local_brain::collect_local_brain_status_json(config),
+            "threat_intel_bundle": crate::threat_intel::collect_threat_intel_status_json(config),
             "quarantine": crate::local_brain::collect_quarantine_summary_json(config),
         },
         "os_info": {

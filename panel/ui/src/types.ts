@@ -822,10 +822,53 @@ export interface V2IntelSummary {
   feed_count: number;
   enabled_feeds: number;
   indicator_count: number;
+  ip_count?: number;
+  cidr_count?: number;
+  hash_count?: number;
+  domain_count?: number;
+  bundle_version?: number;
+  auto_sync_enabled?: boolean;
+  last_auto_sync_at?: string | null;
   top_scenarios: Array<{ scenario: string; label_zh: string; count: number }>;
   recent_hits: Array<{ ip: string; source: string; matches: V2IntelHit[] }>;
   kb_entries?: V2ThreatKbEntry[];
   presets: V2IntelPreset[];
+}
+
+export interface V2CveSummary {
+  kev_catalog_count: number;
+  kev_catalog_version: string;
+  kev_last_sync_at?: string | null;
+  last_scan_at?: string | null;
+  last_error?: string;
+  nodes_with_inventory: number;
+  open_total: number;
+  open_kev: number;
+  open_critical: number;
+  open_high: number;
+  open_medium: number;
+  open_low: number;
+  affected_nodes_count: number;
+}
+
+export interface V2CveItem {
+  id: string;
+  node_id: string;
+  node_name: string;
+  cve_id: string;
+  osv_id: string;
+  ecosystem: string;
+  package_name: string;
+  installed_version: string;
+  fixed_version: string;
+  severity: string;
+  is_kev: boolean;
+  summary: string;
+  reference_url: string;
+  status: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  upgrade_command: string;
 }
 
 export interface V2IntelAiRefreshResponse {
@@ -889,6 +932,17 @@ export interface V2AiProvider {
   allow_private_network: boolean;
   enabled: boolean;
   is_default: boolean;
+  is_fallback?: boolean;
+  priority?: number;
+  consecutive_failures?: number;
+  cooldown_until?: string;
+  in_cooldown?: boolean;
+  total_requests?: number;
+  total_successes?: number;
+  success_rate_pct?: number | null;
+  total_failovers_from?: number;
+  last_error?: string;
+  last_latency_ms?: number;
   rpc_bin_path: string;
   context_window: number;
   max_tokens: number;
@@ -915,6 +969,8 @@ export interface V2AiProviderUpsertInput {
   allow_private_network?: boolean;
   enabled?: boolean;
   is_default?: boolean;
+  is_fallback?: boolean;
+  priority?: number;
   rpc_bin_path?: string;
   context_window?: number;
   max_tokens?: number;

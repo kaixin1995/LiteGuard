@@ -1086,6 +1086,60 @@ export async function syncIntelFeedV2(
   );
 }
 
+export async function syncAllIntelFeedsV2(): Promise<{
+  ok: boolean;
+  feeds_synced: number;
+  total_indicators: number;
+  bundle_version?: number;
+}> {
+  return fetchV2Json(
+    "/intel/sync-all",
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+    LONG_AI_TIMEOUT_MS,
+  );
+}
+
+export async function fetchCveSummaryV2(): Promise<import("@/types").V2CveSummary> {
+  return fetchV2Json("/cve/summary");
+}
+
+export async function fetchCveListV2(params?: {
+  node_id?: string;
+  kev_only?: boolean;
+  severity?: string;
+  status?: string;
+  q?: string;
+  limit?: number;
+}): Promise<{ items: import("@/types").V2CveItem[]; total: number }> {
+  const sp = new URLSearchParams();
+  if (params?.node_id) sp.set("node_id", params.node_id);
+  if (params?.kev_only) sp.set("kev_only", "true");
+  if (params?.severity) sp.set("severity", params.severity);
+  if (params?.status) sp.set("status", params.status);
+  if (params?.q?.trim()) sp.set("q", params.q.trim());
+  if (params?.limit) sp.set("limit", String(params.limit));
+  const qs = sp.toString();
+  return fetchV2Json(`/cve/list${qs ? `?${qs}` : ""}`);
+}
+
+export async function syncCveCatalogV2(): Promise<{
+  ok: boolean;
+  kev: { kev_count: number; catalog_version: string };
+  scan: { scanned_nodes: number; total_open_vulns: number; kev_open_vulns: number };
+}> {
+  return fetchV2Json(
+    "/cve/sync",
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+    LONG_AI_TIMEOUT_MS,
+  );
+}
+
 export async function lookupIntelIpV2(ip: string): Promise<V2IntelLookup> {
   return fetchV2Json<V2IntelLookup>(`/intel/lookup?ip=${encodeURIComponent(ip.trim())}`);
 }
@@ -1183,6 +1237,15 @@ export async function testAiProviderV2(
     },
     LONG_AI_TIMEOUT_MS,
   );
+}
+
+export async function resetAiProviderHealthV2(
+  id: string,
+): Promise<{ ok: boolean; provider_id: string }> {
+  return fetchV2Json(`/ai/providers/${encodeURIComponent(id)}/reset-health`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
 }
 
 export async function analyzeEventAiV2(input: {

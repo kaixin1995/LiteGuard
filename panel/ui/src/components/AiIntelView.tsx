@@ -3,12 +3,14 @@
 import {
   Activity,
   Bot,
+  Bug,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
   Cpu,
   Database,
+  ExternalLink,
   Plus,
   RefreshCw,
   Search,
@@ -30,6 +32,8 @@ import {
   deleteIntelFeedV2,
   fetchAiProvidersV2,
   fetchBotProposalsV2,
+  fetchCveListV2,
+  fetchCveSummaryV2,
   fetchIntelFeedsV2,
   fetchIntelSummaryV2,
   fetchKnowledgeOverviewV2,
@@ -38,6 +42,8 @@ import {
   lookupIntelIpV2,
   refreshIntelAiKbV2,
   runMeshAiAuditV2,
+  syncAllIntelFeedsV2,
+  syncCveCatalogV2,
   syncIntelFeedV2,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
@@ -45,6 +51,8 @@ import type {
   AuthUser,
   Language,
   V2AiProvider,
+  V2CveItem,
+  V2CveSummary,
   V2IntelAiRefreshResponse,
   V2IntelFeed,
   V2IntelLookup,
@@ -55,7 +63,7 @@ import type {
   V2NodeRow,
 } from "@/types";
 
-type AiTab = "butler" | "brain" | "intel" | "tailscale";
+type AiTab = "butler" | "brain" | "intel" | "cve" | "tailscale";
 
 export function AiIntelView({
   language,
@@ -121,6 +129,11 @@ export function AiIntelView({
   const [showAclJson, setShowAclJson] = useState(false);
   const [intelAiResult, setIntelAiResult] = useState<V2IntelAiRefreshResponse | null>(null);
   const [meshAiResult, setMeshAiResult] = useState<V2MeshAiAuditResponse | null>(null);
+  const [cveSummary, setCveSummary] = useState<V2CveSummary | null>(null);
+  const [cveItems, setCveItems] = useState<V2CveItem[]>([]);
+  const [cveKevOnly, setCveKevOnly] = useState(false);
+  const [cveQuery, setCveQuery] = useState("");
+  const [copiedCmdId, setCopiedCmdId] = useState("");
 
   useEffect(() => {
     setLivePendingCount(pendingProposalsCount);
@@ -130,14 +143,18 @@ export function AiIntelView({
     setLoading(true);
     setError("");
     try {
-      const [nodeRes, intelSum, feedRes, meshRes, provRes, kbOverview] = await Promise.all([
+      const [nodeRes, intelSum, feedRes, meshRes, provRes, kbOverview, cveSum, cveList] = await Promise.all([
         fetchNodesV2().catch(() => ({ items: [] as V2NodeRow[] })),
         fetchIntelSummaryV2().catch(() => null),
         fetchIntelFeedsV2().catch(() => ({ items: [] as V2IntelFeed[] })),
         fetchMeshSummaryV2().catch(() => null),
         isAdmin ? fetchAiProvidersV2().catch(() => ({ items: [] as V2AiProvider[] })) : Promise.resolve({ items: [] as V2AiProvider[] }),
         fetchKnowledgeOverviewV2().catch(() => null),
+        fetchCveSummaryV2().catch(() => null),
+        fetchCveListV2({ node_id: selectedNode || undefined, limit: 150 }).catch(() => ({ items: [] as V2CveItem[], total: 0 })),
       ]);
+      setCveSummary(cveSum);
+      setCveItems(cveList.items || []);
       if (kbOverview) {
         const entries = (kbOverview.quarantine_entries || []).map((e) => ({
           node_id: e.node_id,
@@ -174,7 +191,7 @@ export function AiIntelView({
     } finally {
       setLoading(false);
     }
-  }, [isAdmin]);
+  }, [isAdmin, selectedNode]);
 
   useEffect(() => {
     void loadAll();
@@ -286,6 +303,49 @@ export function AiIntelView({
     }
   }
 
+  async function handleSyncAllFeeds() {
+    setBusyMsg(text(language, "正在同步全部已启用上游威胁源与病毒哈希库...", "Syncing all enabled upstream threat & malware feeds..."));
+    setError("");
+    setNotice("");
+    try {
+      const res = await syncAllIntelFeedsV2();
+      setNotice(
+        text(
+          language,
+          `上游情报源批量同步完成：共处理 ${res.feeds_synced} 个源，入库 ${res.total_indicators} 条指标（下发包 v${res.bundle_version ?? 1}，各节点将自动同步）。`,
+          `Synced ${res.feeds_synced} feeds (${res.total_indicators} indicators, bundle v${res.bundle_version ?? 1}).`,
+        ),
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyMsg("");
+    }
+  }
+
+  async function handleSyncCveCatalog() {
+    setBusyMsg(text(language, "正在同步 CISA KEV 在野利用库并调用 OSV.dev 扫描全网软件包漏洞...", "Syncing CISA KEV & scanning fleet packages via OSV.dev..."));
+    setError("");
+    setNotice("");
+    try {
+      const res = await syncCveCatalogV2();
+      setNotice(
+        text(
+          language,
+          `漏洞情报更新完成：CISA KEV 库共 ${res.kev.kev_count} 条，已扫描 ${res.scan.scanned_nodes} 台服务器，检出 ${res.scan.total_open_vulns} 项待修 CVE（其中 ${res.scan.kev_open_vulns} 项为在野利用 KEV）。`,
+          `CISA KEV (${res.kev.kev_count}) synced; scanned ${res.scan.scanned_nodes} nodes (${res.scan.total_open_vulns} open, ${res.scan.kev_open_vulns} KEV).`,
+        ),
+      );
+      await loadAll();
+      onDataChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyMsg("");
+    }
+  }
+
   async function handleIntelAiRefresh() {
     setBusyMsg(text(language, "AI 正在同步上游威胁情报并提炼全网危险知识库...", "AI is syncing threat intel & updating KB..."));
     setError("");
@@ -386,8 +446,25 @@ export function AiIntelView({
             onClick={() => setTab("intel")}
           >
             <Database size={15} />
-            <span>{text(language, "威胁情报库", "Threat Intel")}</span>
-            {kbCount > 0 && <span className="lg-ai-tab-pill">{kbCount}</span>}
+            <span>{text(language, "威胁与病毒库", "Threat & Virus DB")}</span>
+            {(intelSummary?.indicator_count ?? 0) > 0 && (
+              <span className="lg-ai-tab-pill">{intelSummary?.indicator_count}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "cve"}
+            className={`lg-ai-tab-btn${tab === "cve" ? " active" : ""}`}
+            onClick={() => setTab("cve")}
+          >
+            <Bug size={15} />
+            <span>{text(language, "漏洞情报 (CVE)", "CVE & KEV")}</span>
+            {(cveSummary?.open_kev ?? 0) > 0 ? (
+              <span className="lg-ai-tab-pill danger">{cveSummary?.open_kev}</span>
+            ) : (cveSummary?.open_total ?? 0) > 0 ? (
+              <span className="lg-ai-tab-pill warn">{cveSummary?.open_total}</span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -528,29 +605,51 @@ export function AiIntelView({
               />
             )}
 
-            {/* TAB 3: CrowdSec & Threat Intelligence Knowledge Base */}
+            {/* TAB 3: Upstream Threat Intel, Virus Hash DB & AI Threat KB */}
             {tab === "intel" && (
               <>
                 <section className="lg-kpi-grid">
                   <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "已启用情报源", "Active Feeds")}</span>
+                    <span className="lg-kpi-label">{text(language, "上游自动订阅源", "Upstream Auto-Sync Feeds")}</span>
                     <strong className="lg-kpi-value">{intelSummary ? `${intelSummary.enabled_feeds} / ${intelSummary.feed_count}` : "0 / 0"}</strong>
-                    <span className="lg-kpi-sub">{text(language, "CrowdSec / Spamhaus / AI KB", "CrowdSec / Spamhaus / AI KB")}</span>
+                    <span className="lg-kpi-sub">
+                      {intelSummary?.last_auto_sync_at
+                        ? text(language, `上次同步：${formatTime(intelSummary.last_auto_sync_at, language)}`, `Last sync: ${formatTime(intelSummary.last_auto_sync_at, language)}`)
+                        : text(language, "后台每 6~12h 自动定时拉取", "Auto-syncs every 6-12h")}
+                    </span>
                   </div>
                   <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "已加载黑名单指标", "Loaded Indicators")}</span>
-                    <strong className="lg-kpi-value">{intelSummary?.indicator_count ?? 0}</strong>
-                    <span className="lg-kpi-sub">{text(language, "单 IP 与安全前缀 CIDR 网段", "IPs and prefix-safe CIDRs")}</span>
+                    <span className="lg-kpi-label">{text(language, "恶意 IP / 网段黑名单", "Malicious IP / CIDR")}</span>
+                    <strong className="lg-kpi-value">{(intelSummary?.ip_count ?? 0) + (intelSummary?.cidr_count ?? 0)}</strong>
+                    <span className="lg-kpi-sub">
+                      {text(
+                        language,
+                        `IP ${intelSummary?.ip_count ?? 0} · CIDR ${intelSummary?.cidr_count ?? 0} · C2域名 ${intelSummary?.domain_count ?? 0}`,
+                        `IP ${intelSummary?.ip_count ?? 0} · CIDR ${intelSummary?.cidr_count ?? 0} · Domains ${intelSummary?.domain_count ?? 0}`,
+                      )}
+                    </span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "病毒 SHA256 哈希库", "Virus SHA256 DB")}</span>
+                    <strong className="lg-kpi-value">{intelSummary?.hash_count ?? 0}</strong>
+                    <span className="lg-kpi-sub">
+                      {text(
+                        language,
+                        `下发包 v${intelSummary?.bundle_version ?? 0} · Agent 本地秒杀隔离`,
+                        `Bundle v${intelSummary?.bundle_version ?? 0} · Agent local match`,
+                      )}
+                    </span>
                   </div>
                   <div className="lg-kpi-card">
                     <span className="lg-kpi-label">{text(language, "AI 危险知识卡片", "AI Threat Cards")}</span>
                     <strong className="lg-kpi-value">{kbCount}</strong>
-                    <span className="lg-kpi-sub">{text(language, "已豁免内网/Tailscale/逃生IP", "Private & rescue IPs auto-vetoed")}</span>
-                  </div>
-                  <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "全网交叉命中", "Fleet Intel Hits")}</span>
-                    <strong className="lg-kpi-value">{intelSummary?.recent_hits?.length ?? 0}</strong>
-                    <span className="lg-kpi-sub">{text(language, "自动标记攻击源黑产场景", "Auto-tagged attacker scenarios")}</span>
+                    <span className="lg-kpi-sub">
+                      {text(
+                        language,
+                        `全网交叉命中 ${intelSummary?.recent_hits?.length ?? 0} 次`,
+                        `${intelSummary?.recent_hits?.length ?? 0} fleet cross-hits`,
+                      )}
+                    </span>
                   </div>
                 </section>
 
@@ -562,21 +661,33 @@ export function AiIntelView({
                       <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
                         {text(
                           language,
-                          "联动 CrowdSec / Spamhaus 与全网拦截数据自动提炼，永久豁免私网、Tailscale、SSH 与逃生 IP",
-                          "Distilled from upstream feeds & live fleet telemetry; hard-vetoes private, Tailscale & rescue IPs",
+                          "联动 Spamhaus / FireHOL / Abuse.ch / Signature-Base 病毒库自动更新并推送至所有 Agent，永久豁免私网、Tailscale、SSH 与逃生 IP",
+                          "Synced with Spamhaus / FireHOL / Abuse.ch / Signature-Base & pushed to Agents; hard-vetoes private, Tailscale & rescue IPs",
                         )}
                       </small>
                     </div>
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        className="lg-btn sm primary"
-                        disabled={Boolean(busyMsg)}
-                        onClick={() => void handleIntelAiRefresh()}
-                      >
-                        <Sparkles size={13} /> {text(language, "AI 同步情报并更新知识库", "AI Sync & Enrich KB")}
-                      </button>
-                    )}
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {canOperate && (
+                        <button
+                          type="button"
+                          className="lg-btn sm"
+                          disabled={Boolean(busyMsg)}
+                          onClick={() => void handleSyncAllFeeds()}
+                        >
+                          <RefreshCw size={13} /> {text(language, "同步全部上游源", "Sync All Feeds")}
+                        </button>
+                      )}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          className="lg-btn sm primary"
+                          disabled={Boolean(busyMsg)}
+                          onClick={() => void handleIntelAiRefresh()}
+                        >
+                          <Sparkles size={13} /> {text(language, "AI 同步情报并更新知识库", "AI Sync & Enrich KB")}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="lg-card-body" style={{ gap: 12 }}>
                     {intelAiResult && (
@@ -726,9 +837,14 @@ export function AiIntelView({
                           required
                         />
                         <select className="lg-select" value={feedKind} onChange={(e) => setFeedKind(e.target.value)}>
-                          <option value="crowdsec_lapi">CrowdSec LAPI (/v1/decisions)</option>
                           <option value="spamhaus_drop">Spamhaus DROP (CIDR)</option>
-                          <option value="emerging_threats">EmergingThreats IP List</option>
+                          <option value="firehol_level1">FireHOL Level 1 (Netset)</option>
+                          <option value="emerging_threats">EmergingThreats Compromised IPs</option>
+                          <option value="feodo_tracker">Abuse.ch Feodo C2 IPs</option>
+                          <option value="ipsum_l3">IPsum L3 Multi-List Attackers</option>
+                          <option value="malware_hash_feed">{text(language, "恶意软件 SHA256 病毒库", "Malware SHA256 Hash Feed")}</option>
+                          <option value="c2_ioc_feed">{text(language, "远控 C2 域名/IP 指标库", "C2 Domain/IP IOC Feed")}</option>
+                          <option value="crowdsec_lapi">CrowdSec LAPI (/v1/decisions)</option>
                           <option value="crowdsec_blocklist">CrowdSec / Custom HTTP List</option>
                           <option value="manual">{text(language, "离线粘贴/JSON手工导入", "Manual / Inline JSON or IPs")}</option>
                         </select>
@@ -852,6 +968,205 @@ export function AiIntelView({
                     )}
                   </div>
                 </div>
+                </div>
+              </>
+            )}
+
+            {/* TAB 3.5: Upstream CVE & CISA KEV Actively-Exploited Vulnerability Scanner */}
+            {tab === "cve" && (
+              <>
+                <section className="lg-kpi-grid">
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "CISA KEV 在野利用库", "CISA KEV Catalog")}</span>
+                    <strong className="lg-kpi-value">{cveSummary?.kev_catalog_count ?? 0}</strong>
+                    <span className="lg-kpi-sub">
+                      {cveSummary?.kev_last_sync_at
+                        ? text(language, `上次同步：${formatTime(cveSummary.kev_last_sync_at, language)}`, `Synced: ${formatTime(cveSummary.kev_last_sync_at, language)}`)
+                        : text(language, "官方正在被黑客实战利用的高危清单", "Actively exploited in the wild")}
+                    </span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "本机命中 KEV 严重漏洞", "Active KEV Hits")}</span>
+                    <strong
+                      className="lg-kpi-value"
+                      style={{ color: (cveSummary?.open_kev ?? 0) > 0 ? "var(--lg-danger)" : "var(--lg-ok)" }}
+                    >
+                      {cveSummary?.open_kev ?? 0}
+                    </strong>
+                    <span className="lg-kpi-sub">
+                      {(cveSummary?.open_kev ?? 0) > 0
+                        ? text(language, "最高优先级！请立即升级对应软件包", "Urgent! Patch immediately")
+                        : text(language, "当前未命中在野利用高危漏洞", "No actively exploited KEV hits")}
+                    </span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "本机待修 CVE 总数", "Open Package CVEs")}</span>
+                    <strong className="lg-kpi-value">{cveSummary?.open_total ?? 0}</strong>
+                    <span className="lg-kpi-sub">
+                      {text(
+                        language,
+                        `涉及 ${cveSummary?.affected_nodes_count ?? 0} 台主机 · 严重 ${cveSummary?.open_critical ?? 0} / 高危 ${cveSummary?.open_high ?? 0}`,
+                        `${cveSummary?.affected_nodes_count ?? 0} host(s) · Crit ${cveSummary?.open_critical ?? 0} / High ${cveSummary?.open_high ?? 0}`,
+                      )}
+                    </span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "已纳入扫描主机", "Inventoried Nodes")}</span>
+                    <strong className="lg-kpi-value">{cveSummary?.nodes_with_inventory ?? 0}</strong>
+                    <span className="lg-kpi-sub">
+                      {cveSummary?.last_scan_at
+                        ? text(language, `上次扫描：${formatTime(cveSummary.last_scan_at, language)}`, `Last scan: ${formatTime(cveSummary.last_scan_at, language)}`)
+                        : text(language, "每 12 小时自动比对 OSV.dev", "Auto-scans via OSV.dev every 12h")}
+                    </span>
+                  </div>
+                </section>
+
+                <div className="lg-card">
+                  <div className="lg-card-head">
+                    <div>
+                      <h3>{text(language, "上游 CVE / CISA KEV 软件包漏洞清单", "Upstream CVE & CISA KEV Package Vulnerabilities")}</h3>
+                      <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
+                        {text(
+                          language,
+                          "自动对照美国 CISA KEV 在野利用目录与 OSV.dev 发行版安全公告，仅对 KEV 实战利用漏洞触发严重告警（零误报干扰）",
+                          "Cross-references installed OS packages against OSV.dev and CISA KEV; alerts loudly only on actively exploited KEVs",
+                        )}
+                      </small>
+                    </div>
+                    {canOperate && (
+                      <button
+                        type="button"
+                        className="lg-btn sm primary"
+                        disabled={Boolean(busyMsg)}
+                        onClick={() => void handleSyncCveCatalog()}
+                      >
+                        <RefreshCw size={13} /> {text(language, "立即同步 KEV 并扫描全网", "Sync KEV & Scan Fleet")}
+                      </button>
+                    )}
+                  </div>
+                  <div className="lg-card-body" style={{ gap: 12 }}>
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                      <input
+                        className="lg-input"
+                        style={{ flex: 1, minWidth: 220 }}
+                        value={cveQuery}
+                        onChange={(e) => setCveQuery(e.target.value)}
+                        placeholder={text(language, "按 CVE 编号、软件包名或主机名搜索...", "Filter by CVE ID, package or host...")}
+                      />
+                      <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12.5 }}>
+                        <input
+                          type="checkbox"
+                          checked={cveKevOnly}
+                          onChange={(e) => setCveKevOnly(e.target.checked)}
+                        />
+                        {text(language, "仅看 CISA KEV 在野利用", "CISA KEV only")}
+                      </label>
+                    </div>
+
+                    {(() => {
+                      const q = cveQuery.trim().toLowerCase();
+                      const filtered = cveItems.filter((item) => {
+                        if (cveKevOnly && !item.is_kev) return false;
+                        if (q) {
+                          const hay = `${item.cve_id} ${item.package_name} ${item.node_name} ${item.summary}`.toLowerCase();
+                          if (!hay.includes(q)) return false;
+                        }
+                        return true;
+                      });
+                      if (filtered.length === 0) {
+                        return (
+                          <div className="lg-notice">
+                            {cveSummary?.nodes_with_inventory === 0
+                              ? text(
+                                  language,
+                                  "暂无节点上报软件包清单（请确保客户端已升级到 v0.11.0 并点击右上角「立即同步 KEV 并扫描全网」）。",
+                                  "No nodes have reported OS package inventory yet. Upgrade agents to v0.11.0 and click Sync.",
+                                )
+                              : text(
+                                  language,
+                                  "当前筛选条件下未检出待修漏洞！",
+                                  "No matching open vulnerabilities found.",
+                                )}
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="lg-table-wrap">
+                          <table className="lg-table">
+                            <thead>
+                              <tr>
+                                <th>{text(language, "主机", "Node")}</th>
+                                <th>{text(language, "CVE / 风险等级", "CVE & Severity")}</th>
+                                <th>{text(language, "受影响软件包与版本", "Package & Version")}</th>
+                                <th>{text(language, "漏洞说明", "Summary")}</th>
+                                <th>{text(language, "一键复制修复命令", "Upgrade Command")}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {filtered.slice(0, 120).map((item) => (
+                                <tr key={item.id}>
+                                  <td>
+                                    <strong>{item.node_name}</strong>
+                                    <div className="mono" style={{ fontSize: 11, color: "var(--lg-muted)" }}>
+                                      {item.ecosystem}
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                      <SeverityBadge severity={item.severity} language={language} />
+                                      {item.is_kev && (
+                                        <span className="lg-badge critical">KEV 在野利用</span>
+                                      )}
+                                    </div>
+                                    <div style={{ marginTop: 4 }}>
+                                      <a
+                                        href={item.reference_url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="mono"
+                                        style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 4 }}
+                                      >
+                                        {item.cve_id} <ExternalLink size={11} />
+                                      </a>
+                                    </div>
+                                  </td>
+                                  <td className="mono" style={{ fontSize: 12 }}>
+                                    <div><strong>{item.package_name}</strong></div>
+                                    <div style={{ color: "var(--lg-muted)" }}>
+                                      {item.installed_version}
+                                      {item.fixed_version ? ` → ${item.fixed_version}` : ""}
+                                    </div>
+                                  </td>
+                                  <td style={{ fontSize: 12.5, maxWidth: 340 }}>
+                                    {item.summary}
+                                  </td>
+                                  <td>
+                                    <button
+                                      type="button"
+                                      className="lg-btn sm"
+                                      onClick={() => {
+                                        void copyTextToClipboard(item.upgrade_command).then((ok) => {
+                                          if (ok) {
+                                            setCopiedCmdId(item.id);
+                                            setTimeout(() => setCopiedCmdId(""), 2000);
+                                          }
+                                        });
+                                      }}
+                                    >
+                                      {copiedCmdId === item.id ? <Check size={12} /> : <Copy size={12} />}
+                                      {copiedCmdId === item.id
+                                        ? text(language, "已复制", "Copied")
+                                        : text(language, "复制升级命令", "Copy Upgrade")}
+                                    </button>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    })()}
+                  </div>
                 </div>
               </>
             )}

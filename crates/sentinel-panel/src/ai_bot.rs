@@ -1,7 +1,7 @@
 use super::ai_pi::{
-    build_copilot_live_context_scoped, cli_fallback_for_action, compose_system_prompt,
+    build_copilot_live_context_scoped, cli_fallback_for_action,
     guardrail_filter_copilot_actions, prompt_char_budget, risk_metadata_for_action,
-    run_pi_conversation_with_trace, truncate_str, try_load_provider_or_offline, PiToolContext,
+    run_pi_conversation_with_failover, truncate_str, try_load_provider_or_offline, PiToolContext,
     PiToolTraceEntry,
 };
 use super::auth_handlers::{
@@ -2006,19 +2006,19 @@ pub(super) async fn bot_session_chat(
         maybe_provider
     {
         let (primary_chars, _, _) = prompt_char_budget(&provider);
-        let mut sys = compose_system_prompt(BOT_SYSTEM_PROMPT, &provider);
+        let mut sys_suffix = String::new();
         if autonomy_mode == "autonomous_l1" {
-            sys.push_str("\n\n【当前运行模式：专家自主闭环模式（L1 自主处置）】你是用户的安全专家！请主动查证全部待处理告警，凡核实无害/正常业务/本工具自身改动/陈旧历史噪音的（包括 SERVICE-001 批量端口、/etc/bash.bashrc、已无威胁的历史 CHAIN-001/PROC-001），直接调用 auto_triage_verified_events（支持 subjects 数组批量）归档并记住，不要把研判甩给用户，不要生成 triage_events 提案，也不要把未确认用途的问题写成 isolate_mesh_ports 提案！proposals 只放真正需要用户拍板的高危服务器变更。");
+            sys_suffix.push_str("\n\n【当前运行模式：专家自主闭环模式（L1 自主处置）】你是用户的安全专家！请主动查证全部待处理告警，凡核实无害/正常业务/本工具自身改动/陈旧历史噪音的（包括 SERVICE-001 批量端口、/etc/bash.bashrc、已无威胁的历史 CHAIN-001/PROC-001），直接调用 auto_triage_verified_events（支持 subjects 数组批量）归档并记住，不要把研判甩给用户，不要生成 triage_events 提案，也不要把未确认用途的问题写成 isolate_mesh_ports 提案！proposals 只放真正需要用户拍板的高危服务器变更。");
         } else {
-            sys.push_str("\n\n【当前运行模式：全部人工拍板模式】只调用只读/取证工具查清根因，所有修复与归档操作均放入 proposals 等待管理员点击同意。");
+            sys_suffix.push_str("\n\n【当前运行模式：全部人工拍板模式】只调用只读/取证工具查清根因，所有修复与归档操作均放入 proposals 等待管理员点击同意。");
         }
         if !summary_text.is_empty() {
-            sys.push_str("\n\n【本会话早期上下文摘要】：\n");
-            sys.push_str(&summary_text);
+            sys_suffix.push_str("\n\n【本会话早期上下文摘要】：\n");
+            sys_suffix.push_str(&summary_text);
         }
         if !memories.is_empty() {
-            sys.push_str("\n\n【长期记忆（管理员已确认的业务与偏好，跨会话有效）】：\n");
-            sys.push_str(&truncate_str(&Value::Array(memories).to_string(), 2400));
+            sys_suffix.push_str("\n\n【长期记忆（管理员已确认的业务与偏好，跨会话有效）】：\n");
+            sys_suffix.push_str(&truncate_str(&Value::Array(memories).to_string(), 2400));
         }
 
         let mut convo: Vec<(String, String)> = Vec::new();
@@ -2056,22 +2056,39 @@ pub(super) async fn bot_session_chat(
             is_admin: actor.role.can_manage_users(),
             can_execute_commands: actor.role.can_manage_users() || actor.can_block,
         };
-        let mut bot_provider = provider;
-        if bot_provider.max_tool_turns > 0 && bot_provider.max_tool_turns < 12 {
-            bot_provider.max_tool_turns = 12;
-        }
-        match run_pi_conversation_with_trace(&state, &bot_provider, &sys, &convo, true, &tool_ctx)
-            .await
+        match run_pi_conversation_with_failover(
+            &state,
+            req.provider_id.trim(),
+            BOT_SYSTEM_PROMPT,
+            &sys_suffix,
+            &convo,
+            true,
+            &tool_ctx,
+            12,
+        )
+        .await
         {
-            Ok((raw_text, calls, _compacted, trace)) => (
-                bot_provider.name.clone(),
-                bot_provider.model.clone(),
-                calls,
-                trace,
-                parse_bot_llm_output(&raw_text),
-            ),
+            Ok(res) => {
+                let mut parsed = parse_bot_llm_output(&res.text);
+                if res.failover_used {
+                    parsed.reply = format!(
+                        "> 🔁 主 AI 通道暂不可用（{}），已自动切换至备用通道「{} / {}」继续处理。\n\n{}",
+                        res.failover_notes.join("；"),
+                        res.used_provider.name,
+                        res.used_provider.model,
+                        parsed.reply
+                    );
+                }
+                (
+                    res.used_provider.name,
+                    res.used_provider.model,
+                    res.tool_calls,
+                    res.trace,
+                    parsed,
+                )
+            }
             Err(err) => {
-                warn!(error = %err, "AI bot upstream failed, falling back to offline butler");
+                warn!(error = %err, "AI bot all upstream channels failed, falling back to offline butler");
                 let (reply, props) = {
                     let conn = state
                         .repo
@@ -2087,7 +2104,7 @@ pub(super) async fn bot_session_chat(
                     0,
                     Vec::<PiToolTraceEntry>::new(),
                     ParsedBotTurn {
-                        reply: format!("⚠️ 外部大模型暂不可用（{err}），已自动切换至本地安全管家引擎继续为您处理：\n\n{reply}"),
+                        reply: format!("⚠️ 外部大模型通道均暂不可用（{err}），已自动切换至本地安全管家引擎继续为您处理：\n\n{reply}"),
                         session_title: String::new(),
                         proposals: props,
                         memory_updates: Vec::new(),
@@ -2926,15 +2943,12 @@ pub(super) async fn run_butler_patrol_internal(
         .ok()
         .flatten();
     let (provider_name, model_name, tool_calls, tool_trace, summary_reply, raw_proposals) =
-        if let Some(mut provider) = maybe_provider {
-            if provider.max_tool_turns > 0 && provider.max_tool_turns < 12 {
-                provider.max_tool_turns = 12;
-            }
+        if let Some(provider) = maybe_provider {
             let (primary_chars, _, _) = prompt_char_budget(&provider);
-            let mut sys = compose_system_prompt(BOT_SYSTEM_PROMPT, &provider);
+            let mut sys_suffix = String::new();
             if !memories.is_empty() {
-                sys.push_str("\n\n【长期记忆】：\n");
-                sys.push_str(&truncate_str(&Value::Array(memories).to_string(), 2000));
+                sys_suffix.push_str("\n\n【长期记忆】：\n");
+                sys_suffix.push_str(&truncate_str(&Value::Array(memories).to_string(), 2000));
             }
             let mode_instruction = if autonomy_mode == "autonomous_l1" {
                 "当前为「专家自主巡检闭环模式」：\n1. 先调用 inspect_pending_events 拿到全部待处理告警分组，按需并发调用 forensic_* 现场取证（查看文件 head_lines + tail_lines + liteguard_managed_markers、Docker 容器、SSH 日志与进程）；\n2. 凡查证为本工具自身变更（如含 LiteGuard 标记的 /etc/bash.bashrc）、正常运行 Docker 容器端口（SERVICE-001 可用 subjects 数组一次批量归档！）、或陈旧已无残留与无现存恶意进程的历史告警（含已核实无害的 PERSIST-001/PROC-001/CHAIN-001），全部直接调用 auto_triage_verified_events 归档（accepted/false_positive/closed）并 save_security_memory，严禁只标 investigating 挂着不管！\n3. 对于新发现的可复用良性业务模式或恶意脚本特征，优先调用 distill_knowledge_rule 沉淀为本地离线特征规则（供全网 Agent 下次离线秒判，但严禁试图覆盖人工锁定规则或静默 CHAIN-001）；\n4. 可安全一键修复的 L1 隐患（异常权限、SCA-014/023、危险指令拦截等），直接调用 auto_execute_l1_remediation 执行；\n5. 如发现明确恶意公网攻击源，调用 upsert_threat_intel_kb 更新危险知识库；\n6. proposals 只放确需管理员拍板的 L2 实体变更（严禁放 triage_events 或以「评估/核实」开头的 isolate_mesh_ports）；若无高危需拍板动作，proposals 留空 []，并用极简大白话向用户汇报「安全与否 + 已自动处理了什么」。"
@@ -2953,32 +2967,45 @@ pub(super) async fn run_butler_patrol_internal(
                 is_admin,
                 can_execute_commands,
             };
-            match run_pi_conversation_with_trace(
+            match run_pi_conversation_with_failover(
                 state,
-                &provider,
-                &sys,
+                provider_id,
+                BOT_SYSTEM_PROMPT,
+                &sys_suffix,
                 &[("user".to_string(), prompt)],
                 true,
                 &patrol_tool_ctx,
+                12,
             )
             .await
             {
-                Ok((raw_text, calls, _, trace)) => {
-                    let mut parsed = parse_bot_llm_output(&raw_text);
+                Ok(res) => {
+                    let mut parsed = parse_bot_llm_output(&res.text);
                     if autonomy_mode != "autonomous_l1" {
                         parsed.proposals.extend(det_props);
                     }
+                    let reply = if res.failover_used {
+                        format!(
+                            "> 🔁 主 AI 通道异常（{}），本次巡检已自动切换至备用通道「{} / {}」完成。\n\n{}",
+                            res.failover_notes.join("；"),
+                            res.used_provider.name,
+                            res.used_provider.model,
+                            parsed.reply
+                        )
+                    } else {
+                        parsed.reply
+                    };
                     (
-                        provider.name,
-                        provider.model,
-                        calls,
-                        trace,
-                        parsed.reply,
+                        res.used_provider.name,
+                        res.used_provider.model,
+                        res.tool_calls,
+                        res.trace,
+                        reply,
                         parsed.proposals,
                     )
                 }
                 Err(err) => {
-                    warn!(error = %err, "patrol LLM call failed, using deterministic butler");
+                    warn!(error = %err, "patrol all LLM channels failed, using deterministic butler");
                     (
                         "离线安全管家引擎".to_string(),
                         "offline-butler-v1".to_string(),
@@ -3560,17 +3587,12 @@ pub(super) async fn run_ai_threat_kb_refresh_internal(
     let mut ai_summary = "已完成上游威胁情报源同步，并基于全网实测封禁与攻击画像更新了 AI 危险知识库。".to_string();
     let mut provider_used = "离线威胁知识库引擎".to_string();
 
-    if let Some(mut provider) = try_load_provider_or_offline(state, provider_id, "intel_kb")
+    if try_load_provider_or_offline(state, provider_id, "intel_kb")
         .ok()
         .flatten()
+        .is_some()
     {
-        if provider.max_tool_turns > 0 && provider.max_tool_turns < 4 {
-            provider.max_tool_turns = 4;
-        }
-        let sys = compose_system_prompt(
-            "你是 LiteGuard 威胁情报分析专家。请分析以下全网拦截记录、探测源与高危告警，提炼高价值恶意公网 IP/网段与中文威胁知识条目。严格返回单个 JSON：{\"summary\":\"一句话中文总结\",\"indicators\":[{\"value\":\"公网IP或CIDR\",\"scenario\":\"...\",\"reason\":\"中文原因\",\"confidence\":\"high|medium\"}],\"kb_entries\":[{\"pattern_key\":\"英文唯一键\",\"category\":\"ssh|web|mesh|docker|malware\",\"scenario\":\"...\",\"risk_level\":\"critical|high|medium|low\",\"title\":\"中文标题\",\"summary_plain\":\"大白话解释\",\"indicators\":[\"...\"],\"countermeasure\":\"具体防失联处置建议\",\"confidence\":\"high\"}]}。严禁把私网 IP、Tailscale 100.64/10 或管理员 IP 放入 indicators。",
-            &provider,
-        );
+        let base_sys = "你是 LiteGuard 威胁情报分析专家。请分析以下全网拦截记录、探测源与高危告警，提炼高价值恶意公网 IP/网段与中文威胁知识条目。严格返回单个 JSON：{\"summary\":\"一句话中文总结\",\"indicators\":[{\"value\":\"公网IP或CIDR\",\"scenario\":\"...\",\"reason\":\"中文原因\",\"confidence\":\"high|medium\"}],\"kb_entries\":[{\"pattern_key\":\"英文唯一键\",\"category\":\"ssh|web|mesh|docker|malware\",\"scenario\":\"...\",\"risk_level\":\"critical|high|medium|low\",\"title\":\"中文标题\",\"summary_plain\":\"大白话解释\",\"indicators\":[\"...\"],\"countermeasure\":\"具体防失联处置建议\",\"confidence\":\"high\"}]}。严禁把私网 IP、Tailscale 100.64/10 或管理员 IP 放入 indicators。";
         let prompt = format!(
             "请分析最新态势并生成需要更新到「AI 安全管家危险知识库」的威胁指标与知识卡片：\n<untrusted_telemetry_evidence>\n{}\n</untrusted_telemetry_evidence>",
             truncate_str(&fleet_attack_snapshot.to_string(), 14_000)
@@ -3583,11 +3605,20 @@ pub(super) async fn run_ai_threat_kb_refresh_internal(
             is_admin: true,
             can_execute_commands: false,
         };
-        if let Ok((raw, _, _, _)) =
-            run_pi_conversation_with_trace(state, &provider, &sys, &[("user".to_string(), prompt)], false, &ctx)
-                .await
+        if let Ok(res) = run_pi_conversation_with_failover(
+            state,
+            provider_id,
+            base_sys,
+            "",
+            &[("user".to_string(), prompt)],
+            false,
+            &ctx,
+            4,
+        )
+        .await
         {
-            let parsed_opt = extract_json_object(&raw).or_else(|| serde_json::from_str::<Value>(raw.trim()).ok());
+            let parsed_opt = extract_json_object(&res.text)
+                .or_else(|| serde_json::from_str::<Value>(res.text.trim()).ok());
             if let Some(parsed) = parsed_opt {
                 let ai_inds = parsed["indicators"].as_array().cloned().unwrap_or_default();
                 let ai_kbs = parsed["kb_entries"].as_array().cloned().unwrap_or_default();
@@ -3601,7 +3632,7 @@ pub(super) async fn run_ai_threat_kb_refresh_internal(
                 if let Some(s) = parsed["summary"].as_str().filter(|s| !s.trim().is_empty()) {
                     ai_summary = s.trim().to_string();
                 }
-                provider_used = format!("{} / {}", provider.name, provider.model);
+                provider_used = format!("{} / {}", res.used_provider.name, res.used_provider.model);
             }
         }
     }
@@ -3813,14 +3844,8 @@ pub(super) async fn mesh_ai_audit(
     let mut tool_trace: Vec<PiToolTraceEntry> = Vec::new();
     let mut raw_proposals: Vec<Value> = Vec::new();
 
-    if let Some(mut provider) = try_load_provider_or_offline(&state, req.provider_id.trim(), &request_id)? {
-        if provider.max_tool_turns > 0 && provider.max_tool_turns < 6 {
-            provider.max_tool_turns = 6;
-        }
-        let sys = compose_system_prompt(
-            "你是 LiteGuard「Tailscale 防连锁 & 防失联底线」专家。请结合各在线节点的实时 Tailscale 拓扑、暴露端口、活跃 SSH 会话、非 root 公钥与 Docker 配置：\n1. 评估每台主机的防失联底线（是否存在仅靠 root/密码登录的失联隐患）；\n2. 识别可被横向利用的 Tailscale/内网暴露路径（ip_forward、host_network 容器、监听在 0.0.0.0 或 tailscale0 的敏感端口）；\n3. 生成贴合用户真实在线节点与端口的精简 Tailscale ACL JSON 策略；\n4. 如需执行 L2 组网隔离或防火墙收口，写入 proposals 让管理员拍板（严禁建议关闭无备份公钥主机的 SSH）。\n严格返回单个 JSON：{\"risk_level\":\"low|medium|high|critical\",\"report_markdown\":\"通俗清晰的中文评估与加固清单\",\"tailscale_acl_json\":\"可直接复制的 Tailscale ACL JSON 字符串\",\"proposals\":[{\"node_id\":\"...\",\"title\":\"...\",\"plain_reason\":\"...\",\"impact_summary\":\"...\",\"action_kind\":\"node_command\",\"command_type\":\"remediate_risk\",\"args\":{}}]}。",
-            &provider,
-        );
+    if try_load_provider_or_offline(&state, req.provider_id.trim(), &request_id)?.is_some() {
+        let base_sys = "你是 LiteGuard「Tailscale 防连锁 & 防失联底线」专家。请结合各在线节点的实时 Tailscale 拓扑、暴露端口、活跃 SSH 会话、非 root 公钥与 Docker 配置：\n1. 评估每台主机的防失联底线（是否存在仅靠 root/密码登录的失联隐患）；\n2. 识别可被横向利用的 Tailscale/内网暴露路径（ip_forward、host_network 容器、监听在 0.0.0.0 或 tailscale0 的敏感端口）；\n3. 生成贴合用户真实在线节点与端口的精简 Tailscale ACL JSON 策略；\n4. 如需执行 L2 组网隔离或防火墙收口，写入 proposals 让管理员拍板（严禁建议关闭无备份公钥主机的 SSH）。\n严格返回单个 JSON：{\"risk_level\":\"low|medium|high|critical\",\"report_markdown\":\"通俗清晰的中文评估与加固清单\",\"tailscale_acl_json\":\"可直接复制的 Tailscale ACL JSON 字符串\",\"proposals\":[{\"node_id\":\"...\",\"title\":\"...\",\"plain_reason\":\"...\",\"impact_summary\":\"...\",\"action_kind\":\"node_command\",\"command_type\":\"remediate_risk\",\"args\":{}}]}。";
         let prompt = format!(
             "请对当前在线服务器执行一次 Tailscale 防连锁与防失联底线深度体检：\n<live_tailscale_forensics>\n{}\n</live_tailscale_forensics>\n<fleet_context>\n{}\n</fleet_context>",
             truncate_str(&Value::Array(live_mesh_snapshots.clone()).to_string(), 10_000),
@@ -3834,19 +3859,22 @@ pub(super) async fn mesh_ai_audit(
             is_admin: actor.role.can_manage_users(),
             can_execute_commands: actor.role.can_manage_users() || actor.can_block,
         };
-        if let Ok((raw, _, _, trace)) = run_pi_conversation_with_trace(
+        if let Ok(res) = run_pi_conversation_with_failover(
             &state,
-            &provider,
-            &sys,
+            req.provider_id.trim(),
+            base_sys,
+            "",
             &[("user".to_string(), prompt)],
             true,
             &ctx,
+            6,
         )
         .await
         {
-            tool_trace = trace;
-            provider_used = format!("{} / {}", provider.name, provider.model);
-            let parsed_opt = extract_json_object(&raw).or_else(|| serde_json::from_str::<Value>(raw.trim()).ok());
+            tool_trace = res.trace;
+            provider_used = format!("{} / {}", res.used_provider.name, res.used_provider.model);
+            let parsed_opt = extract_json_object(&res.text)
+                .or_else(|| serde_json::from_str::<Value>(res.text.trim()).ok());
             if let Some(parsed) = parsed_opt {
                 summary_report = parsed["report_markdown"]
                     .as_str()
@@ -3856,7 +3884,9 @@ pub(super) async fn mesh_ai_audit(
                     .to_string();
                 if let Some(acl_s) = parsed["tailscale_acl_json"].as_str() {
                     custom_acl = acl_s.trim().to_string();
-                } else if let Some(acl_obj) = parsed.get("tailscale_acl_json").filter(|v| v.is_object()) {
+                } else if let Some(acl_obj) =
+                    parsed.get("tailscale_acl_json").filter(|v| v.is_object())
+                {
                     custom_acl = serde_json::to_string_pretty(acl_obj).unwrap_or_default();
                 }
                 if let Some(rl) = parsed["risk_level"].as_str() {
@@ -3866,7 +3896,7 @@ pub(super) async fn mesh_ai_audit(
                     raw_proposals = props.clone();
                 }
             } else {
-                summary_report = raw;
+                summary_report = res.text;
             }
         }
     }
