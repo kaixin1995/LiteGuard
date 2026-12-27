@@ -3155,7 +3155,7 @@ pub(super) async fn run_butler_patrol_internal(
                     if autonomy_mode != "autonomous_l1" {
                         parsed.proposals.extend(det_props);
                     }
-                    let reply = if res.failover_used {
+                    let base_reply = if res.failover_used {
                         format!(
                             "> 🔁 主 AI 通道异常（{}），本次巡检已自动切换至备用通道「{} / {}」完成。\n\n{}",
                             res.failover_notes.join("；"),
@@ -3165,6 +3165,11 @@ pub(super) async fn run_butler_patrol_internal(
                         )
                     } else {
                         parsed.reply
+                    };
+                    let reply = if auto_l1_notes.is_empty() {
+                        base_reply
+                    } else {
+                        format!("{}\n\n{base_reply}", auto_l1_notes.join("\n"))
                     };
                     (
                         res.used_provider.name,

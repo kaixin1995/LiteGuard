@@ -2802,7 +2802,7 @@ fn preflight_host_resources_for_upgrade(pkgs: &[String]) -> SentinelResult<Upgra
     const MIN_MEM_AVAIL_MB: u64 = 128;
 
     let (root_avail_mb, root_used_pct) =
-        command_output("df", &["-Pm", "/"], Duration::from_secs(5))
+        command_output("env", &["LC_ALL=C", "df", "-Pm", "/"], Duration::from_secs(5))
             .and_then(|o| parse_df_pm_single(&o.stdout))
             .unwrap_or((2048, 50));
     if root_avail_mb < MIN_DISK_FREE_MB || root_used_pct >= MAX_DISK_USED_PCT {
@@ -2812,7 +2812,7 @@ fn preflight_host_resources_for_upgrade(pkgs: &[String]) -> SentinelResult<Upgra
     }
 
     let (var_avail_mb, var_used_pct) =
-        command_output("df", &["-Pm", "/var"], Duration::from_secs(5))
+        command_output("env", &["LC_ALL=C", "df", "-Pm", "/var"], Duration::from_secs(5))
             .and_then(|o| parse_df_pm_single(&o.stdout))
             .unwrap_or((root_avail_mb, root_used_pct));
     if var_avail_mb < MIN_DISK_FREE_MB || var_used_pct >= MAX_DISK_USED_PCT {
@@ -2827,7 +2827,7 @@ fn preflight_host_resources_for_upgrade(pkgs: &[String]) -> SentinelResult<Upgra
     });
     if touches_boot {
         if let Some((boot_avail_mb, boot_pct)) =
-            command_output("df", &["-Pm", "/boot"], Duration::from_secs(5))
+            command_output("env", &["LC_ALL=C", "df", "-Pm", "/boot"], Duration::from_secs(5))
                 .and_then(|o| parse_df_pm_single(&o.stdout))
         {
             if boot_avail_mb < MIN_BOOT_FREE_MB || boot_pct >= 92 {
@@ -2888,6 +2888,7 @@ fn run_privileged_upgrade_command(program: &str, args: &[&str]) -> SentinelResul
         );
         let mut sr_args: Vec<String> = vec![
             "--quiet".to_string(),
+            "--pipe".to_string(),
             "--collect".to_string(),
             "--wait".to_string(),
             format!("--unit={unit_name}"),
@@ -2987,12 +2988,16 @@ fn execute_upgrade_os_packages(
             }
         }
 
-        let _ = command_output("apt-get", &["-qq", "update"], Duration::from_secs(45));
-        let mut policy_args: Vec<&str> = vec!["policy", "--"];
+        let _ = command_output(
+            "apt-get",
+            &["-qq", "-o", "DPkg::Lock::Timeout=30", "update"],
+            Duration::from_secs(45),
+        );
+        let mut policy_args: Vec<&str> = vec!["LC_ALL=C", "apt-cache", "policy", "--"];
         for p in &pkgs {
             policy_args.push(p.as_str());
         }
-        let policy_out = command_output("apt-cache", &policy_args, Duration::from_secs(15))
+        let policy_out = command_output("env", &policy_args, Duration::from_secs(15))
             .map(|o| o.stdout)
             .unwrap_or_default();
         let policy_map = parse_apt_cache_policy(&policy_out);
@@ -3031,11 +3036,11 @@ fn execute_upgrade_os_packages(
         }
 
         // Dry-run simulation BEFORE actual upgrade: hard-veto if apt would remove ANY existing package!
-        let mut sim_args: Vec<&str> = vec!["-s", "--only-upgrade", "install", "--"];
+        let mut sim_args: Vec<&str> = vec!["LC_ALL=C", "apt-get", "-s", "--only-upgrade", "install", "--"];
         for p in &upgradable {
             sim_args.push(p.as_str());
         }
-        if let Some(sim_out) = command_output("apt-get", &sim_args, Duration::from_secs(20)) {
+        if let Some(sim_out) = command_output("env", &sim_args, Duration::from_secs(20)) {
             if !sim_out.status_success {
                 return Err(SentinelError::Config(format!(
                     "可用性防呆拦截：apt-get 预演依赖校验未通过，已放弃升级以保护现有软件栈：{}",
@@ -3053,12 +3058,15 @@ fn execute_upgrade_os_packages(
 
         let before_vers = query_dpkg_versions(&upgradable);
         let mut cmd_args: Vec<&str> = vec![
+            "LC_ALL=C",
             "DEBIAN_FRONTEND=noninteractive",
             "NEEDRESTART_MODE=l",
             "apt-get",
             "-q",
             "-y",
             "--only-upgrade",
+            "-o",
+            "DPkg::Lock::Timeout=30",
             "-o",
             "Dpkg::Options::=--force-confdef",
             "-o",

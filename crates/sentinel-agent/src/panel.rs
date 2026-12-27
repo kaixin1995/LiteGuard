@@ -412,13 +412,13 @@ fn collect_upgradable_packages(ecosystem: &str) -> std::collections::BTreeMap<St
         if lists_stale {
             let _ = crate::utils::command::command_output(
                 "apt-get",
-                &["-qq", "update"],
-                std::time::Duration::from_secs(25),
+                &["-qq", "-o", "DPkg::Lock::Timeout=15", "update"],
+                std::time::Duration::from_secs(30),
             );
         }
         if let Some(out) = crate::utils::command::command_output(
-            "apt",
-            &["list", "--upgradable"],
+            "env",
+            &["LC_ALL=C", "apt", "list", "--upgradable"],
             std::time::Duration::from_secs(15),
         ) {
             if out.status_success {

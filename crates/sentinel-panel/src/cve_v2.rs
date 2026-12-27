@@ -338,8 +338,9 @@ fn load_active_nodes_packages(
             continue;
         };
         let metrics: Value = serde_json::from_str(&metrics_raw).unwrap_or_else(|_| json!({}));
-        let disk_percent = metrics["disk_percent"]
+        let disk_percent = metrics["disk_used_percent"]
             .as_f64()
+            .or_else(|| metrics["disk_percent"].as_f64())
             .or_else(|| metrics["disk"]["used_percent"].as_f64());
         let disk_free_mb = metrics["disk_free_bytes"]
             .as_u64()
