@@ -1312,6 +1312,17 @@ fn build_deterministic_butler_findings(
                     "args": { "action": "harden_sshd_log_level" },
                 }));
             }
+            "SCA-025" => {
+                proposals.push(json!({
+                    "node_id": nid,
+                    "title": format!("禁用 {nname} 的 cloud-init 开机覆写 SSH 公钥服务"),
+                    "plain_reason": format!("{nname} 存在开机覆写 authorized_keys 的云厂商服务（{summary}），重启可能清空您的 SSH 公钥导致失联。"),
+                    "impact_summary": "仅禁用开机重置公钥的脚本服务，不影响当前 SSH 与任何业务，可随时恢复。",
+                    "action_kind": "node_command",
+                    "command_type": "remediate_risk",
+                    "args": { "action": "disable_cloud_init_authkeys_overwrite" },
+                }));
+            }
             "SCA-008" => {
                 // Extract unallowlisted ports and check if any are mentioned in long-term memories
                 let memories = load_memories_for_prompt(conn, nid);
@@ -3007,17 +3018,97 @@ pub(super) async fn run_butler_patrol_internal(
         );
     }
 
-    // In autonomous L1 mode, proactively run L1 safe OS package security auto-patching
-    // and generate deduplicated L2 proposals for high-impact upgradable components.
+    // In autonomous L1 mode, proactively execute ALL deterministic safe L1 hygiene fixes
+    // AND safe L1 OS package security patches (even if external LLM is offline/403!),
+    // strictly honoring disk/RAM/load/anti-lockout pre-flight gates.
+    let mut auto_l1_notes: Vec<String> = Vec::new();
+    let mut remaining_det_props: Vec<Value> = Vec::new();
     if autonomy_mode == "autonomous_l1" && can_execute_commands {
-        let _ = super::cve_v2::auto_patch_fixable_l1_vulnerabilities(
+        let mut auto_hygiene_ok = 0usize;
+        for prop in det_props {
+            let is_l1_node_cmd = prop["action_kind"].as_str() == Some("node_command")
+                && !is_high_risk_remote_command(
+                    prop["command_type"].as_str().unwrap_or(""),
+                    &prop["args"],
+                );
+            let target_nid = prop["node_id"].as_str().unwrap_or("");
+            let allowed_ok = allowed_nodes
+                .as_ref()
+                .map(|list| list.iter().any(|x| x == target_nid))
+                .unwrap_or(true);
+            if is_l1_node_cmd && allowed_ok && !target_nid.is_empty() {
+                let cmd_type = prop["command_type"].as_str().unwrap_or("remediate_risk");
+                let res = super::policy_v2::dispatch_autonomous_l1_command(
+                    state,
+                    target_nid,
+                    cmd_type,
+                    prop["args"].clone(),
+                    &format!("ai-bot-patrol:{triggered_by}"),
+                    allowed_nodes.as_deref(),
+                    20,
+                )
+                .await;
+                if res["ok"].as_bool() == Some(true) {
+                    auto_hygiene_ok += 1;
+                    if let Ok(conn) = state.repo.connection.lock() {
+                        let now_auto = Utc::now().to_rfc3339();
+                        let st = if res["state"].as_str() == Some("succeeded") {
+                            "succeeded"
+                        } else {
+                            "executing"
+                        };
+                        let _ = conn.execute(
+                            "INSERT INTO ai_bot_proposals
+                             (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
+                              impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
+                              status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+                             VALUES (?1, ?2, '', 'auto_l1', ?3, ?4, ?5, ?6, ?7, 'L1 低风险可逆安全加固，可随时反向恢复', 'L1', 'node_command', ?8, ?9, ?10, ?11, ?12, 'ai-butler-auto', ?13, ?13, ?13)",
+                            params![
+                                Uuid::new_v4().to_string(),
+                                session_id,
+                                target_nid,
+                                res["node_name"].as_str().unwrap_or(target_nid),
+                                format!("[AI 自主加固] {}", prop["title"].as_str().unwrap_or("安全加固")),
+                                prop["plain_reason"].as_str().unwrap_or(""),
+                                prop["impact_summary"].as_str().unwrap_or(""),
+                                cmd_type,
+                                prop["args"].to_string(),
+                                st,
+                                res["command_id"].as_str().unwrap_or(""),
+                                truncate_str(res["detail"].as_str().unwrap_or("已自动执行"), 240),
+                                now_auto,
+                            ],
+                        );
+                    }
+                    continue;
+                }
+            }
+            remaining_det_props.push(prop);
+        }
+        if auto_hygiene_ok > 0 {
+            auto_l1_notes.push(format!(
+                "✅ **离线+在线自主加固**：已自动完成 **{auto_hygiene_ok}** 项低风险主机安全修复（无需人工点击）。"
+            ));
+        }
+
+        let cve_patch = super::cve_v2::auto_patch_fixable_l1_vulnerabilities(
             state,
             &format!("ai-bot-patrol:{triggered_by}"),
             allowed_nodes.as_deref(),
             false,
         )
         .await;
+        if let Some(sum_txt) = cve_patch["summary"].as_str().filter(|s| !s.is_empty()) {
+            auto_l1_notes.push(format!("🛡️ **自主漏洞修补体检**：{sum_txt}。"));
+        }
+    } else {
+        remaining_det_props = det_props;
     }
+
+    if !auto_l1_notes.is_empty() {
+        det_reply = format!("{}\n\n{det_reply}", auto_l1_notes.join("\n"));
+    }
+    let det_props = remaining_det_props;
 
     let maybe_provider = try_load_provider_or_offline(state, provider_id, "patrol")
         .ok()

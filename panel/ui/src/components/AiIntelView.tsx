@@ -124,6 +124,7 @@ export function AiIntelView({
   const [intelSummary, setIntelSummary] = useState<V2IntelSummary | null>(null);
   const [feeds, setFeeds] = useState<V2IntelFeed[]>([]);
   const [showAddFeed, setShowAddFeed] = useState(false);
+  const [showKbCards, setShowKbCards] = useState(false);
   const [lookupIp, setLookupIp] = useState("");
   const [lookupResult, setLookupResult] = useState<V2IntelLookup | null>(null);
   const [feedName, setFeedName] = useState("");
@@ -799,16 +800,35 @@ export function AiIntelView({
                 <div className="lg-card">
                   <div className="lg-card-head">
                     <div>
-                      <h3>{text(language, "AI 危险知识库", "AI Threat Knowledge Base")}</h3>
+                      <h3 style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        {text(language, "AI 威胁识别知识库（防御特征储备 · 非当前主机告警）", "AI Threat Knowledge Dictionary (Reference Rules, Not Live Alerts)")}
+                        <span className={`lg-badge ${(intelSummary?.recent_hits?.length ?? 0) > 0 ? "high" : "pass"}`}>
+                          {(intelSummary?.recent_hits?.length ?? 0) > 0
+                            ? text(language, `全网交叉命中 ${intelSummary?.recent_hits?.length} 次`, `${intelSummary?.recent_hits?.length} Live Hits`)
+                            : text(language, "本机命中 0 次 · 当前安全", "0 Live Hits · Safe")}
+                        </span>
+                      </h3>
                       <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
                         {text(
                           language,
-                          "联动 Spamhaus / FireHOL / Abuse.ch / Signature-Base 病毒库自动更新并推送至所有 Agent，永久豁免私网、Tailscale、SSH 与逃生 IP",
-                          "Synced with Spamhaus / FireHOL / Abuse.ch / Signature-Base & pushed to Agents; hard-vetoes private, Tailscale & rescue IPs",
+                          "此处存放的是全网自动同步的恶意 IP/病毒库与攻击识别画像，供 AI 管家和各节点离线拦截器自动识别未知威胁；您无需逐条处理这些卡片。",
+                          "Defensive threat patterns & indicators synced automatically to Agents for auto-blocking; these are reference signatures, not open incidents on your hosts.",
                         )}
                       </small>
                     </div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {intelSummary?.kb_entries && intelSummary.kb_entries.length > 0 && (
+                        <button
+                          type="button"
+                          className="lg-btn sm"
+                          onClick={() => setShowKbCards((v) => !v)}
+                        >
+                          {showKbCards ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                          {showKbCards
+                            ? text(language, "收起知识字典", "Hide Reference Cards")
+                            : text(language, `展开查看 ${intelSummary.kb_entries.length} 条防御知识`, `Browse ${intelSummary.kb_entries.length} Reference Cards`)}
+                        </button>
+                      )}
                       {canOperate && (
                         <button
                           type="button"
@@ -832,35 +852,60 @@ export function AiIntelView({
                     </div>
                   </div>
                   <div className="lg-card-body" style={{ gap: 12 }}>
+                    <div
+                      className={`lg-notice ${(intelSummary?.recent_hits?.length ?? 0) > 0 ? "danger" : "success"}`}
+                      style={{ fontSize: 12.5, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}
+                    >
+                      <span>
+                        {(intelSummary?.recent_hits?.length ?? 0) > 0
+                          ? text(
+                              language,
+                              `⚠️ 检测到 ${intelSummary?.recent_hits?.length} 条恶意情报与本机访问记录交叉命中，AI 管家已自动介入处置，可前往「安全事件」查看处置回执。`,
+                              `${intelSummary?.recent_hits?.length} threat intel cross-hits detected against host telemetry.`,
+                            )
+                          : text(
+                              language,
+                              `✅ 全网 0 命中！已自动装载 ${intelSummary?.indicator_count ?? 0} 条威胁/病毒特征与 ${kbCount} 条攻击识别知识卡片，均由系统后台全自动比对拦截，不需要您手动操作。`,
+                              `0 hits across your fleet! ${intelSummary?.indicator_count ?? 0} indicators & ${kbCount} knowledge cards are actively guarding in the background.`,
+                            )}
+                      </span>
+                    </div>
                     {intelAiResult && (
                       <div className="lg-notice success" style={{ fontSize: 12.5 }}>
                         <strong>{intelAiResult.provider_used}：</strong> {intelAiResult.summary}
                       </div>
                     )}
                     {intelSummary?.kb_entries && intelSummary.kb_entries.length > 0 ? (
-                      <div className="lg-ai-kb-grid">
-                        {intelSummary.kb_entries.slice(0, 12).map((kb) => (
-                          <div key={kb.id} className={`lg-ai-kb-card risk-${(kb.risk_level || "medium").toLowerCase()}`}>
-                            <div className="lg-ai-kb-head">
-                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-                                <SeverityBadge severity={kb.risk_level} language={language} />
-                                <strong style={{ fontSize: 13 }}>{kb.title}</strong>
+                      showKbCards ? (
+                        <div className="lg-ai-kb-grid">
+                          {intelSummary.kb_entries.slice(0, 12).map((kb) => (
+                            <div key={kb.id} className="lg-ai-kb-card">
+                              <div className="lg-ai-kb-head">
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+                                  <span className="lg-badge info">
+                                    {text(language, "防御知识库", "Ref Rule")}
+                                  </span>
+                                  <span className="lg-badge pass">
+                                    {text(language, "本机未命中", "Not Triggered")}
+                                  </span>
+                                  <strong style={{ fontSize: 13 }}>{kb.title}</strong>
+                                </div>
+                                <span style={{ fontSize: 11, color: "var(--lg-muted)", whiteSpace: "nowrap" }}>
+                                  {formatTime(kb.updated_at, language)}
+                                </span>
                               </div>
-                              <span style={{ fontSize: 11, color: "var(--lg-muted)", whiteSpace: "nowrap" }}>
-                                {formatTime(kb.updated_at, language)}
-                              </span>
+                              <div className="lg-ai-kb-tag mono">{kb.scenario || kb.category}</div>
+                              <div className="lg-ai-kb-desc">{kb.summary_plain}</div>
+                              {kb.countermeasure && (
+                                <div className="lg-ai-kb-action">
+                                  <strong>{text(language, "系统自动防护策略：", "Auto-Defense Policy: ")}</strong>
+                                  {kb.countermeasure}
+                                </div>
+                              )}
                             </div>
-                            <div className="lg-ai-kb-tag mono">{kb.scenario || kb.category}</div>
-                            <div className="lg-ai-kb-desc">{kb.summary_plain}</div>
-                            {kb.countermeasure && (
-                              <div className="lg-ai-kb-action">
-                                <strong>{text(language, "处置建议：", "Action: ")}</strong>
-                                {kb.countermeasure}
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
+                          ))}
+                        </div>
+                      ) : null
                     ) : (
                       <div className="lg-bot-empty-state" style={{ padding: "24px 16px" }}>
                         <div className="lg-bot-empty-ico">
@@ -1373,8 +1418,8 @@ export function AiIntelView({
                       <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
                         {text(
                           language,
-                          "严格按主机发行版与本地软件源核验真实可修状态：有官方补丁的 L1 包由 AI 管家自主修补，L2 核心组件支持一键审批升级，发行版暂未出补丁的噪音默认折叠。",
-                          "Verifies real fixability against each host's distro repos; auto-patches safe L1 packages and hides unfixed upstream noise by default.",
+                          "严格按主机发行版与本地软件源核验真实可修状态；每次自动升级前强制执行「可用性体检」（剩余磁盘 >= 512MB 且 < 90% · 可用内存 >= 128MB · 预演 0 卸载 · 保留原配置），绝不因升级破坏程序或导致失联。",
+                          "Verifies real fixability and enforces strict pre-flight disk/RAM/load/zero-removal checks before any package upgrade.",
                         )}
                       </small>
                     </div>

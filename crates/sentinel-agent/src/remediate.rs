@@ -2733,6 +2733,147 @@ fn query_dpkg_versions(pkgs: &[String]) -> BTreeMap<String, String> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpgradePreflightSummary {
+    root_avail_mb: u64,
+    root_used_pct: u8,
+    var_avail_mb: u64,
+    var_used_pct: u8,
+    mem_avail_mb: u64,
+    load1_x100: u32,
+    cpu_cores: usize,
+}
+
+fn parse_df_pm_single(stdout: &str) -> Option<(u64, u8)> {
+    // POSIX `df -Pm <path>`: Filesystem 1048576-blocks Used Available Capacity Mounted on
+    for line in stdout.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 {
+            let avail_mb = cols[3].parse::<u64>().ok()?;
+            let used_pct = cols[4].trim_end_matches('%').parse::<u8>().ok()?;
+            return Some((avail_mb, used_pct));
+        }
+    }
+    None
+}
+
+fn parse_proc_meminfo_avail_mb(content: &str) -> Option<u64> {
+    let mut mem_avail_kb: Option<u64> = None;
+    let mut mem_free_kb: Option<u64> = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            mem_avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("MemFree:") {
+            mem_free_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+    }
+    mem_avail_kb.or(mem_free_kb).map(|kb| kb / 1024)
+}
+
+fn parse_proc_load1(content: &str) -> Option<f64> {
+    content
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+}
+
+fn parse_apt_sim_removals(stdout: &str) -> Vec<String> {
+    let mut removed = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Remv ") {
+            if let Some(pkg) = rest.split_whitespace().next() {
+                removed.push(pkg.to_string());
+            }
+        }
+    }
+    removed
+}
+
+/// Availability-first pre-flight check before any OS package upgrade:
+/// refuses upgrade if disk space, available RAM, or CPU load cannot safely sustain
+/// an upgrade without risking disk exhaustion, OOM-killing sshd/apps, or breaking dpkg.
+fn preflight_host_resources_for_upgrade(pkgs: &[String]) -> SentinelResult<UpgradePreflightSummary> {
+    const MIN_DISK_FREE_MB: u64 = 512;
+    const MAX_DISK_USED_PCT: u8 = 92;
+    const MIN_BOOT_FREE_MB: u64 = 150;
+    const MIN_MEM_AVAIL_MB: u64 = 128;
+
+    let (root_avail_mb, root_used_pct) =
+        command_output("df", &["-Pm", "/"], Duration::from_secs(5))
+            .and_then(|o| parse_df_pm_single(&o.stdout))
+            .unwrap_or((2048, 50));
+    if root_avail_mb < MIN_DISK_FREE_MB || root_used_pct >= MAX_DISK_USED_PCT {
+        return Err(SentinelError::Config(format!(
+            "可用性防呆拦截：根分区 / 剩余空间仅 {root_avail_mb} MiB（使用率 {root_used_pct}%），低于安全升级红线（需 >= {MIN_DISK_FREE_MB} MiB 且 < {MAX_DISK_USED_PCT}%），已自动暂缓升级以防撑爆磁盘"
+        )));
+    }
+
+    let (var_avail_mb, var_used_pct) =
+        command_output("df", &["-Pm", "/var"], Duration::from_secs(5))
+            .and_then(|o| parse_df_pm_single(&o.stdout))
+            .unwrap_or((root_avail_mb, root_used_pct));
+    if var_avail_mb < MIN_DISK_FREE_MB || var_used_pct >= MAX_DISK_USED_PCT {
+        return Err(SentinelError::Config(format!(
+            "可用性防呆拦截：/var 分区剩余空间仅 {var_avail_mb} MiB（使用率 {var_used_pct}%），低于安全升级红线，已自动暂缓升级"
+        )));
+    }
+
+    let touches_boot = pkgs.iter().any(|p| {
+        let lower = p.to_ascii_lowercase();
+        lower.starts_with("linux-") || lower.starts_with("grub") || lower.starts_with("initramfs")
+    });
+    if touches_boot {
+        if let Some((boot_avail_mb, boot_pct)) =
+            command_output("df", &["-Pm", "/boot"], Duration::from_secs(5))
+                .and_then(|o| parse_df_pm_single(&o.stdout))
+        {
+            if boot_avail_mb < MIN_BOOT_FREE_MB || boot_pct >= 92 {
+                return Err(SentinelError::Config(format!(
+                    "可用性防呆拦截：/boot 分区仅剩 {boot_avail_mb} MiB（{boot_pct}%），不足以安全升级内核/引导组件（需 >= {MIN_BOOT_FREE_MB} MiB）"
+                )));
+            }
+        }
+    }
+
+    let mem_avail_mb = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| parse_proc_meminfo_avail_mb(&s))
+        .unwrap_or(512);
+    if mem_avail_mb < MIN_MEM_AVAIL_MB {
+        return Err(SentinelError::Config(format!(
+            "可用性防呆拦截：当前主机可用内存仅 {mem_avail_mb} MiB（低于安全阈值 {MIN_MEM_AVAIL_MB} MiB），为防升级触发 OOM 影响 SSH 或业务进程，已自动暂缓"
+        )));
+    }
+
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let load1 = fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| parse_proc_load1(&s))
+        .unwrap_or(0.0);
+    let load_limit = ((cpu_cores as f64) * 2.5).max(4.0);
+    if load1 > load_limit {
+        return Err(SentinelError::Config(format!(
+            "可用性防呆拦截：当前主机 1 分钟负载偏高（{load1:.2} > 安全上限 {load_limit:.1}，{cpu_cores} 核），为保障业务流畅已自动延后升级"
+        )));
+    }
+
+    Ok(UpgradePreflightSummary {
+        root_avail_mb,
+        root_used_pct,
+        var_avail_mb,
+        var_used_pct,
+        mem_avail_mb,
+        load1_x100: (load1 * 100.0) as u32,
+        cpu_cores,
+    })
+}
+
 fn run_privileged_upgrade_command(program: &str, args: &[&str]) -> SentinelResult<String> {
     // Agent systemd units run with ProtectSystem=yes (which mounts /usr read-only).
     // Dispatching via `systemd-run --wait --collect` executes the strictly validated
@@ -2829,10 +2970,23 @@ fn execute_upgrade_os_packages(
         });
     }
 
+    // Availability-first pre-flight check (disk space, available memory, CPU load)
+    let preflight = preflight_host_resources_for_upgrade(&pkgs)?;
+
     // Detect package manager (Debian/Ubuntu apt-get, Alpine apk, RHEL/Rocky/Alma dnf)
     let has_apt = command_output("which", &["apt-get"], Duration::from_secs(3))
         .is_some_and(|o| o.status_success);
     if has_apt {
+        // Check dpkg consistency first: never mutate a broken/half-configured dpkg database
+        if let Some(audit) = command_output("dpkg", &["--audit"], Duration::from_secs(10)) {
+            if !audit.stdout.trim().is_empty() {
+                return Err(SentinelError::Config(format!(
+                    "可用性防呆拦截：检测到 dpkg 存在未完成或损坏状态，已停止自动升级以避免扩大故障（{}）",
+                    audit.stdout.trim().chars().take(120).collect::<String>()
+                )));
+            }
+        }
+
         let _ = command_output("apt-get", &["-qq", "update"], Duration::from_secs(45));
         let mut policy_args: Vec<&str> = vec!["policy", "--"];
         for p in &pkgs {
@@ -2876,6 +3030,27 @@ fn execute_upgrade_os_packages(
             });
         }
 
+        // Dry-run simulation BEFORE actual upgrade: hard-veto if apt would remove ANY existing package!
+        let mut sim_args: Vec<&str> = vec!["-s", "--only-upgrade", "install", "--"];
+        for p in &upgradable {
+            sim_args.push(p.as_str());
+        }
+        if let Some(sim_out) = command_output("apt-get", &sim_args, Duration::from_secs(20)) {
+            if !sim_out.status_success {
+                return Err(SentinelError::Config(format!(
+                    "可用性防呆拦截：apt-get 预演依赖校验未通过，已放弃升级以保护现有软件栈：{}",
+                    sim_out.stdout.trim().chars().take(160).collect::<String>()
+                )));
+            }
+            let removals = parse_apt_sim_removals(&sim_out.stdout);
+            if !removals.is_empty() {
+                return Err(SentinelError::Config(format!(
+                    "可用性防呆拦截：预演发现升级可能触发卸载现有软件包 [{}]，为防止破坏业务程序已硬性中止升级",
+                    removals.join(", ")
+                )));
+            }
+        }
+
         let before_vers = query_dpkg_versions(&upgradable);
         let mut cmd_args: Vec<&str> = vec![
             "DEBIAN_FRONTEND=noninteractive",
@@ -2895,6 +3070,10 @@ fn execute_upgrade_os_packages(
             cmd_args.push(p.as_str());
         }
         run_privileged_upgrade_command("/usr/bin/env", &cmd_args)?;
+        // Clean apt package cache on tight disks (< 1536 MiB free) so small VPS disks never bloat
+        if preflight.var_avail_mb < 1536 {
+            let _ = command_output("apt-get", &["-qq", "clean"], Duration::from_secs(15));
+        }
         crate::panel::invalidate_os_packages_cache();
 
         let after_vers = query_dpkg_versions(&upgradable);
@@ -2913,7 +3092,9 @@ fn execute_upgrade_os_packages(
             action: "upgrade_os_packages".to_string(),
             status: "applied".to_string(),
             detail: format!(
-                "已安全升级 {} 个软件包：{}{skip_note}",
+                "已通过可用性体检（剩余磁盘 {} MiB / 可用内存 {} MiB / 预演 0 卸载）并安全升级 {} 个软件包：{}{skip_note}",
+                preflight.root_avail_mb.min(preflight.var_avail_mb),
+                preflight.mem_avail_mb,
                 upgradable.len(),
                 summary_parts.join("；")
             ),
@@ -3340,5 +3521,20 @@ containerd.io:
         .unwrap();
         assert_eq!(res.status, "applied");
         assert!(res.detail.contains("curl"));
+
+        // Verify pre-flight parsers for disk, memory, load, and apt dry-run removal detection
+        let df_sample = "Filesystem     1048576-blocks  Used Available Capacity Mounted on\n/dev/vda1                9800  4800      4600      52% /\n";
+        assert_eq!(parse_df_pm_single(df_sample), Some((4600, 52)));
+
+        let mem_sample = "MemTotal:         988424 kB\nMemFree:           64000 kB\nMemAvailable:     412672 kB\n";
+        assert_eq!(parse_proc_meminfo_avail_mb(mem_sample), Some(403));
+
+        assert_eq!(parse_proc_load1("0.42 0.31 0.25 1/128 9821\n"), Some(0.42));
+
+        let sim_safe = "Inst curl [7.88.1-10+deb12u14] (7.88.1-10+deb12u15 Debian:12)\nConf curl (7.88.1-10+deb12u15 Debian:12)\n";
+        assert!(parse_apt_sim_removals(sim_safe).is_empty());
+
+        let sim_dangerous = "Remv docker-ce [5:29.10.1]\nInst curl [7.88.1]\n";
+        assert_eq!(parse_apt_sim_removals(sim_dangerous), vec!["docker-ce"]);
     }
 }

@@ -99,7 +99,43 @@ struct NodePackagesSnapshot {
     ecosystem: String,
     remote_control_enabled: bool,
     has_upgradable_inventory: bool,
+    disk_percent: Option<f64>,
+    disk_free_mb: Option<u64>,
+    mem_avail_mb: Option<u64>,
+    cpu_percent: Option<f64>,
     packages: Vec<NodePackageEntry>,
+}
+
+fn check_panel_node_upgrade_readiness(snap: &NodePackagesSnapshot) -> Option<String> {
+    if let Some(pct) = snap.disk_percent {
+        if pct >= 90.0 {
+            return Some(format!(
+                "磁盘使用率偏高（{pct:.1}% >= 90%），为防升级撑爆磁盘已自动暂缓"
+            ));
+        }
+    }
+    if let Some(free_mb) = snap.disk_free_mb {
+        if free_mb < 512 {
+            return Some(format!(
+                "磁盘可用空间不足（{free_mb} MiB < 512 MiB），已自动暂缓升级"
+            ));
+        }
+    }
+    if let Some(mem_mb) = snap.mem_avail_mb {
+        if mem_mb < 128 {
+            return Some(format!(
+                "可用内存偏低（{mem_mb} MiB < 128 MiB），为防 OOM 影响业务已自动暂缓"
+            ));
+        }
+    }
+    if let Some(cpu) = snap.cpu_percent {
+        if cpu >= 90.0 {
+            return Some(format!(
+                "当前 CPU 负载偏高（{cpu:.1}% >= 90%），已自动延后升级保障业务流畅"
+            ));
+        }
+    }
+    None
 }
 
 fn read_setting(conn: &Connection, key: &str) -> String {
@@ -272,7 +308,8 @@ fn load_active_nodes_packages(
         "SELECT n.node_id,
                 COALESCE(NULLIF(m.display_name, ''), n.node_name),
                 COALESCE(m.capabilities_json, '{}'),
-                COALESCE(m.remote_control_enabled, 0)
+                COALESCE(m.remote_control_enabled, 0),
+                COALESCE(n.metrics_json, '{}')
          FROM nodes n
          LEFT JOIN node_meta m ON m.node_id = n.node_id
          WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
@@ -286,11 +323,12 @@ fn load_active_nodes_packages(
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)? != 0,
+            r.get::<_, String>(4)?,
         ))
     }) else {
         return out;
     };
-    for (nid, name, caps_raw, remote_control_enabled) in rows.flatten() {
+    for (nid, name, caps_raw, remote_control_enabled, metrics_raw) in rows.flatten() {
         if let Some(filter) = node_filter.filter(|s| !s.trim().is_empty()) {
             if nid != filter && name != filter {
                 continue;
@@ -299,6 +337,28 @@ fn load_active_nodes_packages(
         let Ok(caps) = serde_json::from_str::<Value>(&caps_raw) else {
             continue;
         };
+        let metrics: Value = serde_json::from_str(&metrics_raw).unwrap_or_else(|_| json!({}));
+        let disk_percent = metrics["disk_percent"]
+            .as_f64()
+            .or_else(|| metrics["disk"]["used_percent"].as_f64());
+        let disk_free_mb = metrics["disk_free_bytes"]
+            .as_u64()
+            .or_else(|| metrics["disk"]["available_bytes"].as_u64())
+            .or_else(|| {
+                let total = metrics["disk_total_bytes"].as_u64()?;
+                let used = metrics["disk_used_bytes"].as_u64()?;
+                Some(total.saturating_sub(used))
+            })
+            .map(|b| b / (1024 * 1024));
+        let mem_avail_mb = metrics["memory_available_bytes"]
+            .as_u64()
+            .or_else(|| {
+                let total = metrics["memory_total_bytes"].as_u64()?;
+                let used = metrics["memory_used_bytes"].as_u64()?;
+                Some(total.saturating_sub(used))
+            })
+            .map(|b| b / (1024 * 1024));
+        let cpu_percent = metrics["cpu_percent"].as_f64();
         let Some(pkg_obj) = caps.get("os_packages") else {
             continue;
         };
@@ -343,6 +403,10 @@ fn load_active_nodes_packages(
                 ecosystem,
                 remote_control_enabled,
                 has_upgradable_inventory,
+                disk_percent,
+                disk_free_mb,
+                mem_avail_mb,
+                cpu_percent,
                 packages,
             });
         }
@@ -1401,6 +1465,7 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
     let mut patched_nodes = 0usize;
     let mut patched_packages = 0usize;
     let mut l2_proposals_created = 0usize;
+    let mut deferred_nodes: Vec<Value> = Vec::new();
     let mut node_results: Vec<Value> = Vec::new();
     let mut nodes_to_rescan: Vec<String> = Vec::new();
 
@@ -1431,6 +1496,18 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
             } else if l1_pkgs.len() < 10 {
                 // Safe userland tool / library with a real candidate update -> L1 autonomous patch!
                 l1_pkgs.push(pkg.name.clone());
+            }
+        }
+
+        if !l1_pkgs.is_empty() {
+            if let Some(defer_reason) = check_panel_node_upgrade_readiness(snap) {
+                deferred_nodes.push(json!({
+                    "node_id": snap.node_id,
+                    "node_name": snap.node_name,
+                    "packages": l1_pkgs,
+                    "reason": defer_reason,
+                }));
+                l1_pkgs.clear();
             }
         }
 
@@ -1466,8 +1543,8 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
                          (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
                           impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
                           status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
-                         VALUES (?1, 'butler-patrol-global', '', 'auto_l1', ?2, ?3, ?4, ?5,
-                                 'L1 纯用户态软件包安全更新（--only-upgrade 保留原配置，不重启内核/SSH/容器），已由 AI 管家自主修补',
+                         VALUES (?1, 'butler-patrol-feed', '', 'auto_l1', ?2, ?3, ?4, ?5,
+                                 'L1 纯用户态软件包安全更新（通过磁盘/内存/负载/0卸载体检，--only-upgrade 保留原配置），已由 AI 管家自主修补',
                                  '如遇业务兼容问题可通过包管理器降级恢复', 'L1', 'node_command', 'remediate_risk', ?6,
                                  ?7, ?8, ?9, 'ai-butler-auto', ?10, ?10, ?10)",
                         params![
@@ -1475,7 +1552,7 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
                             snap.node_id,
                             snap.node_name,
                             format!("[AI 自主修补漏洞] {} · 升级 {} 个安全软件包", snap.node_name, l1_pkgs.len()),
-                            format!("AI 安全管家检测到可安全升级的用户态软件包（{}），已自动执行 --only-upgrade 安全更新。", l1_pkgs.join(", ")),
+                            format!("AI 安全管家完成磁盘/内存/负载安全体检后，自动升级用户态安全包（{}）。", l1_pkgs.join(", ")),
                             args.to_string(),
                             prop_st,
                             res["command_id"].as_str().unwrap_or(""),
@@ -1525,9 +1602,9 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
                          (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
                           impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
                           status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
-                         VALUES (?1, 'butler-patrol-global', '', 'cve_patrol', ?2, ?3, ?4, ?5,
-                                 '涉及容器/网络/运行时等核心组件，升级可能触发对应服务短暂重启，为防影响在线业务需您点一下确认后执行',
-                                 '仅执行 --only-upgrade 并保留原配置文件（--force-confold），不删除任何现有数据', 'L2', 'node_command', 'remediate_risk', ?6,
+                         VALUES (?1, 'butler-patrol-feed', '', 'cve_patrol', ?2, ?3, ?4, ?5,
+                                 '涉及容器/网络/运行时等核心组件，升级前会自动体检磁盘与内存，但可能触发对应服务短暂重启，需您点一下确认后执行',
+                                 '仅执行 --only-upgrade 并保留原配置文件（--force-confold），预演 0 卸载校验通过才执行', 'L2', 'node_command', 'remediate_risk', ?6,
                                  'pending', '', '', '', '', ?7, ?7)",
                         params![
                             Uuid::new_v4().to_string(),
@@ -1554,9 +1631,17 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
     }
 
     let now = Utc::now().to_rfc3339();
+    let defer_note = if deferred_nodes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "；{} 台主机因磁盘/内存/负载接近红线已自动暂缓保障可用性",
+            deferred_nodes.len()
+        )
+    };
     let summary_text = if patched_packages > 0 {
         format!(
-            "已自主安全升级 {patched_nodes} 台主机共 {patched_packages} 个 L1 软件包{}",
+            "已通过资源体检并自主安全升级 {patched_nodes} 台主机共 {patched_packages} 个 L1 软件包{}{defer_note}",
             if l2_proposals_created > 0 {
                 format!("；另有 {l2_proposals_created} 组核心组件更新待您一键确认")
             } else {
@@ -1564,7 +1649,9 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
             }
         )
     } else if l2_proposals_created > 0 {
-        format!("当前无可自动升级的 L1 漏洞包；已为 {l2_proposals_created} 组核心组件更新生成一键确认提案")
+        format!("当前无可自动升级的 L1 漏洞包；已为 {l2_proposals_created} 组核心组件更新生成一键确认提案{defer_note}")
+    } else if !deferred_nodes.is_empty() {
+        format!("检测到可修 L1 软件包，但{}台主机资源紧张已自动暂缓（可用性优先）", deferred_nodes.len())
     } else {
         "全网各主机可自动修补的 L1 用户态软件包均已是最新状态".to_string()
     };
@@ -1578,6 +1665,7 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
         "patched_nodes": patched_nodes,
         "patched_packages": patched_packages,
         "l2_proposals_created": l2_proposals_created,
+        "deferred_nodes": deferred_nodes,
         "summary": summary_text,
         "results": node_results,
         "ran_at": now,
@@ -1888,5 +1976,47 @@ mod tests {
         assert!(fixable_curl);
         assert_eq!(tier_curl, "L1");
         assert!(blocker_curl.is_empty());
+    }
+
+    #[test]
+    fn panel_preflight_defers_upgrade_on_low_disk_ram_or_high_cpu() {
+        use super::{check_panel_node_upgrade_readiness, NodePackagesSnapshot};
+
+        let mut healthy = NodePackagesSnapshot {
+            node_id: "n1".to_string(),
+            node_name: "dmit.io".to_string(),
+            ecosystem: "Debian:13".to_string(),
+            remote_control_enabled: true,
+            has_upgradable_inventory: true,
+            disk_percent: Some(50.0),
+            disk_free_mb: Some(4600),
+            mem_avail_mb: Some(420),
+            cpu_percent: Some(12.0),
+            packages: Vec::new(),
+        };
+        assert!(check_panel_node_upgrade_readiness(&healthy).is_none());
+
+        healthy.disk_percent = Some(92.5);
+        assert!(check_panel_node_upgrade_readiness(&healthy)
+            .unwrap()
+            .contains("磁盘使用率"));
+
+        healthy.disk_percent = Some(60.0);
+        healthy.disk_free_mb = Some(300);
+        assert!(check_panel_node_upgrade_readiness(&healthy)
+            .unwrap()
+            .contains("磁盘可用空间"));
+
+        healthy.disk_free_mb = Some(2000);
+        healthy.mem_avail_mb = Some(90);
+        assert!(check_panel_node_upgrade_readiness(&healthy)
+            .unwrap()
+            .contains("可用内存"));
+
+        healthy.mem_avail_mb = Some(512);
+        healthy.cpu_percent = Some(95.0);
+        assert!(check_panel_node_upgrade_readiness(&healthy)
+            .unwrap()
+            .contains("CPU"));
     }
 }

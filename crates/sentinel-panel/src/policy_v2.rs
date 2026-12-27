@@ -2069,6 +2069,7 @@ const AUTONOMOUS_L1_REMEDIATE_ACTIONS: &[&str] = &[
     "harden_mysql_secure_file_priv",
     "allowlist_add_port",
     "allowlist_remove_port",
+    "disable_cloud_init_authkeys_overwrite",
     "upgrade_os_packages",
 ];
 

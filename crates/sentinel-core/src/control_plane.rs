@@ -482,6 +482,7 @@ pub fn is_high_risk_remote_command(command_type: &str, args: &Value) -> bool {
                     | "harden_mysql_secure_file_priv"
                     | "quarantine_file"
                     | "restore_quarantined_file"
+                    | "disable_cloud_init_authkeys_overwrite"
             )
         }
         _ => true,
