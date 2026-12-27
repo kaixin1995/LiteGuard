@@ -1173,6 +1173,7 @@ export async function fetchCveSummaryV2(): Promise<import("@/types").V2CveSummar
 export async function fetchCveListV2(params?: {
   node_id?: string;
   kev_only?: boolean;
+  fixable_only?: boolean;
   severity?: string;
   status?: string;
   q?: string;
@@ -1181,6 +1182,7 @@ export async function fetchCveListV2(params?: {
   const sp = new URLSearchParams();
   if (params?.node_id) sp.set("node_id", params.node_id);
   if (params?.kev_only) sp.set("kev_only", "true");
+  if (params?.fixable_only) sp.set("fixable_only", "true");
   if (params?.severity) sp.set("severity", params.severity);
   if (params?.status) sp.set("status", params.status);
   if (params?.q?.trim()) sp.set("q", params.q.trim());
@@ -1192,10 +1194,59 @@ export async function fetchCveListV2(params?: {
 export async function syncCveCatalogV2(): Promise<{
   ok: boolean;
   kev: { kev_count: number; catalog_version: string };
-  scan: { scanned_nodes: number; total_open_vulns: number; kev_open_vulns: number };
+  scan: {
+    scanned_nodes: number;
+    total_open_vulns: number;
+    fixable_open_vulns?: number;
+    kev_open_vulns: number;
+  };
+  auto_patch?: {
+    ok: boolean;
+    patched_nodes: number;
+    patched_packages: number;
+    l2_proposals_created: number;
+    summary?: string;
+  };
 }> {
   return fetchV2Json(
     "/cve/sync",
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+    LONG_AI_TIMEOUT_MS,
+  );
+}
+
+export async function patchCvePackagesV2(body: {
+  node_id: string;
+  packages: string[];
+}): Promise<{
+  ok: boolean;
+  node_id: string;
+  packages: string[];
+  state: string;
+  detail: string;
+}> {
+  return fetchV2Json(
+    "/cve/patch",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+    LONG_AI_TIMEOUT_MS,
+  );
+}
+
+export async function triggerAutoPatchL1CveV2(): Promise<{
+  ok: boolean;
+  patched_nodes: number;
+  patched_packages: number;
+  l2_proposals_created: number;
+  summary: string;
+}> {
+  return fetchV2Json(
+    "/cve/auto-patch-l1",
     {
       method: "POST",
       body: JSON.stringify({}),

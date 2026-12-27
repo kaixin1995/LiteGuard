@@ -5,12 +5,18 @@ use super::auth_handlers::{
 use super::auth_repo::AuditLogEntry;
 use super::auth_v2::{effective_client_ip, UserRole};
 use super::intel_v2::{build_pinned_http_client, validate_intel_or_ai_url_and_resolve};
+use super::policy_v2::{
+    dispatch_autonomous_l1_command, issue_signed_node_command, wait_for_signed_command_receipt,
+    IssueSignedCommandInput,
+};
 use super::{invalidate_summary_cache, sqlite_lock_error, AppState};
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use axum::Json;
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use sentinel_core::control_plane::{is_high_impact_os_package, validate_os_package_name};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,15 +35,24 @@ const SETTING_CVE_KEV_COUNT: &str = "cve_kev_count";
 const SETTING_CVE_KEV_CATALOG_VERSION: &str = "cve_kev_catalog_version";
 const SETTING_CVE_LAST_SCAN_AT: &str = "cve_fleet_last_scan_at";
 const SETTING_CVE_LAST_ERROR: &str = "cve_last_sync_error";
+const SETTING_CVE_LAST_AUTO_PATCH_AT: &str = "cve_last_auto_patch_at";
+const SETTING_CVE_LAST_AUTO_PATCH_SUMMARY: &str = "cve_last_auto_patch_summary";
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CveListQuery {
     pub node_id: Option<String>,
     pub kev_only: Option<bool>,
+    pub fixable_only: Option<bool>,
     pub severity: Option<String>,
     pub status: Option<String>,
     pub q: Option<String>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CvePatchPackagesRequest {
+    pub node_id: String,
+    pub packages: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +89,7 @@ struct CisaKevEntry {
 struct NodePackageEntry {
     name: String,
     version: String,
+    candidate_version: String,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +97,8 @@ struct NodePackagesSnapshot {
     node_id: String,
     node_name: String,
     ecosystem: String,
+    remote_control_enabled: bool,
+    has_upgradable_inventory: bool,
     packages: Vec<NodePackageEntry>,
 }
 
@@ -251,7 +269,10 @@ fn load_active_nodes_packages(
 ) -> Vec<NodePackagesSnapshot> {
     let mut out = Vec::new();
     let Ok(mut stmt) = conn.prepare(
-        "SELECT n.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name), COALESCE(m.capabilities_json, '{}')
+        "SELECT n.node_id,
+                COALESCE(NULLIF(m.display_name, ''), n.node_name),
+                COALESCE(m.capabilities_json, '{}'),
+                COALESCE(m.remote_control_enabled, 0)
          FROM nodes n
          LEFT JOIN node_meta m ON m.node_id = n.node_id
          WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
@@ -264,11 +285,12 @@ fn load_active_nodes_packages(
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)? != 0,
         ))
     }) else {
         return out;
     };
-    for (nid, name, caps_raw) in rows.flatten() {
+    for (nid, name, caps_raw, remote_control_enabled) in rows.flatten() {
         if let Some(filter) = node_filter.filter(|s| !s.trim().is_empty()) {
             if nid != filter && name != filter {
                 continue;
@@ -284,15 +306,32 @@ fn load_active_nodes_packages(
         if ecosystem.is_empty() {
             continue;
         }
+        let has_upgradable_inventory = pkg_obj.get("upgradable").is_some();
+        let mut upgradable = BTreeMap::new();
+        if let Some(obj) = pkg_obj["upgradable"].as_object() {
+            for (k, v) in obj {
+                if let Some(cv) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    upgradable.insert(k.trim().to_string(), cv.to_string());
+                }
+            }
+        }
         let mut packages = Vec::new();
         if let Some(arr) = pkg_obj["packages"].as_array() {
             for item in arr.iter().take(400) {
                 let pname = item["name"].as_str().unwrap_or("").trim();
                 let pver = item["version"].as_str().unwrap_or("").trim();
+                let pcand = item["candidate_version"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| upgradable.get(pname).cloned())
+                    .unwrap_or_default();
                 if !pname.is_empty() && !pver.is_empty() {
                     packages.push(NodePackageEntry {
                         name: pname.to_string(),
                         version: pver.to_string(),
+                        candidate_version: pcand,
                     });
                 }
             }
@@ -302,6 +341,8 @@ fn load_active_nodes_packages(
                 node_id: nid,
                 node_name: name,
                 ecosystem,
+                remote_control_enabled,
+                has_upgradable_inventory,
                 packages,
             });
         }
@@ -309,7 +350,7 @@ fn load_active_nodes_packages(
     out
 }
 
-async fn fetch_osv_vuln_detail(client: &reqwest::Client, osv_id: &str) -> Option<(String, String, String)> {
+async fn fetch_osv_vuln_json(client: &reqwest::Client, osv_id: &str) -> Option<Value> {
     let clean = osv_id.trim();
     if clean.is_empty()
         || !clean
@@ -321,7 +362,7 @@ async fn fetch_osv_vuln_detail(client: &reqwest::Client, osv_id: &str) -> Option
     let url = format!("{OSV_VULN_DETAIL_PREFIX}{clean}");
     let resp = client
         .get(url)
-        .header(reqwest::header::USER_AGENT, "LiteGuard-Panel/0.11")
+        .header(reqwest::header::USER_AGENT, "LiteGuard-Panel/0.13")
         .send()
         .await
         .ok()?;
@@ -329,7 +370,17 @@ async fn fetch_osv_vuln_detail(client: &reqwest::Client, osv_id: &str) -> Option
         return None;
     }
     let bytes = read_bounded_bytes(resp, 512 * 1024).await.ok()?;
-    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Strictly extract `(summary, fixed_version, severity, urgency)` for ONE exact `(ecosystem, pkg_name)`
+/// from an OSV vulnerability JSON document. Never mixes fixed versions from unrelated packages
+/// (e.g. `brotli` vs `nodejs`) or other distro releases (e.g. `Debian:14` vs `Debian:12`).
+fn extract_osv_package_detail(
+    val: &Value,
+    target_ecosystem: &str,
+    target_pkg: &str,
+) -> (String, String, String, String) {
     let summary = val["summary"]
         .as_str()
         .or_else(|| val["details"].as_str())
@@ -338,36 +389,135 @@ async fn fetch_osv_vuln_detail(client: &reqwest::Client, osv_id: &str) -> Option
         .chars()
         .take(260)
         .collect::<String>();
+
     let mut fixed = String::new();
+    let mut urgency = String::new();
     if let Some(affected) = val["affected"].as_array() {
-        'outer: for aff in affected {
-            if let Some(ranges) = aff["ranges"].as_array() {
-                for r in ranges {
-                    if let Some(events) = r["events"].as_array() {
-                        for ev in events {
-                            if let Some(fx) = ev["fixed"].as_str().filter(|s| !s.trim().is_empty())
-                            {
-                                fixed = fx.trim().to_string();
-                                break 'outer;
+        for aff in affected {
+            let aff_pkg = aff["package"]["name"].as_str().unwrap_or("").trim();
+            let aff_eco = aff["package"]["ecosystem"].as_str().unwrap_or("").trim();
+            if !aff_pkg.eq_ignore_ascii_case(target_pkg)
+                || !aff_eco.eq_ignore_ascii_case(target_ecosystem)
+            {
+                continue;
+            }
+            if urgency.is_empty() {
+                if let Some(u) = aff["ecosystem_specific"]["urgency"]
+                    .as_str()
+                    .or_else(|| aff["database_specific"]["urgency"].as_str())
+                {
+                    urgency = u.trim().to_ascii_lowercase();
+                }
+            }
+            if fixed.is_empty() {
+                if let Some(ranges) = aff["ranges"].as_array() {
+                    'ranges_loop: for r in ranges {
+                        if let Some(events) = r["events"].as_array() {
+                            for ev in events {
+                                if let Some(fx) =
+                                    ev["fixed"].as_str().filter(|s| !s.trim().is_empty())
+                                {
+                                    fixed = fx.trim().to_string();
+                                    break 'ranges_loop;
+                                }
                             }
                         }
                     }
                 }
             }
+            break;
         }
     }
-    let sev_raw = val["database_specific"]["urgency"]
-        .as_str()
-        .or_else(|| val["database_specific"]["severity"].as_str())
-        .or_else(|| {
-            val["severity"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|s| s["score"].as_str())
-        })
-        .unwrap_or("");
+
+    let sev_raw = if !urgency.is_empty() && urgency != "not yet assigned" {
+        urgency.as_str()
+    } else {
+        val["database_specific"]["urgency"]
+            .as_str()
+            .or_else(|| val["database_specific"]["severity"].as_str())
+            .or_else(|| {
+                val["severity"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|s| s["score"].as_str())
+            })
+            .unwrap_or("")
+    };
     let severity = classify_osv_severity(sev_raw);
-    Some((summary, fixed, severity))
+    (summary, fixed, severity, urgency)
+}
+
+fn is_third_party_package_version(installed_version: &str) -> bool {
+    let lower = installed_version.to_ascii_lowercase();
+    [
+        "nodesource",
+        "~docker",
+        "ondrej",
+        "ppa",
+        "sury",
+        "pgdg",
+        "mariadb",
+        "nginx.org",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn classify_cve_fixability(
+    pkg_name: &str,
+    installed_version: &str,
+    fixed_version: &str,
+    candidate_version: &str,
+    has_upgradable_inventory: bool,
+    is_kev: bool,
+    urgency: &str,
+) -> (bool, &'static str, String) {
+    let impact_tier = if is_high_impact_os_package(pkg_name) {
+        "L2"
+    } else {
+        "L1"
+    };
+    if !candidate_version.is_empty() && candidate_version != installed_version {
+        return (true, impact_tier, String::new());
+    }
+    if is_third_party_package_version(installed_version) {
+        return (
+            false,
+            impact_tier,
+            "第三方源软件包（当前主机 apt 源中无更新候选版本，需先配置对应上游源或手动升级）"
+                .to_string(),
+        );
+    }
+    if has_upgradable_inventory {
+        // Host explicitly reported apt/apk/dnf upgradable inventory and this package is NOT in it.
+        if !fixed_version.is_empty() && urgency != "unimportant" {
+            return (
+                false,
+                impact_tier,
+                format!("官方公告修复版本 {fixed_version}，但当前主机仓库未检出更新候选（请核查软件源或手动升级）"),
+            );
+        }
+        return (
+            false,
+            impact_tier,
+            if is_kev {
+                "当前主机软件源暂未提供该包的更新版本，请按上游安全公告手动升级或缓解"
+                    .to_string()
+            } else {
+                "发行版当前分支暂未发布补丁（上游暂缓/低影响，apt 升级无新版本）".to_string()
+            },
+        );
+    }
+    // Older Agent without `upgradable` map: rely strictly on exact-ecosystem fixed_version
+    if !fixed_version.is_empty() && urgency != "unimportant" {
+        (true, impact_tier, String::new())
+    } else {
+        (
+            false,
+            impact_tier,
+            "发行版当前分支暂未发布补丁（上游暂缓/低影响）".to_string(),
+        )
+    }
 }
 
 fn classify_osv_severity(raw: &str) -> String {
@@ -438,24 +588,30 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
 
     let now = Utc::now().to_rfc3339();
     let mut total_vulns_found = 0usize;
+    let mut total_fixable_found = 0usize;
     let mut total_kev_found = 0usize;
-    let mut detail_cache: BTreeMap<String, (String, String, String)> = BTreeMap::new();
-    let mut detail_fetches_remaining = 40usize;
+    let mut osv_raw_cache: BTreeMap<String, Value> = BTreeMap::new();
+    let mut detail_fetches_remaining = 80usize;
+
+    struct ScannedCveRecord {
+        cve_id: String,
+        osv_id: String,
+        pkg_name: String,
+        installed_ver: String,
+        fixed_ver: String,
+        candidate_ver: String,
+        fixable_now: bool,
+        impact_tier: String,
+        patch_blocker: String,
+        severity: String,
+        is_kev: bool,
+        summary: String,
+        ref_url: String,
+    }
 
     for node in &nodes {
         let mut matched_keys: BTreeSet<(String, String)> = BTreeSet::new();
-        #[allow(clippy::type_complexity)]
-        let mut findings_for_node: Vec<(
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            bool,
-            String,
-            String,
-        )> = Vec::new();
+        let mut findings_for_node: Vec<ScannedCveRecord> = Vec::new();
 
         for chunk in node.packages.chunks(80) {
             let queries: Vec<Value> = chunk
@@ -472,7 +628,7 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
                 .collect();
             let resp = match client
                 .post(parsed_url.clone())
-                .header(reqwest::header::USER_AGENT, "LiteGuard-Panel/0.11")
+                .header(reqwest::header::USER_AGENT, "LiteGuard-Panel/0.13")
                 .json(&json!({ "queries": queries }))
                 .send()
                 .await
@@ -520,74 +676,81 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
                     let kev_info = kev_map.get(&cve_id);
                     let is_kev = kev_info.is_some();
 
-                    let (summary, fixed_version, severity) = if let Some((kname, kdesc, kact)) =
-                        kev_info
+                    let should_fetch_detail = is_kev
+                        || !pkg.candidate_version.is_empty()
+                        || is_high_exposure_package(&pkg.name);
+                    if should_fetch_detail
+                        && !osv_raw_cache.contains_key(&osv_id)
+                        && detail_fetches_remaining > 0
                     {
-                        let mut fixed = String::new();
-                        if detail_fetches_remaining > 0 {
-                            if let Some(cached) = detail_cache.get(&osv_id) {
-                                fixed = cached.1.clone();
-                            } else {
-                                detail_fetches_remaining -= 1;
-                                if let Some(d) = fetch_osv_vuln_detail(&client, &osv_id).await {
-                                    fixed = d.1.clone();
-                                    detail_cache.insert(osv_id.clone(), d);
-                                }
-                            }
+                        detail_fetches_remaining -= 1;
+                        if let Some(doc) = fetch_osv_vuln_json(&client, &osv_id).await {
+                            osv_raw_cache.insert(osv_id.clone(), doc);
                         }
+                    }
+
+                    let (raw_sum, fixed_version, raw_sev, urgency) = osv_raw_cache
+                        .get(&osv_id)
+                        .map(|doc| extract_osv_package_detail(doc, &node.ecosystem, &pkg.name))
+                        .unwrap_or_else(|| {
+                            (
+                                format!("{} ({}) 存在上游漏洞记录 {cve_id}", pkg.name, pkg.version),
+                                String::new(),
+                                if is_high_exposure_package(&pkg.name) {
+                                    "high".to_string()
+                                } else {
+                                    "medium".to_string()
+                                },
+                                String::new(),
+                            )
+                        });
+
+                    let (summary, severity) = if let Some((kname, kdesc, kact)) = kev_info {
                         let sum = format!(
                             "[CISA KEV 在野利用] {kname} — {}（{}）",
                             kdesc.chars().take(180).collect::<String>(),
                             kact.chars().take(100).collect::<String>()
                         );
-                        (sum, fixed, "critical".to_string())
-                    } else if detail_fetches_remaining > 0
-                        && is_high_exposure_package(&pkg.name)
-                    {
-                        if let Some(cached) = detail_cache.get(&osv_id) {
-                            cached.clone()
-                        } else {
-                            detail_fetches_remaining -= 1;
-                            let fetched = fetch_osv_vuln_detail(&client, &osv_id)
-                                .await
-                                .unwrap_or_else(|| {
-                                    (
-                                        format!("{} 软件包存在上游漏洞 {cve_id}", pkg.name),
-                                        String::new(),
-                                        "medium".to_string(),
-                                    )
-                                });
-                            detail_cache.insert(osv_id.clone(), fetched.clone());
-                            fetched
-                        }
+                        (sum, "critical".to_string())
                     } else {
-                        (
-                            format!("{} ({}) 存在已知安全漏洞 {cve_id}", pkg.name, pkg.version),
-                            String::new(),
-                            if is_high_exposure_package(&pkg.name) {
-                                "high".to_string()
-                            } else {
-                                "medium".to_string()
-                            },
-                        )
+                        let s = if raw_sum.trim().is_empty() {
+                            format!("{} ({}) 存在已知安全漏洞 {cve_id}", pkg.name, pkg.version)
+                        } else {
+                            raw_sum
+                        };
+                        (s, raw_sev)
                     };
+
+                    let (fixable_now, impact_tier, patch_blocker) = classify_cve_fixability(
+                        &pkg.name,
+                        &pkg.version,
+                        &fixed_version,
+                        &pkg.candidate_version,
+                        node.has_upgradable_inventory,
+                        is_kev,
+                        &urgency,
+                    );
 
                     let ref_url = if cve_id.starts_with("CVE-") {
                         format!("https://nvd.nist.gov/vuln/detail/{cve_id}")
                     } else {
                         format!("https://osv.dev/vulnerability/{osv_id}")
                     };
-                    findings_for_node.push((
+                    findings_for_node.push(ScannedCveRecord {
                         cve_id,
                         osv_id,
-                        pkg.name.clone(),
-                        pkg.version.clone(),
-                        fixed_version,
+                        pkg_name: pkg.name.clone(),
+                        installed_ver: pkg.version.clone(),
+                        fixed_ver: fixed_version,
+                        candidate_ver: pkg.candidate_version.clone(),
+                        fixable_now,
+                        impact_tier: impact_tier.to_string(),
+                        patch_blocker,
                         severity,
                         is_kev,
                         summary,
                         ref_url,
-                    ));
+                    });
                 }
             }
         }
@@ -607,23 +770,30 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
         )
         .map_err(|e| e.to_string())?;
 
-        for (cve_id, osv_id, pkg_name, installed_ver, fixed_ver, sev, is_kev, summary, ref_url) in
-            &findings_for_node
-        {
+        let mut open_kev_finding_ids = BTreeSet::new();
+        for rec in &findings_for_node {
             total_vulns_found += 1;
-            if *is_kev {
+            if rec.fixable_now {
+                total_fixable_found += 1;
+            }
+            if rec.is_kev {
                 total_kev_found += 1;
             }
             tx.execute(
                 "INSERT INTO node_vulnerabilities
                  (id, node_id, cve_id, osv_id, ecosystem, package_name, installed_version,
-                  fixed_version, severity, is_kev, summary, reference_url, status, first_seen_at, last_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', ?13, ?13)
+                  fixed_version, candidate_version, fixable_now, impact_tier, patch_blocker,
+                  severity, is_kev, summary, reference_url, status, first_seen_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'open', ?17, ?17)
                  ON CONFLICT(node_id, cve_id, package_name) DO UPDATE SET
                    osv_id = excluded.osv_id,
                    ecosystem = excluded.ecosystem,
                    installed_version = excluded.installed_version,
-                   fixed_version = CASE WHEN excluded.fixed_version != '' THEN excluded.fixed_version ELSE node_vulnerabilities.fixed_version END,
+                   fixed_version = excluded.fixed_version,
+                   candidate_version = excluded.candidate_version,
+                   fixable_now = excluded.fixable_now,
+                   impact_tier = excluded.impact_tier,
+                   patch_blocker = excluded.patch_blocker,
                    severity = excluded.severity,
                    is_kev = excluded.is_kev,
                    summary = excluded.summary,
@@ -633,50 +803,68 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
                 params![
                     Uuid::new_v4().to_string(),
                     node.node_id,
-                    cve_id,
-                    osv_id,
+                    rec.cve_id,
+                    rec.osv_id,
                     node.ecosystem,
-                    pkg_name,
-                    installed_ver,
-                    fixed_ver,
-                    sev,
-                    if *is_kev { 1 } else { 0 },
-                    summary,
-                    ref_url,
+                    rec.pkg_name,
+                    rec.installed_ver,
+                    rec.fixed_ver,
+                    rec.candidate_ver,
+                    if rec.fixable_now { 1 } else { 0 },
+                    rec.impact_tier,
+                    rec.patch_blocker,
+                    rec.severity,
+                    if rec.is_kev { 1 } else { 0 },
+                    rec.summary,
+                    rec.ref_url,
                     now,
                 ],
             )
             .map_err(|e| e.to_string())?;
 
             // Emit a high-signal Panel finding ONLY for actively-exploited CISA KEV vulnerabilities (zero alert spam!)
-            if *is_kev {
-                let finding_id = format!("cve-kev-{}-{}-{}", node.node_id, cve_id, pkg_name);
-                let subject = format!("{pkg_name}@{installed_ver} ({cve_id})");
-                let dedup_key = format!("CVE-KEV-001:{}:{}:{}", node.node_id, pkg_name, cve_id);
-                let title = format!("高危在野利用漏洞 {cve_id}（{pkg_name}）");
+            if rec.is_kev {
+                let finding_id = format!("cve-kev-{}-{}-{}", node.node_id, rec.cve_id, rec.pkg_name);
+                open_kev_finding_ids.insert(finding_id.clone());
+                let subject = format!("{}@{} ({})", rec.pkg_name, rec.installed_ver, rec.cve_id);
+                let dedup_key = format!("CVE-KEV-001:{}:{}:{}", node.node_id, rec.pkg_name, rec.cve_id);
+                let title = format!("高危在野利用漏洞 {}（{}）", rec.cve_id, rec.pkg_name);
+                let fix_hint = if !rec.candidate_ver.is_empty() {
+                    format!("可立即升级至 {}", rec.candidate_ver)
+                } else if !rec.fixed_ver.is_empty() {
+                    rec.fixed_ver.clone()
+                } else if !rec.patch_blocker.is_empty() {
+                    rec.patch_blocker.clone()
+                } else {
+                    "见系统最新安全更新".to_string()
+                };
                 let ev_json = serde_json::to_string(&json!([
-                    { "key": "cve_id", "value": cve_id },
-                    { "key": "package", "value": pkg_name },
-                    { "key": "installed_version", "value": installed_ver },
-                    { "key": "fixed_version", "value": if fixed_ver.is_empty() { "见系统最新安全更新" } else { fixed_ver.as_str() } },
+                    { "key": "cve_id", "value": rec.cve_id },
+                    { "key": "package", "value": rec.pkg_name },
+                    { "key": "installed_version", "value": rec.installed_ver },
+                    { "key": "fixed_version", "value": fix_hint },
                     { "key": "ecosystem", "value": node.ecosystem },
                     { "key": "kev_status", "value": "CISA KEV 全球在野利用中" },
-                    { "key": "summary", "value": summary }
+                    { "key": "summary", "value": rec.summary }
                 ]))
                 .unwrap_or_else(|_| "[]".to_string());
                 let upgrade_cmd = if node.ecosystem.starts_with("Debian")
                     || node.ecosystem.starts_with("Ubuntu")
                 {
-                    format!("sudo apt-get update && sudo apt-get install --only-upgrade -y {pkg_name}")
+                    format!("sudo apt-get update && sudo apt-get install --only-upgrade -y {}", rec.pkg_name)
                 } else if node.ecosystem.starts_with("Alpine") {
-                    format!("apk update && apk upgrade {pkg_name}")
+                    format!("apk update && apk upgrade {}", rec.pkg_name)
                 } else {
-                    format!("sudo dnf upgrade -y {pkg_name} || sudo yum update -y {pkg_name}")
+                    format!("sudo dnf upgrade -y {} || sudo yum update -y {}", rec.pkg_name, rec.pkg_name)
                 };
                 let rec_json = serde_json::to_string(&json!([
-                    format!("该漏洞已列入美国 CISA KEV 在野利用清单，黑客正在全网扫描利用，请尽快升级软件包 {pkg_name}。"),
-                    format!("升级命令：{upgrade_cmd}"),
-                    format!("官方详情：{ref_url}")
+                    format!("该漏洞已列入美国 CISA KEV 在野利用清单，黑客正在全网扫描利用，请尽快升级软件包 {}。", rec.pkg_name),
+                    if !rec.patch_blocker.is_empty() {
+                        format!("升级提醒：{}", rec.patch_blocker)
+                    } else {
+                        format!("升级命令：{upgrade_cmd}")
+                    },
+                    format!("官方详情：{}", rec.ref_url)
                 ]))
                 .unwrap_or_else(|_| "[]".to_string());
                 let _ = tx.execute(
@@ -702,6 +890,24 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
                 );
             }
         }
+
+        // Auto-close any previously open CVE-KEV-001 findings on this node that have now been patched!
+        let stale_kev_ids: Vec<String> = tx
+            .prepare("SELECT id FROM findings WHERE node_id = ?1 AND rule_id = 'CVE-KEV-001'")
+            .and_then(|mut s| {
+                let iter = s.query_map(params![node.node_id], |r| r.get::<_, String>(0))?;
+                Ok(iter.flatten().collect())
+            })
+            .unwrap_or_default();
+        for fid in stale_kev_ids {
+            if !open_kev_finding_ids.contains(&fid) {
+                let _ = tx.execute(
+                    "INSERT INTO event_reviews (id, target_type, target_id, state, note, reviewer, created_at)
+                     VALUES (?1, 'finding', ?2, 'closed', '软件包已升级，CISA KEV 漏洞已自动复归关闭', 'cve-auto-scanner', ?3)",
+                    params![Uuid::new_v4().to_string(), fid, now],
+                );
+            }
+        }
         tx.commit().map_err(|e| e.to_string())?;
     }
 
@@ -712,6 +918,7 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
     info!(
         scanned_nodes = nodes.len(),
         total_open_vulns = total_vulns_found,
+        fixable_open_vulns = total_fixable_found,
         kev_open_vulns = total_kev_found,
         "fleet OSV + CISA KEV vulnerability scan completed"
     );
@@ -719,6 +926,7 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
         "ok": true,
         "scanned_nodes": nodes.len(),
         "total_open_vulns": total_vulns_found,
+        "fixable_open_vulns": total_fixable_found,
         "kev_open_vulns": total_kev_found,
         "scanned_at": now,
     }))
@@ -759,17 +967,24 @@ pub(super) async fn cve_summary(
         let kev_catalog_version = read_setting(&conn, SETTING_CVE_KEV_CATALOG_VERSION);
         let last_scan_at = read_setting(&conn, SETTING_CVE_LAST_SCAN_AT);
         let last_error = read_setting(&conn, SETTING_CVE_LAST_ERROR);
+        let last_auto_patch_at = read_setting(&conn, SETTING_CVE_LAST_AUTO_PATCH_AT);
+        let last_auto_patch_summary = read_setting(&conn, SETTING_CVE_LAST_AUTO_PATCH_SUMMARY);
+        let autonomy_mode = read_setting(&conn, "ai_bot_autonomy_mode");
+        let auto_patch_l1_enabled = autonomy_mode.is_empty() || autonomy_mode == "autonomous_l1";
 
         let mut open_total = 0i64;
         let mut open_kev = 0i64;
+        let mut open_fixable = 0i64;
+        let mut open_unfixable = 0i64;
         let mut open_critical = 0i64;
         let mut open_high = 0i64;
         let mut open_medium = 0i64;
         let mut open_low = 0i64;
         let mut affected_nodes = BTreeSet::new();
+        let mut cve_by_node_pkg: BTreeMap<(String, String), (usize, bool)> = BTreeMap::new();
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT v.node_id, v.severity, v.is_kev
+            "SELECT v.node_id, v.package_name, v.severity, v.is_kev, COALESCE(v.fixable_now, 0)
              FROM node_vulnerabilities v
              LEFT JOIN node_meta m ON m.node_id = v.node_id
              WHERE v.status = 'open'
@@ -779,19 +994,31 @@ pub(super) async fn cve_summary(
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, i64>(4)? != 0,
                 ))
             }) {
-                for (nid, sev, is_kev) in rows.flatten() {
+                for (nid, pkg, sev, is_kev, fixable_now) in rows.flatten() {
                     if let Some(ref list) = allowed {
                         if !list.iter().any(|x| x == &nid) {
                             continue;
                         }
                     }
                     open_total += 1;
-                    affected_nodes.insert(nid);
+                    affected_nodes.insert(nid.clone());
                     if is_kev {
                         open_kev += 1;
+                    }
+                    if fixable_now {
+                        open_fixable += 1;
+                    } else {
+                        open_unfixable += 1;
+                    }
+                    let entry = cve_by_node_pkg.entry((nid, pkg)).or_insert((0, false));
+                    entry.0 += 1;
+                    if is_kev {
+                        entry.1 = true;
                     }
                     match sev.as_str() {
                         "critical" => open_critical += 1,
@@ -802,6 +1029,54 @@ pub(super) async fn cve_summary(
                 }
             }
         }
+
+        // Collect real upgradable packages across all active nodes so admins see actionable OS updates too
+        let node_snaps = load_active_nodes_packages(&conn, None);
+        let mut upgradable_packages: Vec<Value> = Vec::new();
+        let mut fixable_l1_pkg_count = 0usize;
+        let mut fixable_l2_pkg_count = 0usize;
+        for snap in &node_snaps {
+            if let Some(ref list) = allowed {
+                if !list.iter().any(|x| x == &snap.node_id) {
+                    continue;
+                }
+            }
+            for pkg in &snap.packages {
+                if pkg.candidate_version.is_empty() || pkg.candidate_version == pkg.version {
+                    continue;
+                }
+                let tier = if is_high_impact_os_package(&pkg.name) {
+                    fixable_l2_pkg_count += 1;
+                    "L2"
+                } else {
+                    fixable_l1_pkg_count += 1;
+                    "L1"
+                };
+                let (cve_cnt, has_kev) = cve_by_node_pkg
+                    .get(&(snap.node_id.clone(), pkg.name.clone()))
+                    .copied()
+                    .unwrap_or((0, false));
+                upgradable_packages.push(json!({
+                    "node_id": snap.node_id,
+                    "node_name": snap.node_name,
+                    "ecosystem": snap.ecosystem,
+                    "package_name": pkg.name,
+                    "installed_version": pkg.version,
+                    "candidate_version": pkg.candidate_version,
+                    "impact_tier": tier,
+                    "cve_count": cve_cnt,
+                    "has_kev": has_kev,
+                    "remote_control_enabled": snap.remote_control_enabled,
+                }));
+            }
+        }
+        upgradable_packages.sort_by(|a, b| {
+            let ak = a["has_kev"].as_bool().unwrap_or(false);
+            let bk = b["has_kev"].as_bool().unwrap_or(false);
+            let ac = a["cve_count"].as_u64().unwrap_or(0);
+            let bc = b["cve_count"].as_u64().unwrap_or(0);
+            bk.cmp(&ak).then_with(|| bc.cmp(&ac))
+        });
 
         let nodes_with_pkg_inventory: i64 = conn
             .query_row(
@@ -819,9 +1094,17 @@ pub(super) async fn cve_summary(
             "kev_last_sync_at": if kev_last_sync_at.is_empty() { Value::Null } else { json!(kev_last_sync_at) },
             "last_scan_at": if last_scan_at.is_empty() { Value::Null } else { json!(last_scan_at) },
             "last_error": last_error,
+            "last_auto_patch_at": if last_auto_patch_at.is_empty() { Value::Null } else { json!(last_auto_patch_at) },
+            "last_auto_patch_summary": last_auto_patch_summary,
+            "auto_patch_l1_enabled": auto_patch_l1_enabled,
             "nodes_with_inventory": nodes_with_pkg_inventory,
             "open_total": open_total,
             "open_kev": open_kev,
+            "open_fixable": open_fixable,
+            "open_unfixable": open_unfixable,
+            "fixable_l1_packages": fixable_l1_pkg_count,
+            "fixable_l2_packages": fixable_l2_pkg_count,
+            "upgradable_packages": upgradable_packages,
             "open_critical": open_critical,
             "open_high": open_high,
             "open_medium": open_medium,
@@ -857,6 +1140,7 @@ pub(super) async fn cve_list(
         .trim()
         .to_ascii_lowercase();
     let kev_only = query.kev_only.unwrap_or(false);
+    let fixable_only = query.fixable_only.unwrap_or(false);
     let q_lower = query
         .q
         .as_deref()
@@ -876,12 +1160,16 @@ pub(super) async fn cve_list(
                 "SELECT v.id, v.node_id, COALESCE(NULLIF(m.display_name, ''), n.node_name, v.node_id),
                         v.cve_id, v.osv_id, v.ecosystem, v.package_name, v.installed_version,
                         v.fixed_version, v.severity, v.is_kev, v.summary, v.reference_url,
-                        v.status, v.first_seen_at, v.last_seen_at
+                        v.status, v.first_seen_at, v.last_seen_at,
+                        COALESCE(v.candidate_version, ''), COALESCE(v.fixable_now, 0),
+                        COALESCE(v.impact_tier, 'L1'), COALESCE(v.patch_blocker, ''),
+                        COALESCE(m.remote_control_enabled, 0)
                  FROM node_vulnerabilities v
                  LEFT JOIN nodes n ON n.node_id = v.node_id
                  LEFT JOIN node_meta m ON m.node_id = v.node_id
                  WHERE COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
                  ORDER BY v.is_kev DESC,
+                          COALESCE(v.fixable_now, 0) DESC,
                           CASE v.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC,
                           v.last_seen_at DESC
                  LIMIT 1000",
@@ -918,6 +1206,11 @@ pub(super) async fn cve_list(
                     "status": r.get::<_, String>(13)?,
                     "first_seen_at": r.get::<_, String>(14)?,
                     "last_seen_at": r.get::<_, String>(15)?,
+                    "candidate_version": r.get::<_, String>(16)?,
+                    "fixable_now": r.get::<_, i64>(17)? != 0,
+                    "impact_tier": r.get::<_, String>(18)?,
+                    "patch_blocker": r.get::<_, String>(19)?,
+                    "remote_control_enabled": r.get::<_, i64>(20)? != 0,
                     "upgrade_command": upgrade_cmd,
                 }))
             })
@@ -937,6 +1230,12 @@ pub(super) async fn cve_list(
                 continue;
             }
             if kev_only && row["is_kev"].as_bool() != Some(true) {
+                continue;
+            }
+            if fixable_only
+                && row["fixable_now"].as_bool() != Some(true)
+                && row["is_kev"].as_bool() != Some(true)
+            {
                 continue;
             }
             if !sev_filter.is_empty()
@@ -1019,6 +1318,14 @@ pub(super) async fn cve_sync_trigger(
         }
     };
 
+    let auto_patch_res = auto_patch_fixable_l1_vulnerabilities(
+        &state,
+        &format!("cve-sync:{}", actor.username),
+        actor.allowed_node_list().as_deref(),
+        false,
+    )
+    .await;
+
     let client_ip =
         effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
     let _ = state
@@ -1030,7 +1337,7 @@ pub(super) async fn cve_sync_trigger(
             target_type: "cve_engine",
             target_id: "cisa_kev_osv",
             result: "success",
-            detail: json!({ "kev": kev_res, "scan": scan_res }),
+            detail: json!({ "kev": kev_res, "scan": scan_res, "auto_patch": auto_patch_res }),
             source_ip: &client_ip,
             request_id: &request_id,
         })
@@ -1042,8 +1349,379 @@ pub(super) async fn cve_sync_trigger(
             "ok": true,
             "kev": kev_res,
             "scan": scan_res,
+            "auto_patch": auto_patch_res,
         }),
     ))
+}
+
+/// Autonomous Security Butler CVE Auto-Patcher:
+/// 1. For online remote-control-enabled nodes, automatically upgrades L1 safe userland packages
+///    that have verified upgradable candidates (zero kernel/SSH/Docker/DB/runtime disruption).
+/// 2. For L2 high-impact upgradable packages (e.g., docker-ce, containerd.io, tailscale, nodejs, nginx),
+///    creates deduplicated one-click approval proposals in `ai_bot_proposals`.
+pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
+    state: &AppState,
+    actor_name: &str,
+    allowed_nodes: Option<&[String]>,
+    force_run: bool,
+) -> Value {
+    let (autonomy_enabled, node_snaps, cve_pkgs_by_node) = {
+        let Ok(conn) = state.repo.connection.lock() else {
+            return json!({ "ok": false, "error": "db_lock" });
+        };
+        let mode = read_setting(&conn, "ai_bot_autonomy_mode");
+        let enabled = force_run || mode.is_empty() || mode == "autonomous_l1";
+        let snaps = load_active_nodes_packages(&conn, None);
+        let mut cve_pkgs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT node_id, package_name FROM node_vulnerabilities WHERE status = 'open'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (nid, pkg) in rows.flatten() {
+                    cve_pkgs.entry(nid).or_default().insert(pkg);
+                }
+            }
+        }
+        (enabled, snaps, cve_pkgs)
+    };
+
+    if !autonomy_enabled {
+        return json!({
+            "ok": true,
+            "skipped": true,
+            "reason": "当前处于人工确认模式，未自动执行 L1 软件包升级",
+            "patched_nodes": 0,
+            "patched_packages": 0,
+            "l2_proposals_created": 0,
+        });
+    }
+
+    let mut patched_nodes = 0usize;
+    let mut patched_packages = 0usize;
+    let mut l2_proposals_created = 0usize;
+    let mut node_results: Vec<Value> = Vec::new();
+    let mut nodes_to_rescan: Vec<String> = Vec::new();
+
+    for snap in &node_snaps {
+        if let Some(allowed) = allowed_nodes {
+            if !allowed.iter().any(|x| x == &snap.node_id) {
+                continue;
+            }
+        }
+        if !snap.remote_control_enabled {
+            continue;
+        }
+        let open_cve_set = cve_pkgs_by_node.get(&snap.node_id);
+        let mut l1_pkgs: Vec<String> = Vec::new();
+        let mut l2_pkgs: Vec<(String, String, String, bool)> = Vec::new();
+        for pkg in &snap.packages {
+            if pkg.candidate_version.is_empty() || pkg.candidate_version == pkg.version {
+                continue;
+            }
+            let has_cve = open_cve_set.is_some_and(|s| s.contains(&pkg.name));
+            if is_high_impact_os_package(&pkg.name) {
+                l2_pkgs.push((
+                    pkg.name.clone(),
+                    pkg.version.clone(),
+                    pkg.candidate_version.clone(),
+                    has_cve,
+                ));
+            } else if l1_pkgs.len() < 10 {
+                // Safe userland tool / library with a real candidate update -> L1 autonomous patch!
+                l1_pkgs.push(pkg.name.clone());
+            }
+        }
+
+        if !l1_pkgs.is_empty() {
+            let args = json!({
+                "action": "upgrade_os_packages",
+                "packages": l1_pkgs,
+            });
+            let res = dispatch_autonomous_l1_command(
+                state,
+                &snap.node_id,
+                "remediate_risk",
+                args.clone(),
+                actor_name,
+                allowed_nodes,
+                75,
+            )
+            .await;
+            let ok = res["ok"].as_bool() == Some(true);
+            let st = res["state"].as_str().unwrap_or("queued");
+            let detail = res["detail"].as_str().unwrap_or("");
+            if ok {
+                patched_nodes += 1;
+                patched_packages += l1_pkgs.len();
+                if st == "succeeded" {
+                    nodes_to_rescan.push(snap.node_id.clone());
+                }
+                if let Ok(conn) = state.repo.connection.lock() {
+                    let now = Utc::now().to_rfc3339();
+                    let prop_st = if st == "succeeded" { "succeeded" } else { "executing" };
+                    let _ = conn.execute(
+                        "INSERT INTO ai_bot_proposals
+                         (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
+                          impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
+                          status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+                         VALUES (?1, 'butler-patrol-global', '', 'auto_l1', ?2, ?3, ?4, ?5,
+                                 'L1 纯用户态软件包安全更新（--only-upgrade 保留原配置，不重启内核/SSH/容器），已由 AI 管家自主修补',
+                                 '如遇业务兼容问题可通过包管理器降级恢复', 'L1', 'node_command', 'remediate_risk', ?6,
+                                 ?7, ?8, ?9, 'ai-butler-auto', ?10, ?10, ?10)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            snap.node_id,
+                            snap.node_name,
+                            format!("[AI 自主修补漏洞] {} · 升级 {} 个安全软件包", snap.node_name, l1_pkgs.len()),
+                            format!("AI 安全管家检测到可安全升级的用户态软件包（{}），已自动执行 --only-upgrade 安全更新。", l1_pkgs.join(", ")),
+                            args.to_string(),
+                            prop_st,
+                            res["command_id"].as_str().unwrap_or(""),
+                            detail.chars().take(260).collect::<String>(),
+                            now,
+                        ],
+                    );
+                }
+            }
+            node_results.push(json!({
+                "node_id": snap.node_id,
+                "node_name": snap.node_name,
+                "packages": l1_pkgs,
+                "ok": ok,
+                "state": st,
+                "detail": detail,
+            }));
+        }
+
+        // For L2 high-impact upgradable packages (Docker/containerd/Tailscale/Nginx/Node/SSH/Kernel),
+        // create ONE deduplicated approval proposal per node so the user approves with 1 click!
+        if !l2_pkgs.is_empty() {
+            let pkg_names: Vec<String> = l2_pkgs.iter().take(10).map(|p| p.0.clone()).collect();
+            let ver_summary: Vec<String> = l2_pkgs
+                .iter()
+                .take(10)
+                .map(|(n, old_v, new_v, _)| format!("{n} ({old_v} → {new_v})"))
+                .collect();
+            let args_str = json!({
+                "action": "upgrade_os_packages",
+                "packages": pkg_names,
+            })
+            .to_string();
+            if let Ok(conn) = state.repo.connection.lock() {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM ai_bot_proposals
+                         WHERE node_id = ?1 AND command_type = 'remediate_risk' AND args_json = ?2 AND status = 'pending'",
+                        params![snap.node_id, args_str],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if exists == 0 {
+                    let now = Utc::now().to_rfc3339();
+                    let _ = conn.execute(
+                        "INSERT INTO ai_bot_proposals
+                         (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
+                          impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
+                          status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+                         VALUES (?1, 'butler-patrol-global', '', 'cve_patrol', ?2, ?3, ?4, ?5,
+                                 '涉及容器/网络/运行时等核心组件，升级可能触发对应服务短暂重启，为防影响在线业务需您点一下确认后执行',
+                                 '仅执行 --only-upgrade 并保留原配置文件（--force-confold），不删除任何现有数据', 'L2', 'node_command', 'remediate_risk', ?6,
+                                 'pending', '', '', '', '', ?7, ?7)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            snap.node_id,
+                            snap.node_name,
+                            format!("升级 {} 上 {} 个核心组件安全更新（{}）", snap.node_name, pkg_names.len(), pkg_names.join(", ")),
+                            format!("检测到主机仓库存在官方新版本：{}。为避免影响正在运行的服务，请您一键确认后自动升级。", ver_summary.join("；")),
+                            args_str,
+                            now,
+                        ],
+                    );
+                    l2_proposals_created += 1;
+                }
+            }
+        }
+    }
+
+    // Re-scan nodes that finished L1 upgrades so their fixed CVEs auto-resolve immediately
+    if !nodes_to_rescan.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        for nid in &nodes_to_rescan {
+            let _ = scan_fleet_vulnerabilities_osv(state, Some(nid)).await;
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let summary_text = if patched_packages > 0 {
+        format!(
+            "已自主安全升级 {patched_nodes} 台主机共 {patched_packages} 个 L1 软件包{}",
+            if l2_proposals_created > 0 {
+                format!("；另有 {l2_proposals_created} 组核心组件更新待您一键确认")
+            } else {
+                String::new()
+            }
+        )
+    } else if l2_proposals_created > 0 {
+        format!("当前无可自动升级的 L1 漏洞包；已为 {l2_proposals_created} 组核心组件更新生成一键确认提案")
+    } else {
+        "全网各主机可自动修补的 L1 用户态软件包均已是最新状态".to_string()
+    };
+    if let Ok(conn) = state.repo.connection.lock() {
+        write_setting(&conn, SETTING_CVE_LAST_AUTO_PATCH_AT, &now);
+        write_setting(&conn, SETTING_CVE_LAST_AUTO_PATCH_SUMMARY, &summary_text);
+    }
+
+    json!({
+        "ok": true,
+        "patched_nodes": patched_nodes,
+        "patched_packages": patched_packages,
+        "l2_proposals_created": l2_proposals_created,
+        "summary": summary_text,
+        "results": node_results,
+        "ran_at": now,
+    })
+}
+
+/// One-click remote OS package upgrade directly from the CVE Intelligence page.
+/// L1 safe userland packages execute immediately; L2 core service/kernel/SSH/Docker packages
+/// automatically require ZeroGate Passkey / MFA re-authentication via `issue_signed_node_command`.
+pub(super) async fn cve_patch_packages(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CvePatchPackagesRequest>,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, session) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !actor.role.can_manage_users() && !actor.can_block {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "无权发起远程软件包安全升级",
+            &request_id,
+        ));
+    }
+    if req.packages.is_empty() || req.packages.len() > 20 {
+        return Err(V2ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_packages",
+            "单次仅允许升级 1..=20 个软件包",
+            &request_id,
+        ));
+    }
+    let mut clean_pkgs = Vec::with_capacity(req.packages.len());
+    let mut seen = BTreeSet::new();
+    for raw in &req.packages {
+        let clean = validate_os_package_name(raw).map_err(|e| {
+            V2ApiError::new(StatusCode::BAD_REQUEST, "invalid_package_name", e, &request_id)
+        })?;
+        if seen.insert(clean.clone()) {
+            clean_pkgs.push(clean);
+        }
+    }
+
+    let args = json!({
+        "action": "upgrade_os_packages",
+        "packages": clean_pkgs,
+    });
+    let command = issue_signed_node_command(IssueSignedCommandInput {
+        state: &state,
+        actor: &actor,
+        session: &session,
+        remote_ip: remote_addr.ip(),
+        headers: &headers,
+        node_id: &req.node_id,
+        command_type: "remediate_risk",
+        args,
+        expires_in_seconds: Some(300),
+        idempotency_key: "",
+        audit_action: "cve_package_upgrade",
+        request_id: &request_id,
+    })
+    .await?;
+
+    let cmd_id = command["id"].as_str().unwrap_or("");
+    let (final_state, final_detail) = wait_for_signed_command_receipt(
+        &state,
+        cmd_id,
+        60,
+        "已签名下发软件包安全升级指令，节点正在后台执行并回报新版本…",
+    )
+    .await;
+
+    if final_state == "succeeded" {
+        let state_bg = state.clone();
+        let nid_bg = req.node_id.trim().to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let _ = scan_fleet_vulnerabilities_osv(&state_bg, Some(&nid_bg)).await;
+        });
+    }
+
+    let ok = matches!(
+        final_state.as_str(),
+        "succeeded" | "queued" | "delivered" | "accepted" | "running"
+    );
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "ok": ok,
+            "node_id": req.node_id,
+            "packages": clean_pkgs,
+            "command": command,
+            "state": final_state,
+            "detail": final_detail,
+        }),
+    ))
+}
+
+/// On-demand trigger for AI Butler's autonomous L1 safe package patcher across all online nodes.
+pub(super) async fn cve_auto_patch_l1_trigger(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (actor, _) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !actor.role.can_manage_users() && !actor.can_block {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "仅管理员或具备远控权限的运维员可触发 L1 自主漏洞修补",
+            &request_id,
+        ));
+    }
+
+    let res = auto_patch_fixable_l1_vulnerabilities(
+        &state,
+        &format!("manual-l1-autopatch:{}", actor.username),
+        actor.allowed_node_list().as_deref(),
+        true,
+    )
+    .await;
+
+    let client_ip =
+        effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&actor.id),
+            actor: &actor.username,
+            action: "cve_auto_patch_l1_triggered",
+            target_type: "cve_engine",
+            target_id: "l1_auto_patch",
+            result: "success",
+            detail: res.clone(),
+            source_ip: &client_ip,
+            request_id: &request_id,
+        })
+        .await;
+
+    Ok(json_with_request_id(&request_id, res))
 }
 
 /// Unified background auto-sync scheduler for:
@@ -1093,8 +1771,24 @@ pub(super) fn spawn_upstream_intel_and_cve_scheduler(state: AppState) {
             if cve_due {
                 match sync_cisa_kev_catalog(&state).await {
                     Ok(_) => {
-                        if let Err(err) = scan_fleet_vulnerabilities_osv(&state, None).await {
-                            warn!(error = %err, "background OSV fleet vulnerability scan failed");
+                        match scan_fleet_vulnerabilities_osv(&state, None).await {
+                            Ok(_) => {
+                                let patch_res = auto_patch_fixable_l1_vulnerabilities(
+                                    &state,
+                                    "cve-scheduler-auto",
+                                    None,
+                                    false,
+                                )
+                                .await;
+                                info!(
+                                    patched_packages = patch_res["patched_packages"].as_u64().unwrap_or(0),
+                                    l2_proposals = patch_res["l2_proposals_created"].as_u64().unwrap_or(0),
+                                    "background autonomous L1 CVE patch check finished"
+                                );
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "background OSV fleet vulnerability scan failed");
+                            }
                         }
                     }
                     Err(err) => {
@@ -1111,7 +1805,10 @@ pub(super) fn spawn_upstream_intel_and_cve_scheduler(state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_canonical_cve_id;
+    use super::{
+        classify_cve_fixability, extract_canonical_cve_id, extract_osv_package_detail,
+    };
+    use serde_json::json;
 
     #[test]
     fn extracts_cve_from_osv_debian_and_ubuntu_ids() {
@@ -1128,5 +1825,68 @@ mod tests {
             Some("CVE-2023-4863")
         );
         assert_eq!(extract_canonical_cve_id("GHSA-abcd-1234-efgh"), None);
+    }
+
+    #[test]
+    fn osv_package_detail_matches_exact_ecosystem_and_package_without_cross_contamination() {
+        // Real structure of DEBIAN-CVE-2026-111497 containing brotli (Debian:12/13/14) and nodejs (Debian:12 unfixed)
+        let osv_doc = json!({
+            "id": "DEBIAN-CVE-2026-111497",
+            "details": "Google Brotli buffer overflow",
+            "affected": [
+                {
+                    "package": { "name": "brotli", "ecosystem": "Debian:12" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "1.0.9-2+deb12u1" }] }],
+                    "ecosystem_specific": { "urgency": "not yet assigned" }
+                },
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:12" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }],
+                    "ecosystem_specific": { "urgency": "not yet assigned" }
+                },
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:14" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "24.22.1+dfsg-1" }] }]
+                }
+            ]
+        });
+
+        // Querying nodejs on Debian:12 MUST NOT grab brotli's 1.0.9-2+deb12u1 OR Debian:14's 24.22.1!
+        let (_, fixed_node12, _, _) =
+            extract_osv_package_detail(&osv_doc, "Debian:12", "nodejs");
+        assert_eq!(fixed_node12, "");
+
+        // Querying brotli on Debian:12 gets brotli's exact fix version
+        let (_, fixed_brotli12, _, _) =
+            extract_osv_package_detail(&osv_doc, "Debian:12", "brotli");
+        assert_eq!(fixed_brotli12, "1.0.9-2+deb12u1");
+
+        // Classify third-party nodesource package without candidate -> NOT auto-fixable, clear blocker!
+        let (fixable, tier, blocker) = classify_cve_fixability(
+            "nodejs",
+            "24.19.0-1nodesource1",
+            "",
+            "",
+            true,
+            true,
+            "",
+        );
+        assert!(!fixable);
+        assert_eq!(tier, "L2");
+        assert!(blocker.contains("第三方源"));
+
+        // Classify real upgradable L1 userland package -> fixable_now=true, L1!
+        let (fixable_curl, tier_curl, blocker_curl) = classify_cve_fixability(
+            "curl",
+            "7.88.1-10+deb12u14",
+            "7.88.1-10+deb12u15",
+            "7.88.1-10+deb12u15",
+            true,
+            false,
+            "high",
+        );
+        assert!(fixable_curl);
+        assert_eq!(tier_curl, "L1");
+        assert!(blocker_curl.is_empty());
     }
 }

@@ -98,7 +98,7 @@ fn generate_one_time_rescue_password() -> Result<(String, String), String> {
     Ok((plaintext, crypt_hash))
 }
 
-async fn wait_for_signed_command_receipt(
+pub(crate) async fn wait_for_signed_command_receipt(
     state: &AppState,
     command_id: &str,
     timeout_secs: u64,
@@ -110,7 +110,7 @@ async fn wait_for_signed_command_receipt(
         return (final_state, final_detail);
     }
     let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.clamp(3, 20));
+        tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.clamp(3, 90));
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         let row: Option<(String, String)> = state
@@ -2069,6 +2069,7 @@ const AUTONOMOUS_L1_REMEDIATE_ACTIONS: &[&str] = &[
     "harden_mysql_secure_file_priv",
     "allowlist_add_port",
     "allowlist_remove_port",
+    "upgrade_os_packages",
 ];
 
 /// Dispatch a strictly L1-safe, reversible, Ed25519-signed remediation or re-check command
@@ -2316,7 +2317,7 @@ pub(crate) async fn dispatch_autonomous_l1_command(
         .await;
 
     let deadline = std::time::Instant::now()
-        + std::time::Duration::from_secs(timeout_secs.clamp(5, 25));
+        + std::time::Duration::from_secs(timeout_secs.clamp(5, 90));
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let poll_res: Option<(String, String)> = state

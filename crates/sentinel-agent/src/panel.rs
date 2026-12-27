@@ -356,10 +356,118 @@ fn is_priority_security_package(name: &str) -> bool {
     .any(|kw| lower.starts_with(kw) || lower.contains(kw))
 }
 
+static OS_PKG_CACHE: OnceLock<std::sync::Mutex<(Option<DateTime<Utc>>, serde_json::Value)>> =
+    OnceLock::new();
+
+/// Clear the cached OS package inventory so the very next heartbeat reports newly upgraded versions.
+pub(crate) fn invalidate_os_packages_cache() {
+    if let Some(lock) = OS_PKG_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.0 = None;
+        }
+    }
+}
+
+fn parse_apt_upgradable_lines(stdout: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Listing")
+            || trimmed.starts_with("WARNING:")
+            || !trimmed.contains('/')
+        {
+            continue;
+        }
+        let mut ws = trimmed.split_whitespace();
+        let Some(pkg_part) = ws.next() else {
+            continue;
+        };
+        let Some(candidate) = ws.next() else {
+            continue;
+        };
+        let Some(pkg_name) = pkg_part.split('/').next().map(str::trim) else {
+            continue;
+        };
+        if !pkg_name.is_empty()
+            && !candidate.is_empty()
+            && sentinel_core::control_plane::validate_os_package_name(pkg_name).is_ok()
+        {
+            map.insert(pkg_name.to_string(), candidate.to_string());
+        }
+    }
+    map
+}
+
+fn collect_upgradable_packages(ecosystem: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    if ecosystem.starts_with("Debian:") || ecosystem.starts_with("Ubuntu:") {
+        // Refresh apt package index at most once every 6h (only touches /var/lib/apt/lists, writable under ProtectSystem=yes)
+        let lists_stale = std::fs::metadata("/var/lib/apt/lists")
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|e| e.as_secs() >= 6 * 3600)
+            .unwrap_or(true);
+        if lists_stale {
+            let _ = crate::utils::command::command_output(
+                "apt-get",
+                &["-qq", "update"],
+                std::time::Duration::from_secs(25),
+            );
+        }
+        if let Some(out) = crate::utils::command::command_output(
+            "apt",
+            &["list", "--upgradable"],
+            std::time::Duration::from_secs(15),
+        ) {
+            if out.status_success {
+                map = parse_apt_upgradable_lines(&out.stdout);
+            }
+        }
+    } else if ecosystem.starts_with("Alpine:") {
+        if let Some(out) = crate::utils::command::command_output(
+            "apk",
+            &["version", "-l", "<"],
+            std::time::Duration::from_secs(15),
+        ) {
+            if out.status_success {
+                for line in out.stdout.lines().skip(1) {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 3 {
+                        if let Some((name, _)) = parts[0].rsplit_once('-') {
+                            let clean = name.rsplit_once('-').map(|(n, _)| n).unwrap_or(name);
+                            if sentinel_core::control_plane::validate_os_package_name(clean).is_ok()
+                            {
+                                map.insert(clean.to_string(), parts[2].to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ecosystem.starts_with("AlmaLinux:") || ecosystem.starts_with("Rocky Linux:") {
+        if let Some(out) = crate::utils::command::command_output(
+            "dnf",
+            &["check-update", "-q"],
+            std::time::Duration::from_secs(25),
+        ) {
+            for line in out.stdout.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && parts[0].contains('.') {
+                    let pkg = parts[0].split('.').next().unwrap_or("");
+                    if sentinel_core::control_plane::validate_os_package_name(pkg).is_ok() {
+                        map.insert(pkg.to_string(), parts[1].to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
 fn collect_os_packages_snapshot_cached() -> serde_json::Value {
-    static PKG_CACHE: OnceLock<std::sync::Mutex<(Option<DateTime<Utc>>, serde_json::Value)>> =
-        OnceLock::new();
-    let lock = PKG_CACHE.get_or_init(|| std::sync::Mutex::new((None, serde_json::json!({}))));
+    let lock = OS_PKG_CACHE.get_or_init(|| std::sync::Mutex::new((None, serde_json::json!({}))));
     if let Ok(guard) = lock.lock() {
         if let Some(ts) = guard.0 {
             if Utc::now().signed_duration_since(ts).num_seconds() < 6 * 3600 {
@@ -369,6 +477,7 @@ fn collect_os_packages_snapshot_cached() -> serde_json::Value {
     }
 
     let ecosystem = detect_osv_ecosystem();
+    let upgradable = collect_upgradable_packages(&ecosystem);
     let mut priority_pkgs: Vec<(String, String)> = Vec::new();
     let mut other_pkgs: Vec<(String, String)> = Vec::new();
 
@@ -389,7 +498,7 @@ fn collect_os_packages_snapshot_cached() -> serde_json::Value {
                     {
                         continue;
                     }
-                    if is_priority_security_package(name) {
+                    if upgradable.contains_key(name) || is_priority_security_package(name) {
                         priority_pkgs.push((name.to_string(), ver.to_string()));
                     } else if other_pkgs.len() < 300 {
                         other_pkgs.push((name.to_string(), ver.to_string()));
@@ -412,7 +521,7 @@ fn collect_os_packages_snapshot_cached() -> serde_json::Value {
                     if name.is_empty() || ver.is_empty() {
                         continue;
                     }
-                    if is_priority_security_package(name) {
+                    if upgradable.contains_key(name) || is_priority_security_package(name) {
                         priority_pkgs.push((name.to_string(), ver.to_string()));
                     } else if other_pkgs.len() < 300 {
                         other_pkgs.push((name.to_string(), ver.to_string()));
@@ -424,20 +533,28 @@ fn collect_os_packages_snapshot_cached() -> serde_json::Value {
 
     let mut combined = priority_pkgs;
     for item in other_pkgs {
-        if combined.len() >= 320 {
+        if combined.len() >= 340 {
             break;
         }
         combined.push(item);
     }
     let pkg_json: Vec<serde_json::Value> = combined
         .into_iter()
-        .take(320)
-        .map(|(n, v)| serde_json::json!({ "name": n, "version": v }))
+        .take(340)
+        .map(|(n, v)| {
+            if let Some(cand) = upgradable.get(&n) {
+                serde_json::json!({ "name": n, "version": v, "candidate_version": cand })
+            } else {
+                serde_json::json!({ "name": n, "version": v })
+            }
+        })
         .collect();
 
     let snapshot = serde_json::json!({
         "ecosystem": ecosystem,
         "count": pkg_json.len(),
+        "upgradable_count": upgradable.len(),
+        "upgradable": upgradable,
         "collected_at": Utc::now().to_rfc3339(),
         "packages": pkg_json,
     });

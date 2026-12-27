@@ -18,16 +18,20 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Trash2,
   Waypoints,
+  Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { AiButlerProposalCard, AiButlerWorkspace, RichMarkdown } from "@/components/AiButlerBot";
 import { copyTextToClipboard, SeverityBadge, text } from "@/components/ConsoleCommon";
 import { SecurityBrainView } from "@/components/SecurityBrainView";
 import {
+  PanelApiError,
   createIntelFeedV2,
   deleteIntelFeedV2,
   fetchAiProvidersV2,
@@ -40,11 +44,16 @@ import {
   fetchMeshSummaryV2,
   fetchNodesV2,
   lookupIntelIpV2,
+  patchCvePackagesV2,
+  reauthSession,
   refreshIntelAiKbV2,
+  requestZeroGateApprovalV2,
   runMeshAiAuditV2,
   syncAllIntelFeedsV2,
   syncCveCatalogV2,
   syncIntelFeedV2,
+  triggerAutoPatchL1CveV2,
+  waitZeroGateApprovalV2,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 import type {
@@ -132,8 +141,18 @@ export function AiIntelView({
   const [cveSummary, setCveSummary] = useState<V2CveSummary | null>(null);
   const [cveItems, setCveItems] = useState<V2CveItem[]>([]);
   const [cveKevOnly, setCveKevOnly] = useState(false);
+  const [cveFixableOnly, setCveFixableOnly] = useState(true);
   const [cveQuery, setCveQuery] = useState("");
   const [copiedCmdId, setCopiedCmdId] = useState("");
+  const [pendingCvePatch, setPendingCvePatch] = useState<{
+    nodeId: string;
+    nodeName: string;
+    packages: string[];
+  } | null>(null);
+  const [cveReauthPwd, setCveReauthPwd] = useState("");
+  const [cveReauthMfa, setCveReauthMfa] = useState("");
+  const [cveReauthBusy, setCveReauthBusy] = useState(false);
+  const [cveZgChallenge, setCveZgChallenge] = useState<{ code: string; url: string } | null>(null);
 
   useEffect(() => {
     setLivePendingCount(pendingProposalsCount);
@@ -325,16 +344,17 @@ export function AiIntelView({
   }
 
   async function handleSyncCveCatalog() {
-    setBusyMsg(text(language, "正在同步 CISA KEV 在野利用库并调用 OSV.dev 扫描全网软件包漏洞...", "Syncing CISA KEV & scanning fleet packages via OSV.dev..."));
+    setBusyMsg(text(language, "正在同步 CISA KEV 在野利用库、扫描全网软件包并自动修补 L1 安全漏洞...", "Syncing CISA KEV, scanning fleet packages & auto-patching L1..."));
     setError("");
     setNotice("");
     try {
       const res = await syncCveCatalogV2();
+      const autoNote = res.auto_patch?.summary ? `；${res.auto_patch.summary}` : "";
       setNotice(
         text(
           language,
-          `漏洞情报更新完成：CISA KEV 库共 ${res.kev.kev_count} 条，已扫描 ${res.scan.scanned_nodes} 台服务器，检出 ${res.scan.total_open_vulns} 项待修 CVE（其中 ${res.scan.kev_open_vulns} 项为在野利用 KEV）。`,
-          `CISA KEV (${res.kev.kev_count}) synced; scanned ${res.scan.scanned_nodes} nodes (${res.scan.total_open_vulns} open, ${res.scan.kev_open_vulns} KEV).`,
+          `漏洞情报同步完成：CISA KEV 库 ${res.kev.kev_count} 条，扫描 ${res.scan.scanned_nodes} 台服务器，检出 ${res.scan.kev_open_vulns} 项 KEV / ${res.scan.fixable_open_vulns ?? 0} 项官方有补丁可修漏洞${autoNote}。`,
+          `CISA KEV (${res.kev.kev_count}) synced; ${res.scan.kev_open_vulns} KEV, ${res.scan.fixable_open_vulns ?? 0} fixable CVEs.`,
         ),
       );
       await loadAll();
@@ -343,6 +363,126 @@ export function AiIntelView({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyMsg("");
+    }
+  }
+
+  async function handleAutoPatchL1Cve() {
+    setBusyMsg(text(language, "AI 安全管家正在全网自动升级 L1 安全软件包并整理 L2 核心组件提案...", "AI Butler is autonomously patching safe L1 packages..."));
+    setError("");
+    setNotice("");
+    try {
+      const res = await triggerAutoPatchL1CveV2();
+      setNotice(res.summary || text(language, "L1 自主安全修补执行完成", "Autonomous L1 patch sweep completed"));
+      await loadAll();
+      onDataChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyMsg("");
+    }
+  }
+
+  async function handlePatchCvePackages(nodeId: string, nodeName: string, packages: string[]) {
+    setBusyMsg(text(language, `正在向 ${nodeName} 下发签名升级指令（${packages.join(", ")}）...`, `Patching ${packages.join(", ")} on ${nodeName}...`));
+    setError("");
+    setNotice("");
+    try {
+      const res = await patchCvePackagesV2({ node_id: nodeId, packages });
+      setPendingCvePatch(null);
+      setCveZgChallenge(null);
+      if (res.ok) {
+        setNotice(`${nodeName}：${res.detail}`);
+        setTimeout(() => void loadAll(), 3500);
+        onDataChanged?.();
+      } else {
+        setError(`${nodeName}：${res.detail}`);
+      }
+    } catch (err) {
+      if (err instanceof PanelApiError && err.code === "reauth_required") {
+        setPendingCvePatch({ nodeId, nodeName, packages });
+      } else if (err instanceof PanelApiError && err.code === "totp_required") {
+        setError(
+          text(
+            language,
+            "升级核心服务/容器/运行时（L2）软件包前需先开启 TOTP 或配置 ZeroGate 手机审批。",
+            "Enable TOTP or ZeroGate approval before upgrading L2 core service packages.",
+          ),
+        );
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setBusyMsg("");
+    }
+  }
+
+  async function submitCveReauth(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pendingCvePatch) return;
+    setCveReauthBusy(true);
+    setError("");
+    try {
+      await reauthSession({
+        current_password: cveReauthPwd,
+        mfa_code: cveReauthMfa.trim() || undefined,
+      });
+      await onRefreshUser?.();
+      setCveReauthPwd("");
+      setCveReauthMfa("");
+      const next = pendingCvePatch;
+      setPendingCvePatch(null);
+      await handlePatchCvePackages(next.nodeId, next.nodeName, next.packages);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCveReauthBusy(false);
+    }
+  }
+
+  async function submitCveZeroGateApproval() {
+    if (!pendingCvePatch) return;
+    setCveReauthBusy(true);
+    setError("");
+    setCveZgChallenge(null);
+    try {
+      const title = `安全升级 ${pendingCvePatch.nodeName} 软件包 (${pendingCvePatch.packages.join(", ")})`;
+      const ticket = await requestZeroGateApprovalV2({
+        action_title: title,
+        action_detail: `目标主机：${pendingCvePatch.nodeName}\n软件包：${pendingCvePatch.packages.join(", ")}\n方式：--only-upgrade 且保留原配置文件（--force-confold）`,
+        risk_level: "high",
+        target_resource: pendingCvePatch.nodeName,
+        ttl_seconds: 180,
+      });
+      setCveZgChallenge({
+        code: ticket.challenge_code || "",
+        url: ticket.approve_page_url || "",
+      });
+      for (let i = 0; i < 6; i++) {
+        const res = await waitZeroGateApprovalV2(ticket.ticket_id, {
+          timeout: 20,
+          action_title: title,
+        });
+        if (res.status === "approved") {
+          setCveZgChallenge(null);
+          await onRefreshUser?.();
+          const next = pendingCvePatch;
+          setPendingCvePatch(null);
+          await handlePatchCvePackages(next.nodeId, next.nodeName, next.packages);
+          return;
+        }
+        if (res.status !== "pending") {
+          setCveZgChallenge(null);
+          setError(text(language, `ZeroGate 手机审批未通过：${res.status}`, `ZeroGate approval ended: ${res.status}`));
+          return;
+        }
+      }
+      setCveZgChallenge(null);
+      setError(text(language, "ZeroGate 手机审批超时，请重试。", "ZeroGate approval timed out."));
+    } catch (err) {
+      setCveZgChallenge(null);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCveReauthBusy(false);
     }
   }
 
@@ -462,8 +602,10 @@ export function AiIntelView({
             <span>{text(language, "漏洞情报 (CVE)", "CVE & KEV")}</span>
             {(cveSummary?.open_kev ?? 0) > 0 ? (
               <span className="lg-ai-tab-pill danger">{cveSummary?.open_kev}</span>
-            ) : (cveSummary?.open_total ?? 0) > 0 ? (
-              <span className="lg-ai-tab-pill warn">{cveSummary?.open_total}</span>
+            ) : ((cveSummary?.open_fixable ?? 0) + (cveSummary?.fixable_l1_packages ?? 0) + (cveSummary?.fixable_l2_packages ?? 0)) > 0 ? (
+              <span className="lg-ai-tab-pill warn">
+                {(cveSummary?.fixable_l1_packages ?? 0) + (cveSummary?.fixable_l2_packages ?? 0) || cveSummary?.open_fixable}
+              </span>
             ) : null}
           </button>
           <button
@@ -972,19 +1114,10 @@ export function AiIntelView({
               </>
             )}
 
-            {/* TAB 3.5: Upstream CVE & CISA KEV Actively-Exploited Vulnerability Scanner */}
+            {/* TAB 3.5: Upstream CVE & CISA KEV Actively-Exploited Vulnerability Scanner + Autonomous Patching */}
             {tab === "cve" && (
               <>
                 <section className="lg-kpi-grid">
-                  <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "CISA KEV 在野利用库", "CISA KEV Catalog")}</span>
-                    <strong className="lg-kpi-value">{cveSummary?.kev_catalog_count ?? 0}</strong>
-                    <span className="lg-kpi-sub">
-                      {cveSummary?.kev_last_sync_at
-                        ? text(language, `上次同步：${formatTime(cveSummary.kev_last_sync_at, language)}`, `Synced: ${formatTime(cveSummary.kev_last_sync_at, language)}`)
-                        : text(language, "官方正在被黑客实战利用的高危清单", "Actively exploited in the wild")}
-                    </span>
-                  </div>
                   <div className="lg-kpi-card">
                     <span className="lg-kpi-label">{text(language, "本机命中 KEV 严重漏洞", "Active KEV Hits")}</span>
                     <strong
@@ -995,31 +1128,243 @@ export function AiIntelView({
                     </strong>
                     <span className="lg-kpi-sub">
                       {(cveSummary?.open_kev ?? 0) > 0
-                        ? text(language, "最高优先级！请立即升级对应软件包", "Urgent! Patch immediately")
-                        : text(language, "当前未命中在野利用高危漏洞", "No actively exploited KEV hits")}
+                        ? text(language, "最高优先级！黑客正在实战利用", "Urgent! Actively exploited in wild")
+                        : text(language, `已比对 CISA KEV 库 ${cveSummary?.kev_catalog_count ?? 0} 条`, `Checked ${cveSummary?.kev_catalog_count ?? 0} CISA KEVs`)}
                     </span>
                   </div>
                   <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "本机待修 CVE 总数", "Open Package CVEs")}</span>
-                    <strong className="lg-kpi-value">{cveSummary?.open_total ?? 0}</strong>
+                    <span className="lg-kpi-label">{text(language, "当前可立即升级修补", "Actionable Upgrades Now")}</span>
+                    <strong
+                      className="lg-kpi-value"
+                      style={{
+                        color:
+                          ((cveSummary?.fixable_l1_packages ?? 0) + (cveSummary?.fixable_l2_packages ?? 0)) > 0
+                            ? "var(--lg-warn)"
+                            : "var(--lg-ok)",
+                      }}
+                    >
+                      {(cveSummary?.fixable_l1_packages ?? 0) + (cveSummary?.fixable_l2_packages ?? 0)}
+                    </strong>
                     <span className="lg-kpi-sub">
                       {text(
                         language,
-                        `涉及 ${cveSummary?.affected_nodes_count ?? 0} 台主机 · 严重 ${cveSummary?.open_critical ?? 0} / 高危 ${cveSummary?.open_high ?? 0}`,
-                        `${cveSummary?.affected_nodes_count ?? 0} host(s) · Crit ${cveSummary?.open_critical ?? 0} / High ${cveSummary?.open_high ?? 0}`,
+                        `L1 自动安全包 ${cveSummary?.fixable_l1_packages ?? 0} 个 · L2 核心组件 ${cveSummary?.fixable_l2_packages ?? 0} 个`,
+                        `L1 auto: ${cveSummary?.fixable_l1_packages ?? 0} · L2 core: ${cveSummary?.fixable_l2_packages ?? 0}`,
                       )}
                     </span>
                   </div>
                   <div className="lg-kpi-card">
-                    <span className="lg-kpi-label">{text(language, "已纳入扫描主机", "Inventoried Nodes")}</span>
-                    <strong className="lg-kpi-value">{cveSummary?.nodes_with_inventory ?? 0}</strong>
+                    <span className="lg-kpi-label">{text(language, "AI 管家自主修补 (L1)", "Autonomous L1 Patcher")}</span>
+                    <strong
+                      className="lg-kpi-value"
+                      style={{ color: cveSummary?.auto_patch_l1_enabled ? "var(--lg-ok)" : "var(--lg-muted)", fontSize: 18 }}
+                    >
+                      {cveSummary?.auto_patch_l1_enabled
+                        ? text(language, "已开启自动修补", "Active (Auto L1)")
+                        : text(language, "仅人工确认", "Manual Only")}
+                    </strong>
                     <span className="lg-kpi-sub">
-                      {cveSummary?.last_scan_at
-                        ? text(language, `上次扫描：${formatTime(cveSummary.last_scan_at, language)}`, `Last scan: ${formatTime(cveSummary.last_scan_at, language)}`)
-                        : text(language, "每 12 小时自动比对 OSV.dev", "Auto-scans via OSV.dev every 12h")}
+                      {cveSummary?.last_auto_patch_summary
+                        ? cveSummary.last_auto_patch_summary
+                        : text(language, "L1 用户态包自动升级；L2 核心服务生成一键提案", "Auto-upgrades safe L1 userland; proposes L2 core")}
+                    </span>
+                  </div>
+                  <div className="lg-kpi-card">
+                    <span className="lg-kpi-label">{text(language, "发行版暂未出补丁（仅观察）", "Upstream Unfixed (Tracked)")}</span>
+                    <strong className="lg-kpi-value" style={{ color: "var(--lg-muted)" }}>
+                      {cveSummary?.open_unfixable ?? 0}
+                    </strong>
+                    <span className="lg-kpi-sub">
+                      {text(
+                        language,
+                        `已扫描 ${cveSummary?.nodes_with_inventory ?? 0} 台主机 · 发行版暂缓/无新包默认隐藏`,
+                        `${cveSummary?.nodes_with_inventory ?? 0} hosts · hidden by default to avoid noise`,
+                      )}
                     </span>
                   </div>
                 </section>
+
+                {/* Inline L2 ZeroGate / MFA Re-auth Approval Bar when upgrading high-impact core packages */}
+                {pendingCvePatch && (
+                  <div
+                    className="lg-card"
+                    style={{ borderColor: "var(--lg-accent, #2563eb)", boxShadow: "0 4px 18px rgba(37, 99, 235, 0.12)" }}
+                  >
+                    <div className="lg-card-head">
+                      <h3 style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <ShieldAlert size={16} />
+                        {text(
+                          language,
+                          `L2 核心组件升级确认：${pendingCvePatch.nodeName}（${pendingCvePatch.packages.join(", ")}）`,
+                          `Confirm L2 Upgrade: ${pendingCvePatch.nodeName} (${pendingCvePatch.packages.join(", ")})`,
+                        )}
+                      </h3>
+                      <button
+                        type="button"
+                        className="lg-btn sm"
+                        disabled={cveReauthBusy}
+                        onClick={() => {
+                          setPendingCvePatch(null);
+                          setCveZgChallenge(null);
+                        }}
+                      >
+                        {text(language, "取消", "Cancel")}
+                      </button>
+                    </div>
+                    <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
+                      <div style={{ fontSize: 12.5, color: "var(--lg-muted)" }}>
+                        {text(
+                          language,
+                          "该软件包属于容器/网络/运行时/系统核心组件，升级可能触发对应服务短暂重启，需经 ZeroGate 手机审批或管理员二次确认后自动执行（保留原配置）。",
+                          "Core service/runtime upgrade may briefly restart the service. Confirm via ZeroGate Passkey or MFA.",
+                        )}
+                      </div>
+                      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                        <button
+                          type="button"
+                          className="lg-btn primary"
+                          disabled={cveReauthBusy}
+                          onClick={() => void submitCveZeroGateApproval()}
+                        >
+                          <Smartphone size={14} />
+                          {cveReauthBusy && cveZgChallenge
+                            ? text(language, "等待手机 Passkey 确认…", "Waiting for Passkey…")
+                            : text(language, "ZeroGate 手机 Passkey 一键批准（推荐）", "Approve with ZeroGate Passkey")}
+                        </button>
+                      </div>
+                      {cveZgChallenge && (
+                        <div className="lg-notice warn" style={{ fontSize: 12.5, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+                          <span>
+                            {text(language, "手机核对码：", "Challenge code:")}{" "}
+                            <strong className="mono" style={{ fontSize: 15 }}>{cveZgChallenge.code}</strong>
+                          </span>
+                          {cveZgChallenge.url && (
+                            <a href={cveZgChallenge.url} target="_blank" rel="noreferrer" className="lg-btn sm primary">
+                              {text(language, "打开 ZeroGate 审批页", "Open Approval Page")}
+                            </a>
+                          )}
+                        </div>
+                      )}
+                      <form onSubmit={submitCveReauth} style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                        <input
+                          className="lg-input"
+                          type="password"
+                          required
+                          value={cveReauthPwd}
+                          onChange={(e) => setCveReauthPwd(e.target.value)}
+                          placeholder={text(language, "管理员密码", "Admin password")}
+                        />
+                        <input
+                          className="lg-input"
+                          value={cveReauthMfa}
+                          onChange={(e) => setCveReauthMfa(e.target.value)}
+                          placeholder={text(language, "6 位 TOTP 验证码", "6-digit TOTP")}
+                        />
+                        <button className="lg-btn sm" type="submit" disabled={cveReauthBusy}>
+                          {cveReauthBusy ? text(language, "验证中…", "Verifying…") : text(language, "口令确认并立即升级", "Verify & Upgrade")}
+                        </button>
+                      </form>
+                    </div>
+                  </div>
+                )}
+
+                {/* Actionable Upgradable OS Packages Card */}
+                {(() => {
+                  const rawUp = cveSummary?.upgradable_packages || [];
+                  const scopedUp = selectedNode ? rawUp.filter((u) => u.node_id === selectedNode) : rawUp;
+                  if (scopedUp.length === 0) return null;
+                  return (
+                    <div className="lg-card">
+                      <div className="lg-card-head">
+                        <div>
+                          <h3 style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <Wrench size={15} />
+                            {text(language, `当前可立即一键升级的软件包（${scopedUp.length}）`, `Upgradable Packages Ready Now (${scopedUp.length})`)}
+                          </h3>
+                          <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
+                            {text(
+                              language,
+                              "经各主机本地软件源（apt/apk/dnf）实测确有新版本：L1 用户态安全包支持 AI 自主升级；L2 核心组件点击即可一键安全升级。",
+                              "Verified against host repos: L1 userland packages auto-patch; L2 core packages upgrade with one-click confirmation.",
+                            )}
+                          </small>
+                        </div>
+                        {canOperate && (
+                          <button
+                            type="button"
+                            className="lg-btn sm primary"
+                            disabled={Boolean(busyMsg)}
+                            onClick={() => void handleAutoPatchL1Cve()}
+                          >
+                            <Zap size={13} /> {text(language, "AI 管家立即自主修补 L1", "Auto-Patch L1 Now")}
+                          </button>
+                        )}
+                      </div>
+                      <div className="lg-card-body">
+                        <div className="lg-table-wrap">
+                          <table className="lg-table">
+                            <thead>
+                              <tr>
+                                <th>{text(language, "主机", "Node")}</th>
+                                <th>{text(language, "软件包与版本变化", "Package & Update")}</th>
+                                <th>{text(language, "分级策略", "Tier")}</th>
+                                <th>{text(language, "关联漏洞", "Linked CVEs")}</th>
+                                <th>{text(language, "远程操作", "Action")}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {scopedUp.map((u) => (
+                                <tr key={`${u.node_id}:${u.package_name}`}>
+                                  <td>
+                                    <strong>{u.node_name}</strong>
+                                    <div className="mono" style={{ fontSize: 11, color: "var(--lg-muted)" }}>{u.ecosystem}</div>
+                                  </td>
+                                  <td className="mono" style={{ fontSize: 12 }}>
+                                    <div><strong>{u.package_name}</strong></div>
+                                    <div style={{ color: "var(--lg-muted)" }}>{u.installed_version} → <strong style={{ color: "var(--lg-ok)" }}>{u.candidate_version}</strong></div>
+                                  </td>
+                                  <td>
+                                    {u.impact_tier === "L1" ? (
+                                      <span className="lg-badge pass">{text(language, "L1 自动安全包", "L1 Auto-Safe")}</span>
+                                    ) : (
+                                      <span className="lg-badge warn">{text(language, "L2 核心组件（需确认）", "L2 Core Service")}</span>
+                                    )}
+                                  </td>
+                                  <td>
+                                    {u.has_kev ? (
+                                      <span className="lg-badge critical">KEV 在野利用 ({u.cve_count})</span>
+                                    ) : u.cve_count > 0 ? (
+                                      <span className="lg-badge high">{u.cve_count} 个 CVE</span>
+                                    ) : (
+                                      <span className="lg-badge unknown">{text(language, "常规安全/版本更新", "Routine Update")}</span>
+                                    )}
+                                  </td>
+                                  <td>
+                                    {canOperate && u.remote_control_enabled ? (
+                                      <button
+                                        type="button"
+                                        className={`lg-btn sm ${u.impact_tier === "L1" ? "primary" : ""}`}
+                                        disabled={Boolean(busyMsg)}
+                                        onClick={() => void handlePatchCvePackages(u.node_id, u.node_name, [u.package_name])}
+                                      >
+                                        <Zap size={12} />
+                                        {text(language, u.impact_tier === "L1" ? "一键升级修复" : "确认并升级", "Upgrade Now")}
+                                      </button>
+                                    ) : (
+                                      <span style={{ fontSize: 12, color: "var(--lg-muted)" }}>
+                                        {text(language, "需先开启远控", "Enable remote control")}
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 <div className="lg-card">
                   <div className="lg-card-head">
@@ -1028,24 +1373,34 @@ export function AiIntelView({
                       <small style={{ color: "var(--lg-muted)", display: "block", marginTop: 2 }}>
                         {text(
                           language,
-                          "自动对照美国 CISA KEV 在野利用目录与 OSV.dev 发行版安全公告，仅对 KEV 实战利用漏洞触发严重告警（零误报干扰）",
-                          "Cross-references installed OS packages against OSV.dev and CISA KEV; alerts loudly only on actively exploited KEVs",
+                          "严格按主机发行版与本地软件源核验真实可修状态：有官方补丁的 L1 包由 AI 管家自主修补，L2 核心组件支持一键审批升级，发行版暂未出补丁的噪音默认折叠。",
+                          "Verifies real fixability against each host's distro repos; auto-patches safe L1 packages and hides unfixed upstream noise by default.",
                         )}
                       </small>
                     </div>
                     {canOperate && (
-                      <button
-                        type="button"
-                        className="lg-btn sm primary"
-                        disabled={Boolean(busyMsg)}
-                        onClick={() => void handleSyncCveCatalog()}
-                      >
-                        <RefreshCw size={13} /> {text(language, "立即同步 KEV 并扫描全网", "Sync KEV & Scan Fleet")}
-                      </button>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="lg-btn sm"
+                          disabled={Boolean(busyMsg)}
+                          onClick={() => void handleAutoPatchL1Cve()}
+                        >
+                          <Zap size={13} /> {text(language, "AI 立即自主修补 L1", "Auto-Patch L1")}
+                        </button>
+                        <button
+                          type="button"
+                          className="lg-btn sm primary"
+                          disabled={Boolean(busyMsg)}
+                          onClick={() => void handleSyncCveCatalog()}
+                        >
+                          <RefreshCw size={13} /> {text(language, "同步 KEV 并扫描全网", "Sync KEV & Scan")}
+                        </button>
+                      </div>
                     )}
                   </div>
                   <div className="lg-card-body" style={{ gap: 12 }}>
-                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                    <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
                       <input
                         className="lg-input"
                         style={{ flex: 1, minWidth: 220 }}
@@ -1053,7 +1408,15 @@ export function AiIntelView({
                         onChange={(e) => setCveQuery(e.target.value)}
                         placeholder={text(language, "按 CVE 编号、软件包名或主机名搜索...", "Filter by CVE ID, package or host...")}
                       />
-                      <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12.5 }}>
+                      <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12.5, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={cveFixableOnly}
+                          onChange={(e) => setCveFixableOnly(e.target.checked)}
+                        />
+                        {text(language, "仅看可立即修复 / KEV（过滤无补丁噪音）", "Actionable / KEV only")}
+                      </label>
+                      <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12.5, cursor: "pointer" }}>
                         <input
                           type="checkbox"
                           checked={cveKevOnly}
@@ -1067,6 +1430,7 @@ export function AiIntelView({
                       const q = cveQuery.trim().toLowerCase();
                       const filtered = cveItems.filter((item) => {
                         if (cveKevOnly && !item.is_kev) return false;
+                        if (cveFixableOnly && !item.fixable_now && !item.is_kev) return false;
                         if (q) {
                           const hay = `${item.cve_id} ${item.package_name} ${item.node_name} ${item.summary}`.toLowerCase();
                           if (!hay.includes(q)) return false;
@@ -1075,18 +1439,24 @@ export function AiIntelView({
                       });
                       if (filtered.length === 0) {
                         return (
-                          <div className="lg-notice">
+                          <div className="lg-notice success">
                             {cveSummary?.nodes_with_inventory === 0
                               ? text(
                                   language,
-                                  "暂无节点上报软件包清单（请确保客户端已升级到 v0.11.0 并点击右上角「立即同步 KEV 并扫描全网」）。",
-                                  "No nodes have reported OS package inventory yet. Upgrade agents to v0.11.0 and click Sync.",
+                                  "暂无节点上报软件包清单（请等待客户端心跳并点击「同步 KEV 并扫描全网」）。",
+                                  "No nodes have reported OS package inventory yet.",
                                 )
-                              : text(
-                                  language,
-                                  "当前筛选条件下未检出待修漏洞！",
-                                  "No matching open vulnerabilities found.",
-                                )}
+                              : cveFixableOnly
+                                ? text(
+                                    language,
+                                    `太棒了！当前未检出需要手动处理的 KEV 或可修补 CVE（另有 ${cveSummary?.open_unfixable ?? 0} 条发行版暂未发布补丁的跟踪记录，取消勾选「过滤无补丁噪音」可查看）。`,
+                                    `Great! No actionable KEV or fixable CVEs right now (${cveSummary?.open_unfixable ?? 0} unfixed upstream records hidden).`,
+                                  )
+                                : text(
+                                    language,
+                                    "当前筛选条件下未检出待修漏洞！",
+                                    "No matching open vulnerabilities found.",
+                                  )}
                           </div>
                         );
                       }
@@ -1098,69 +1468,103 @@ export function AiIntelView({
                                 <th>{text(language, "主机", "Node")}</th>
                                 <th>{text(language, "CVE / 风险等级", "CVE & Severity")}</th>
                                 <th>{text(language, "受影响软件包与版本", "Package & Version")}</th>
-                                <th>{text(language, "漏洞说明", "Summary")}</th>
-                                <th>{text(language, "一键复制修复命令", "Upgrade Command")}</th>
+                                <th>{text(language, "漏洞说明与可修判断", "Summary & Fixability")}</th>
+                                <th>{text(language, "一键处置", "Remediation")}</th>
                               </tr>
                             </thead>
                             <tbody>
-                              {filtered.slice(0, 120).map((item) => (
-                                <tr key={item.id}>
-                                  <td>
-                                    <strong>{item.node_name}</strong>
-                                    <div className="mono" style={{ fontSize: 11, color: "var(--lg-muted)" }}>
-                                      {item.ecosystem}
-                                    </div>
-                                  </td>
-                                  <td>
-                                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                                      <SeverityBadge severity={item.severity} language={language} />
-                                      {item.is_kev && (
-                                        <span className="lg-badge critical">KEV 在野利用</span>
+                              {filtered.slice(0, 120).map((item) => {
+                                const targetVer = item.candidate_version || item.fixed_version;
+                                const canOneClick = Boolean(
+                                  canOperate && item.fixable_now && item.remote_control_enabled,
+                                );
+                                return (
+                                  <tr key={item.id}>
+                                    <td>
+                                      <strong>{item.node_name}</strong>
+                                      <div className="mono" style={{ fontSize: 11, color: "var(--lg-muted)" }}>
+                                        {item.ecosystem}
+                                      </div>
+                                    </td>
+                                    <td>
+                                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                        <SeverityBadge severity={item.severity} language={language} />
+                                        {item.is_kev && (
+                                          <span className="lg-badge critical">KEV 在野利用</span>
+                                        )}
+                                        {item.fixable_now ? (
+                                          <span className={`lg-badge ${item.impact_tier === "L1" ? "pass" : "warn"}`}>
+                                            {item.impact_tier === "L1" ? "L1 自动可修" : "L2 一键可修"}
+                                          </span>
+                                        ) : (
+                                          <span className="lg-badge unknown">{text(language, "源中暂无补丁", "No Repo Fix")}</span>
+                                        )}
+                                      </div>
+                                      <div style={{ marginTop: 4 }}>
+                                        <a
+                                          href={item.reference_url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="mono"
+                                          style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 4 }}
+                                        >
+                                          {item.cve_id} <ExternalLink size={11} />
+                                        </a>
+                                      </div>
+                                    </td>
+                                    <td className="mono" style={{ fontSize: 12 }}>
+                                      <div><strong>{item.package_name}</strong></div>
+                                      <div style={{ color: "var(--lg-muted)" }}>
+                                        {item.installed_version}
+                                        {targetVer ? ` → ${targetVer}` : ""}
+                                      </div>
+                                    </td>
+                                    <td style={{ fontSize: 12.5, maxWidth: 360 }}>
+                                      <div>{item.summary}</div>
+                                      {item.patch_blocker && (
+                                        <div style={{ fontSize: 11.5, color: "var(--lg-warn)", marginTop: 4 }}>
+                                          ⚠️ {item.patch_blocker}
+                                        </div>
                                       )}
-                                    </div>
-                                    <div style={{ marginTop: 4 }}>
-                                      <a
-                                        href={item.reference_url}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="mono"
-                                        style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 4 }}
-                                      >
-                                        {item.cve_id} <ExternalLink size={11} />
-                                      </a>
-                                    </div>
-                                  </td>
-                                  <td className="mono" style={{ fontSize: 12 }}>
-                                    <div><strong>{item.package_name}</strong></div>
-                                    <div style={{ color: "var(--lg-muted)" }}>
-                                      {item.installed_version}
-                                      {item.fixed_version ? ` → ${item.fixed_version}` : ""}
-                                    </div>
-                                  </td>
-                                  <td style={{ fontSize: 12.5, maxWidth: 340 }}>
-                                    {item.summary}
-                                  </td>
-                                  <td>
-                                    <button
-                                      type="button"
-                                      className="lg-btn sm"
-                                      onClick={() => {
-                                        void copyTextToClipboard(item.upgrade_command).then((ok) => {
-                                          if (ok) {
-                                            setCopiedCmdId(item.id);
-                                            setTimeout(() => setCopiedCmdId(""), 2000);
-                                          }
-                                        });
-                                      }}
-                                    >
-                                      {copiedCmdId === item.id ? <Check size={12} /> : <Copy size={12} />}
-                                      {copiedCmdId === item.id
-                                        ? text(language, "已复制", "Copied")
-                                        : text(language, "复制升级命令", "Copy Upgrade")}
-                                    </button>
-                                  </td>
-                                </tr>
-                              ))}
+                                    </td>
+                                    <td>
+                                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                        {canOneClick && (
+                                          <button
+                                            type="button"
+                                            className="lg-btn sm primary"
+                                            disabled={Boolean(busyMsg)}
+                                            onClick={() =>
+                                              void handlePatchCvePackages(item.node_id, item.node_name, [item.package_name])
+                                            }
+                                          >
+                                            <Zap size={12} />
+                                            {text(language, "一键升级修复", "Upgrade Now")}
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className="lg-btn sm"
+                                          title={item.upgrade_command}
+                                          onClick={() => {
+                                            void copyTextToClipboard(item.upgrade_command).then((ok) => {
+                                              if (ok) {
+                                                setCopiedCmdId(item.id);
+                                                setTimeout(() => setCopiedCmdId(""), 2000);
+                                              }
+                                            });
+                                          }}
+                                        >
+                                          {copiedCmdId === item.id ? <Check size={12} /> : <Copy size={12} />}
+                                          {copiedCmdId === item.id
+                                            ? text(language, "已复制", "Copied")
+                                            : text(language, "复制命令", "Copy")}
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
                             </tbody>
                           </table>
                         </div>

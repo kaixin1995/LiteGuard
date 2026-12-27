@@ -48,7 +48,101 @@ pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
     "rescue_temp_ssh_password",
     "rescue_revoke_temp_password",
     "disable_cloud_init_authkeys_overwrite",
+    "upgrade_os_packages",
 ];
+
+/// Strictly validate an OS package name (Debian/Ubuntu/Alpine/RPM safe subset).
+/// Rejects shell metacharacters, leading dashes (CLI flags), path separators, spaces, and `..`.
+pub fn validate_os_package_name(raw: &str) -> Result<String, String> {
+    let p = raw.trim();
+    if p.is_empty() || p.len() > 64 {
+        return Err("软件包名长度需在 1..=64 字符之间".to_string());
+    }
+    let bytes = p.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(format!("非法软件包名 '{p}'（必须以小写字母或数字开头）"));
+    }
+    if p.contains("..") {
+        return Err(format!("非法软件包名 '{p}'"));
+    }
+    if !bytes.iter().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'.' | b'+' | b'-' | b'_')
+    }) {
+        return Err(format!("软件包名 '{p}' 包含非法字符"));
+    }
+    Ok(p.to_string())
+}
+
+/// Hard-coded anti-lockout & service-continuity boundary for OS package upgrades.
+/// Returns `true` (L2 — requires human approval) for kernel, init, libc, PAM, SSH, VPN,
+/// firewall, container runtime, database, web server, mail daemon, and app runtime packages.
+/// Returns `false` (L1 — eligible for autonomous AI Security Butler patching) for pure
+/// userland CLI tools and shared libraries (e.g. curl, openssl, libxml2, brotli, git, sqlite3).
+pub fn is_high_impact_os_package(pkg: &str) -> bool {
+    let p = pkg.trim().to_ascii_lowercase();
+    const HIGH_IMPACT_PREFIXES: &[&str] = &[
+        "linux-image",
+        "linux-headers",
+        "linux-libc",
+        "linux-base",
+        "grub",
+        "initramfs",
+        "systemd",
+        "udev",
+        "libudev",
+        "libc6",
+        "libc-bin",
+        "glibc",
+        "dbus",
+        "libpam",
+        "pam",
+        "openssh",
+        "ssh",
+        "tailscale",
+        "wireguard",
+        "nftables",
+        "iptables",
+        "ufw",
+        "firewalld",
+        "docker",
+        "containerd",
+        "runc",
+        "podman",
+        "proxmox",
+        "pve-",
+        "qemu",
+        "lxc",
+        "nginx",
+        "apache2",
+        "httpd",
+        "caddy",
+        "haproxy",
+        "traefik",
+        "mariadb",
+        "mysql",
+        "postgresql",
+        "postgres",
+        "redis",
+        "valkey",
+        "mongodb",
+        "nodejs",
+        "php",
+        "postfix",
+        "dovecot",
+        "exim",
+        "bind9",
+        "named",
+        "samba",
+        "nfs-",
+        "network-manager",
+        "netplan",
+        "isc-dhcp",
+        "cloud-init",
+    ];
+    HIGH_IMPACT_PREFIXES
+        .iter()
+        .any(|prefix| p == *prefix || p.starts_with(prefix))
+}
 
 /// Strictly validate a POSIX login username for SSH rescue (rejects spaces, path traversal, shell metachars).
 pub fn validate_posix_username(raw: &str) -> Result<String, String> {
@@ -360,6 +454,20 @@ pub fn is_high_risk_remote_command(command_type: &str, args: &Value) -> bool {
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_default();
+            if action == "upgrade_os_packages" {
+                let Some(pkgs) = args.get("packages").and_then(Value::as_array) else {
+                    return true;
+                };
+                if pkgs.is_empty() || pkgs.len() > 10 {
+                    return true;
+                }
+                return pkgs.iter().any(|v| {
+                    let Some(name) = v.as_str() else {
+                        return true;
+                    };
+                    validate_os_package_name(name).is_err() || is_high_impact_os_package(name)
+                });
+            }
             !matches!(
                 action.as_str(),
                 "allowlist_add_port"
@@ -1209,6 +1317,20 @@ pub fn validate_remote_command(
             if action == "rescue_revoke_temp_password" || action == "disable_cloud_init_authkeys_overwrite" {
                 // No extra dangerous args accepted
             }
+            if action == "upgrade_os_packages" {
+                let Some(pkgs) = args.get("packages").and_then(Value::as_array) else {
+                    return Err("upgrade_os_packages 必须提供 packages 软件包名数组".to_string());
+                };
+                if pkgs.is_empty() || pkgs.len() > 20 {
+                    return Err("upgrade_os_packages 单次仅允许升级 1..=20 个软件包".to_string());
+                }
+                for item in pkgs {
+                    let Some(name) = item.as_str() else {
+                        return Err("upgrade_os_packages packages 元素必须为字符串".to_string());
+                    };
+                    validate_os_package_name(name)?;
+                }
+            }
             Ok(())
         }
         "upgrade_agent" => validate_upgrade_agent_args(args),
@@ -1891,5 +2013,47 @@ mod tests {
         assert!(validate_posix_username("root").is_ok());
         assert!(validate_posix_username("root;id").is_err());
         assert!(validate_posix_username("../etc").is_err());
+    }
+
+    #[test]
+    fn upgrade_os_packages_validates_names_and_enforces_l1_l2_boundary() {
+        assert!(validate_os_package_name("libcurl4").is_ok());
+        assert!(validate_os_package_name("containerd.io").is_ok());
+        assert!(validate_os_package_name("g++").is_ok());
+        assert!(validate_os_package_name("-y").is_err());
+        assert!(validate_os_package_name("curl;id").is_err());
+        assert!(validate_os_package_name("../etc/passwd").is_err());
+
+        assert!(!is_high_impact_os_package("curl"));
+        assert!(!is_high_impact_os_package("libxml2"));
+        assert!(!is_high_impact_os_package("openssl"));
+        assert!(!is_high_impact_os_package("libbrotli1"));
+        assert!(is_high_impact_os_package("openssh-server"));
+        assert!(is_high_impact_os_package("docker-ce"));
+        assert!(is_high_impact_os_package("containerd.io"));
+        assert!(is_high_impact_os_package("nodejs"));
+        assert!(is_high_impact_os_package("tailscale"));
+        assert!(is_high_impact_os_package("linux-image-amd64"));
+        assert!(is_high_impact_os_package("nginx"));
+
+        let safe_args = serde_json::json!({
+            "action": "upgrade_os_packages",
+            "packages": ["curl", "libbrotli1"]
+        });
+        assert!(validate_remote_command("remediate_risk", &safe_args, &[], 3600).is_ok());
+        assert!(!is_high_risk_remote_command("remediate_risk", &safe_args));
+
+        let high_impact_args = serde_json::json!({
+            "action": "upgrade_os_packages",
+            "packages": ["curl", "docker-ce"]
+        });
+        assert!(validate_remote_command("remediate_risk", &high_impact_args, &[], 3600).is_ok());
+        assert!(is_high_risk_remote_command("remediate_risk", &high_impact_args));
+
+        let bad_args = serde_json::json!({
+            "action": "upgrade_os_packages",
+            "packages": ["curl; rm -rf /"]
+        });
+        assert!(validate_remote_command("remediate_risk", &bad_args, &[], 3600).is_err());
     }
 }

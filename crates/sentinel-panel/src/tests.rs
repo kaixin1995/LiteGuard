@@ -7495,3 +7495,173 @@ async fn at_v0121_ssh_rescue_rbac_reauth_redaction_ai_veto_and_sealed_423_e2e() 
         .unwrap();
     assert_eq!(sealed_resp.status(), StatusCode::LOCKED);
 }
+
+#[tokio::test]
+async fn at_v0130_cve_l1_autopatch_and_l2_reauth_gate_e2e() {
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let app = build_router(
+        state.clone(),
+        Path::new(crate::DEFAULT_WEB_DIR),
+        64 * 1024,
+        1024 * 1024,
+    );
+
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let (st, init_headers, init_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "admin",
+            "password": "StrongPassword!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = extract_session_cookie(&init_headers);
+    let admin_csrf = init_body["csrf_token"].as_str().unwrap().to_string();
+
+    // Enroll a node with remote_control_enabled=1 and both an L1 (curl) and L2 (docker-ce) upgradable package
+    let (_, _, enroll_tok) = send_req(
+        &app,
+        "POST",
+        "/api/v2/enrollments",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({ "label": "cve-patch-host" })),
+    )
+    .await;
+    let (_, _, enrolled) = send_req(
+        &app,
+        "POST",
+        "/api/v2/agent/enroll",
+        None,
+        None,
+        Some(json!({
+            "enrollment_token": enroll_tok["enrollment_token"].as_str().unwrap(),
+            "hostname": "cve-patch-host",
+            "display_name": "cve-patch-host",
+            "agent_version": "0.13.0"
+        })),
+    )
+    .await;
+    let nid = enrolled["node_id"].as_str().unwrap().to_string();
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        let caps = json!({
+            "os_packages": {
+                "ecosystem": "Debian:12",
+                "upgradable": {
+                    "curl": "7.88.1-10+deb12u16",
+                    "docker-ce": "5:29.10.2-1~debian.12~bookworm"
+                },
+                "packages": [
+                    { "name": "curl", "version": "7.88.1-10+deb12u15", "candidate_version": "7.88.1-10+deb12u16" },
+                    { "name": "docker-ce", "version": "5:29.10.1-1~debian.12~bookworm", "candidate_version": "5:29.10.2-1~debian.12~bookworm" }
+                ]
+            }
+        });
+        let now_s = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE node_meta SET remote_control_enabled = 1, capabilities_json = ?1 WHERE node_id = ?2",
+            rusqlite::params![caps.to_string(), nid],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE nodes SET last_seen_at = ?1 WHERE node_id = ?2",
+            rusqlite::params![now_s, nid],
+        )
+        .unwrap();
+    }
+
+    // 1. Verify /api/v2/cve/summary reports 1 L1 and 1 L2 upgradable package
+    let (st, _, sum) =
+        send_req(&app, "GET", "/api/v2/cve/summary", Some(&admin_cookie), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sum["fixable_l1_packages"], json!(1));
+    assert_eq!(sum["fixable_l2_packages"], json!(1));
+    assert_eq!(sum["upgradable_packages"].as_array().unwrap().len(), 2);
+
+    // 2. One-click L2 package upgrade (`docker-ce`) MUST be gated by totp_required / reauth_required
+    let (st, _, l2_err) = send_req(
+        &app,
+        "POST",
+        "/api/v2/cve/patch",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({ "node_id": nid, "packages": ["docker-ce"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(l2_err["code"], json!("totp_required"));
+
+    // 3. Autonomous L1 patcher upgrades ONLY `curl` (L1) and generates an L2 Proposal for `docker-ce`!
+    // Spawn quick mock agent ack so wait loop finishes immediately
+    let state_ack = state.clone();
+    let nid_ack = nid.clone();
+    tokio::spawn(async move {
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let cmd_id_opt: Option<String> = state_ack
+                .repo
+                .connection
+                .lock()
+                .ok()
+                .and_then(|c| {
+                    c.query_row(
+                        "SELECT id FROM commands WHERE node_id = ?1 AND state = 'queued' ORDER BY created_at DESC LIMIT 1",
+                        rusqlite::params![nid_ack],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                });
+            if let Some(cid) = cmd_id_opt {
+                if let Ok(c) = state_ack.repo.connection.lock() {
+                    let now_s = Utc::now().to_rfc3339();
+                    let _ = c.execute(
+                        "UPDATE commands SET state = 'succeeded', updated_at = ?1 WHERE id = ?2",
+                        rusqlite::params![now_s, cid],
+                    );
+                    let _ = c.execute(
+                        "INSERT OR REPLACE INTO command_results (command_id, attempt, state, detail, actual_firewall_state, reported_at)
+                         VALUES (?1, 1, 'succeeded', 'mock upgraded curl', 'remediated:upgrade_os_packages:applied', ?2)",
+                        rusqlite::params![cid, now_s],
+                    );
+                }
+                break;
+            }
+        }
+    });
+
+    let (st, _, auto_res) = send_req(
+        &app,
+        "POST",
+        "/api/v2/cve/auto-patch-l1",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(auto_res["patched_packages"], json!(1));
+    assert_eq!(auto_res["l2_proposals_created"], json!(1));
+
+    // Verify L2 proposal in DB targets docker-ce and status is pending
+    let (prop_args, prop_tier, prop_status): (String, String, String) = {
+        let conn = state.repo.connection.lock().unwrap();
+        conn.query_row(
+            "SELECT args_json, risk_tier, status FROM ai_bot_proposals WHERE node_id = ?1 AND source = 'cve_patrol' LIMIT 1",
+            rusqlite::params![nid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    assert!(prop_args.contains("docker-ce"));
+    assert!(!prop_args.contains("curl"));
+    assert_eq!(prop_tier, "L2");
+    assert_eq!(prop_status, "pending");
+}

@@ -9,8 +9,8 @@ use crate::utils::fs::resolve_under_root;
 use crate::utils::ssh_config::parse_ssh_config_directives;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sentinel_core::control_plane::{
-    validate_posix_username, validate_sha512_crypt_hash, validate_ssh_public_key_line,
-    ALLOWED_REMEDIATION_ACTIONS,
+    validate_os_package_name, validate_posix_username, validate_sha512_crypt_hash,
+    validate_ssh_public_key_line, ALLOWED_REMEDIATION_ACTIONS,
 };
 use sentinel_core::{SentinelConfig, SentinelError, SentinelResult};
 use serde::{Deserialize, Serialize};
@@ -356,6 +356,7 @@ pub fn execute_remediation_action_full(
         "disable_cloud_init_authkeys_overwrite" => {
             execute_disable_cloud_init_authkeys_overwrite(sys_root)
         }
+        "upgrade_os_packages" => execute_upgrade_os_packages(sys_root, args),
         _ => Err(SentinelError::Config(format!(
             "unsupported remediation action '{action}'"
         ))),
@@ -2675,6 +2676,294 @@ pub fn reconcile_ssh_rescue_expirations(
     }
 }
 
+// ============================================================================
+// Safe Non-Interactive OS Package Security Upgrade (CVE Remediation)
+// ============================================================================
+
+fn parse_apt_cache_policy(stdout: &str) -> BTreeMap<String, (String, String)> {
+    let mut out = BTreeMap::new();
+    let mut current_pkg = String::new();
+    let mut installed = String::new();
+    let mut candidate = String::new();
+    let flush = |pkg: &mut String,
+                 inst: &mut String,
+                 cand: &mut String,
+                 map: &mut BTreeMap<String, (String, String)>| {
+        if !pkg.is_empty() {
+            map.insert(pkg.clone(), (inst.clone(), cand.clone()));
+        }
+        pkg.clear();
+        inst.clear();
+        cand.clear();
+    };
+    for line in stdout.lines() {
+        if !line.starts_with(' ') && !line.starts_with('\t') && line.ends_with(':') {
+            flush(&mut current_pkg, &mut installed, &mut candidate, &mut out);
+            current_pkg = line.trim_end_matches(':').trim().to_string();
+        } else if let Some(rest) = line.trim().strip_prefix("Installed:") {
+            installed = rest.trim().to_string();
+        } else if let Some(rest) = line.trim().strip_prefix("Candidate:") {
+            candidate = rest.trim().to_string();
+        }
+    }
+    flush(&mut current_pkg, &mut installed, &mut candidate, &mut out);
+    out
+}
+
+fn query_dpkg_versions(pkgs: &[String]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if pkgs.is_empty() {
+        return out;
+    }
+    let mut args = vec!["-W", "-f=${Package}\t${Version}\n"];
+    for p in pkgs {
+        args.push(p.as_str());
+    }
+    if let Some(res) = command_output("dpkg-query", &args, Duration::from_secs(10)) {
+        for line in res.stdout.lines() {
+            if let Some((name, ver)) = line.split_once('\t') {
+                let n = name.trim();
+                let v = ver.trim();
+                if !n.is_empty() && !v.is_empty() {
+                    out.insert(n.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn run_privileged_upgrade_command(program: &str, args: &[&str]) -> SentinelResult<String> {
+    // Agent systemd units run with ProtectSystem=yes (which mounts /usr read-only).
+    // Dispatching via `systemd-run --wait --collect` executes the strictly validated
+    // package manager command in a clean writable root mount namespace on systemd hosts.
+    let has_systemd_run = Path::new("/run/systemd/system").is_dir()
+        && command_output("which", &["systemd-run"], Duration::from_secs(3))
+            .is_some_and(|o| o.status_success);
+    if has_systemd_run {
+        let unit_name = format!(
+            "liteguard-pkg-upgrade-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let mut sr_args: Vec<String> = vec![
+            "--quiet".to_string(),
+            "--collect".to_string(),
+            "--wait".to_string(),
+            format!("--unit={unit_name}"),
+            "--property=TimeoutStartSec=240".to_string(),
+            "--".to_string(),
+            program.to_string(),
+        ];
+        sr_args.extend(args.iter().map(|s| (*s).to_string()));
+        let sr_refs: Vec<&str> = sr_args.iter().map(String::as_str).collect();
+        let res = command_output("systemd-run", &sr_refs, Duration::from_secs(250)).ok_or_else(
+            || SentinelError::Command("调用 systemd-run 执行软件包升级超时或失败".to_string()),
+        )?;
+        if !res.status_success {
+            let err_tail: String = res
+                .stdout
+                .lines()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Err(SentinelError::Command(format!(
+                "软件包升级退出异常（unit {unit_name}）{}",
+                if err_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {err_tail}")
+                }
+            )));
+        }
+        return Ok(res.stdout);
+    }
+
+    let res = command_output(program, args, Duration::from_secs(240)).ok_or_else(|| {
+        SentinelError::Command(format!("执行软件包管理器 {program} 超时或不可用"))
+    })?;
+    if !res.status_success {
+        return Err(SentinelError::Command(format!(
+            "软件包升级失败: {}",
+            res.stdout.trim().chars().take(240).collect::<String>()
+        )));
+    }
+    Ok(res.stdout)
+}
+
+fn execute_upgrade_os_packages(
+    sys_root: &Path,
+    args: &Value,
+) -> SentinelResult<RemediationOutcome> {
+    let raw_pkgs = args
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| SentinelError::Config("缺少 packages 软件包名数组".to_string()))?;
+    if raw_pkgs.is_empty() || raw_pkgs.len() > 20 {
+        return Err(SentinelError::Config(
+            "单次仅允许升级 1..=20 个软件包".to_string(),
+        ));
+    }
+    let mut pkgs: Vec<String> = Vec::with_capacity(raw_pkgs.len());
+    let mut seen = BTreeSet::new();
+    for item in raw_pkgs {
+        let raw = item
+            .as_str()
+            .ok_or_else(|| SentinelError::Config("packages 元素必须为字符串".to_string()))?;
+        let clean = validate_os_package_name(raw).map_err(SentinelError::Config)?;
+        if seen.insert(clean.clone()) {
+            pkgs.push(clean);
+        }
+    }
+
+    if sys_root != Path::new("/") {
+        return Ok(RemediationOutcome {
+            action: "upgrade_os_packages".to_string(),
+            status: "applied".to_string(),
+            detail: format!("dry-run: 已校验安全升级软件包 [{}]", pkgs.join(", ")),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        });
+    }
+
+    // Detect package manager (Debian/Ubuntu apt-get, Alpine apk, RHEL/Rocky/Alma dnf)
+    let has_apt = command_output("which", &["apt-get"], Duration::from_secs(3))
+        .is_some_and(|o| o.status_success);
+    if has_apt {
+        let _ = command_output("apt-get", &["-qq", "update"], Duration::from_secs(45));
+        let mut policy_args: Vec<&str> = vec!["policy", "--"];
+        for p in &pkgs {
+            policy_args.push(p.as_str());
+        }
+        let policy_out = command_output("apt-cache", &policy_args, Duration::from_secs(15))
+            .map(|o| o.stdout)
+            .unwrap_or_default();
+        let policy_map = parse_apt_cache_policy(&policy_out);
+
+        let mut upgradable: Vec<String> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for p in &pkgs {
+            if let Some((inst, cand)) = policy_map.get(p) {
+                if !inst.is_empty()
+                    && inst != "(none)"
+                    && !cand.is_empty()
+                    && cand != "(none)"
+                    && cand != inst
+                {
+                    upgradable.push(p.clone());
+                } else {
+                    skipped.push(format!("{p}({inst})"));
+                }
+            } else {
+                skipped.push(p.clone());
+            }
+        }
+
+        if upgradable.is_empty() {
+            crate::panel::invalidate_os_packages_cache();
+            return Ok(RemediationOutcome {
+                action: "upgrade_os_packages".to_string(),
+                status: "noop".to_string(),
+                detail: format!(
+                    "所选软件包 [{}] 在当前主机 apt 源中暂无更新候选版本（可能已是发行版最新，或属于未配置上游源的第三方包）。",
+                    skipped.join(", ")
+                ),
+                changed_files: Vec::new(),
+                backup_files: Vec::new(),
+            });
+        }
+
+        let before_vers = query_dpkg_versions(&upgradable);
+        let mut cmd_args: Vec<&str> = vec![
+            "DEBIAN_FRONTEND=noninteractive",
+            "NEEDRESTART_MODE=l",
+            "apt-get",
+            "-q",
+            "-y",
+            "--only-upgrade",
+            "-o",
+            "Dpkg::Options::=--force-confdef",
+            "-o",
+            "Dpkg::Options::=--force-confold",
+            "install",
+            "--",
+        ];
+        for p in &upgradable {
+            cmd_args.push(p.as_str());
+        }
+        run_privileged_upgrade_command("/usr/bin/env", &cmd_args)?;
+        crate::panel::invalidate_os_packages_cache();
+
+        let after_vers = query_dpkg_versions(&upgradable);
+        let mut summary_parts = Vec::new();
+        for p in &upgradable {
+            let old_v = before_vers.get(p).map(String::as_str).unwrap_or("?");
+            let new_v = after_vers.get(p).map(String::as_str).unwrap_or("?");
+            summary_parts.push(format!("{p}: {old_v} → {new_v}"));
+        }
+        let skip_note = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!("（已跳过无更新包：{}）", skipped.join(", "))
+        };
+        return Ok(RemediationOutcome {
+            action: "upgrade_os_packages".to_string(),
+            status: "applied".to_string(),
+            detail: format!(
+                "已安全升级 {} 个软件包：{}{skip_note}",
+                upgradable.len(),
+                summary_parts.join("；")
+            ),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        });
+    }
+
+    let has_apk = command_output("which", &["apk"], Duration::from_secs(3))
+        .is_some_and(|o| o.status_success);
+    if has_apk {
+        let _ = command_output("apk", &["update"], Duration::from_secs(30));
+        let mut cmd_args: Vec<&str> = vec!["upgrade", "--no-cache", "--"];
+        for p in &pkgs {
+            cmd_args.push(p.as_str());
+        }
+        run_privileged_upgrade_command("apk", &cmd_args)?;
+        crate::panel::invalidate_os_packages_cache();
+        return Ok(RemediationOutcome {
+            action: "upgrade_os_packages".to_string(),
+            status: "applied".to_string(),
+            detail: format!("已通过 apk 升级软件包：{}", pkgs.join(", ")),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        });
+    }
+
+    let has_dnf = command_output("which", &["dnf"], Duration::from_secs(3))
+        .is_some_and(|o| o.status_success);
+    if has_dnf {
+        let mut cmd_args: Vec<&str> = vec!["upgrade", "-y", "--"];
+        for p in &pkgs {
+            cmd_args.push(p.as_str());
+        }
+        run_privileged_upgrade_command("dnf", &cmd_args)?;
+        crate::panel::invalidate_os_packages_cache();
+        return Ok(RemediationOutcome {
+            action: "upgrade_os_packages".to_string(),
+            status: "applied".to_string(),
+            detail: format!("已通过 dnf 升级软件包：{}", pkgs.join(", ")),
+            changed_files: Vec::new(),
+            backup_files: Vec::new(),
+        });
+    }
+
+    Err(SentinelError::Config(
+        "当前主机未检测到受支持的包管理器（apt-get / apk / dnf）".to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3013,5 +3302,43 @@ mod tests {
             read_shadow_password_state(dir.path(), "locked"),
             (true, None)
         );
+    }
+
+    #[test]
+    fn parses_apt_cache_policy_and_dry_runs_upgrade_os_packages() {
+        let sample = "\
+nodejs:
+  Installed: 24.19.0-1nodesource1
+  Candidate: 24.19.0-1nodesource1
+containerd.io:
+  Installed: 2.4.2-4~debian.12~bookworm
+  Candidate: 2.4.3-1~debian.12~bookworm
+";
+        let map = parse_apt_cache_policy(sample);
+        assert_eq!(
+            map.get("nodejs"),
+            Some(&(
+                "24.19.0-1nodesource1".to_string(),
+                "24.19.0-1nodesource1".to_string()
+            ))
+        );
+        assert_eq!(
+            map.get("containerd.io"),
+            Some(&(
+                "2.4.2-4~debian.12~bookworm".to_string(),
+                "2.4.3-1~debian.12~bookworm".to_string()
+            ))
+        );
+
+        let dir = TempDir::new().unwrap();
+        let res = execute_remediation_action_with_args(
+            &SentinelConfig::default(),
+            dir.path(),
+            "upgrade_os_packages",
+            &json!({ "action": "upgrade_os_packages", "packages": ["curl", "libbrotli1"] }),
+        )
+        .unwrap();
+        assert_eq!(res.status, "applied");
+        assert!(res.detail.contains("curl"));
     }
 }

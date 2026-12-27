@@ -858,15 +858,36 @@ export interface V2IntelSummary {
   presets: V2IntelPreset[];
 }
 
+export interface V2UpgradablePackageItem {
+  node_id: string;
+  node_name: string;
+  ecosystem: string;
+  package_name: string;
+  installed_version: string;
+  candidate_version: string;
+  impact_tier: "L1" | "L2" | string;
+  cve_count: number;
+  has_kev: boolean;
+  remote_control_enabled: boolean;
+}
+
 export interface V2CveSummary {
   kev_catalog_count: number;
   kev_catalog_version: string;
   kev_last_sync_at?: string | null;
   last_scan_at?: string | null;
   last_error?: string;
+  last_auto_patch_at?: string | null;
+  last_auto_patch_summary?: string;
+  auto_patch_l1_enabled?: boolean;
   nodes_with_inventory: number;
   open_total: number;
   open_kev: number;
+  open_fixable?: number;
+  open_unfixable?: number;
+  fixable_l1_packages?: number;
+  fixable_l2_packages?: number;
+  upgradable_packages?: V2UpgradablePackageItem[];
   open_critical: number;
   open_high: number;
   open_medium: number;
@@ -884,6 +905,11 @@ export interface V2CveItem {
   package_name: string;
   installed_version: string;
   fixed_version: string;
+  candidate_version?: string;
+  fixable_now?: boolean;
+  impact_tier?: "L1" | "L2" | string;
+  patch_blocker?: string;
+  remote_control_enabled?: boolean;
   severity: string;
   is_kev: boolean;
   summary: string;

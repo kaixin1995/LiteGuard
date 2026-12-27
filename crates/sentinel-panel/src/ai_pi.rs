@@ -5919,6 +5919,20 @@ pub(super) fn cli_fallback_for_action(command_type: &str, args: &Value) -> Strin
                     let path = args["path"].as_str().unwrap_or("/etc/ssh/sshd_config");
                     format!("sudo vps-sentinel remediate {action} --path {path}")
                 }
+                "upgrade_os_packages" => {
+                    let pkgs: Vec<&str> = args["packages"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    if pkgs.is_empty() {
+                        "sudo apt-get update && sudo apt-get install --only-upgrade -y <pkg>".to_string()
+                    } else {
+                        format!(
+                            "sudo apt-get update && sudo apt-get install --only-upgrade -y {}",
+                            pkgs.join(" ")
+                        )
+                    }
+                }
                 _ => format!("sudo vps-sentinel remediate {action}"),
             }
         }
@@ -5986,6 +6000,19 @@ pub(super) fn risk_metadata_for_action(command_type: &str, args: &Value) -> (&'s
                 "需复核",
                 "仅禁用重启时重置 authorized_keys 的云厂商脚本服务，可随时通过 systemctl enable 恢复",
             ),
+            "upgrade_os_packages" => {
+                if sentinel_core::control_plane::is_high_risk_remote_command("remediate_risk", args) {
+                    (
+                        "需复核",
+                        "仅执行 --only-upgrade 升级指定软件包并保留原配置（--force-confold），不删除无关包；若涉及服务/容器/运行时组件可能引起短暂重启",
+                    )
+                } else {
+                    (
+                        "低风险",
+                        "仅升级纯用户态工具/共享库（--only-upgrade 且保留原配置文件），不重启内核、SSH、防火墙或核心容器服务",
+                    )
+                }
+            }
             _ => ("可逆加固", "支持通过安全防护中心或备份配置回滚"),
         },
         _ => ("需复核", "执行前需人工确认并记录完整操作审计"),
@@ -6046,6 +6073,21 @@ fn sanitize_recommended_action(raw: &Value, default_node_id: &str) -> Option<Val
             .filter(|s| !s.is_empty())
         {
             clean.insert("path".to_string(), json!(path));
+        }
+        if let Some(pkgs) = args["packages"]
+            .as_array()
+            .or_else(|| raw["packages"].as_array())
+        {
+            let clean_pkgs: Vec<Value> = pkgs
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(|s| sentinel_core::control_plane::validate_os_package_name(s).ok())
+                .take(20)
+                .map(|s| json!(s))
+                .collect();
+            if !clean_pkgs.is_empty() {
+                clean.insert("packages".to_string(), Value::Array(clean_pkgs));
+            }
         }
         args = Value::Object(clean);
     }

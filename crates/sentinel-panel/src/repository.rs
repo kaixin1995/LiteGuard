@@ -187,6 +187,14 @@ impl Repository {
         self.ensure_table_knowledge_engine_tables().await?;
         self.ensure_table_node_live_processes().await?;
         self.ensure_table_cve_tables().await?;
+        for (col, def) in [
+            ("candidate_version", "TEXT NOT NULL DEFAULT ''"),
+            ("fixable_now", "INTEGER NOT NULL DEFAULT 0"),
+            ("impact_tier", "TEXT NOT NULL DEFAULT 'L1'"),
+            ("patch_blocker", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            self.ensure_column("node_vulnerabilities", col, def).await?;
+        }
         self.ensure_column(
             "ai_bot_messages",
             "tool_trace_json",

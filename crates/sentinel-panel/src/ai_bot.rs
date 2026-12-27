@@ -538,6 +538,35 @@ fn build_proposal_execution_details(
                     ],
                     cli_preview,
                 ),
+                "upgrade_os_packages" => {
+                    let pkgs: Vec<&str> = args["packages"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let pkg_list = if pkgs.is_empty() {
+                        "目标软件包".to_string()
+                    } else {
+                        pkgs.join(", ")
+                    };
+                    let high_impact = sentinel_core::control_plane::is_high_risk_remote_command(
+                        "remediate_risk",
+                        args,
+                    );
+                    (
+                        format!("在 {target_label} 安全升级软件包：{pkg_list}，修复已检出的上游安全漏洞。"),
+                        if high_impact {
+                            "涉及容器/网络/运行时等核心组件，升级可能触发相关服务短暂重启；保留原配置文件（--force-confold），不删除无关包。".to_string()
+                        } else {
+                            "仅升级纯用户态工具/共享库（--only-upgrade 保留原配置），不重启内核、SSH 或容器服务。".to_string()
+                        },
+                        vec![
+                            "刷新主机软件源索引并校验存在可升级候选版本".to_string(),
+                            format!("执行非交互式安全升级：apt-get install -y --only-upgrade {pkg_list}"),
+                            "升级后自动刷新软件包清单并复扫 CVE 漏洞闭环".to_string(),
+                        ],
+                        cli_preview,
+                    )
+                }
                 _ => (
                     format!("在 {target_label} 上执行受控安全修复动作：{act}。"),
                     "仅执行 LiteGuard 白名单内置修复动作，自动触发安全基线复检。".to_string(),
@@ -1366,6 +1395,26 @@ fn build_deterministic_butler_findings(
     }
     if guard_off_nodes > 0 {
         lines.push(format!("- **防误删保护**：有 {guard_off_nodes} 台主机尚未开启高危指令拦截，建议批准启用。"));
+    }
+
+    // 3. Summarize open CISA KEV & fixable OS package updates
+    let (kev_cnt, fixable_cnt): (i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN v.is_kev = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN COALESCE(v.fixable_now, 0) = 1 THEN 1 ELSE 0 END), 0)
+             FROM node_vulnerabilities v
+             LEFT JOIN node_meta m ON m.node_id = v.node_id
+             WHERE v.status = 'open'
+               AND COALESCE(m.status, 'active') NOT IN ('archived', 'revoked')
+               AND (?1 = '' OR v.node_id = ?1)",
+            params![node_filter],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    if kev_cnt > 0 || fixable_cnt > 0 {
+        lines.push(format!(
+            "- **上游漏洞巡检**：发现 **{kev_cnt}** 项 CISA KEV 在野利用风险、**{fixable_cnt}** 项官方已出补丁的可修漏洞（L1 用户态安全包在自主模式下由管家自动升级，L2 核心组件已生成一键确认提案）。"
+        ));
     }
     if proposals.is_empty() {
         lines.push("- 当前巡检未发现急需批量修复的低风险配置项，整体防护基线状态良好。".to_string());
@@ -2956,6 +3005,18 @@ pub(super) async fn run_butler_patrol_internal(
              ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
             params![session_id, triggered_by, session_scope, now_pre],
         );
+    }
+
+    // In autonomous L1 mode, proactively run L1 safe OS package security auto-patching
+    // and generate deduplicated L2 proposals for high-impact upgradable components.
+    if autonomy_mode == "autonomous_l1" && can_execute_commands {
+        let _ = super::cve_v2::auto_patch_fixable_l1_vulnerabilities(
+            state,
+            &format!("ai-bot-patrol:{triggered_by}"),
+            allowed_nodes.as_deref(),
+            false,
+        )
+        .await;
     }
 
     let maybe_provider = try_load_provider_or_offline(state, provider_id, "patrol")

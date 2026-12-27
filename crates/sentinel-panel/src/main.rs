@@ -1492,6 +1492,14 @@ fn build_router(
             post(cve_v2::cve_sync_trigger).layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route(
+            "/api/v2/cve/patch",
+            post(cve_v2::cve_patch_packages).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/cve/auto-patch-l1",
+            post(cve_v2::cve_auto_patch_l1_trigger).layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
             "/api/v2/intel/ai-refresh",
             post(ai_bot::intel_ai_refresh).layer(DefaultBodyLimit::max(write_body_limit)),
         )
