@@ -10,6 +10,9 @@ pub(super) async fn resolve_auth_context(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<AuthContext, PanelApiError> {
+    if state.master_key.is_sealed() {
+        return Err(PanelApiError::new(StatusCode::LOCKED, "kms_sealed"));
+    }
     if let Some(raw_session) = session_token_from_headers(headers) {
         if let Some((user, session)) = state
             .repo

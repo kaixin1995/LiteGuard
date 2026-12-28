@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckStatusBadge, copyTextToClipboard, SeverityBadge, StatePanel, text } from "@/components/ConsoleCommon";
+import { L2ReauthPanel } from "@/components/L2ReauthPanel";
 import {
   PanelApiError,
   enrichNetworkGeoV2,
@@ -159,39 +160,20 @@ export function RecommendedActionsCard({
       {errMsg && <div className="lg-notice danger">{errMsg}</div>}
 
       {pendingAction && (
-        <form className="lg-card" onSubmit={submitReauth} style={{ borderColor: "var(--lg-warning)" }}>
-          <div className="lg-card-head">
-            <h3>
-              <Lock size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              {text(language, "高危修复/包围二次身份确认（5 分钟内免重输）", "5-Min Security Re-authentication")}
-            </h3>
-          </div>
-          <div className="lg-card-body" style={{ display: "grid", gap: 8 }}>
-            <div className="lg-filter-bar">
-              <input
-                className="lg-input"
-                type="password"
-                autoComplete="current-password"
-                value={reauthPassword}
-                onChange={(e) => setReauthPassword(e.target.value)}
-                placeholder={text(language, "当前登录密码", "Current password")}
-                required
-              />
-              <input
-                className="lg-input mono"
-                value={reauthMfa}
-                onChange={(e) => setReauthMfa(e.target.value)}
-                placeholder={text(language, "TOTP 6位动态码（如已开启）", "TOTP 6-digit code")}
-              />
-              <button className="lg-btn primary sm" type="submit" disabled={reauthBusy}>
-                {text(language, "确认并立即执行", "Verify & Execute")}
-              </button>
-              <button className="lg-btn sm" type="button" onClick={() => setPendingAction(null)}>
-                {text(language, "取消", "Cancel")}
-              </button>
-            </div>
-          </div>
-        </form>
+        <L2ReauthPanel
+          language={language}
+          title={text(language, "高危修复/包围二次身份确认（5 分钟内免重输）", "5-Min Security Re-authentication")}
+          actionTitle={pendingAction.action.title}
+          actionDetail={pendingAction.action.reason || pendingAction.action.title}
+          targetResource={pendingAction.action.node_id || defaultNodeId || "liteguard-panel"}
+          riskLevel="high"
+          submitLabel={text(language, "确认并立即执行", "Verify & Execute")}
+          onVerified={async () => {
+            await onRefreshUser?.();
+            await runAction(pendingAction.action, pendingAction.idx);
+          }}
+          onCancel={() => setPendingAction(null)}
+        />
       )}
 
       <div style={{ display: "grid", gap: 8 }}>
@@ -536,19 +518,30 @@ export function LiveNetworkPanel({
       {error && <div className="lg-notice danger">{error}</div>}
 
       {pendingCmd && (
-        <form className="lg-card" onSubmit={submitNetReauth}>
-          <div className="lg-card-head">
-            <h3>{text(language, `二次身份确认：阻断 ${pendingCmd.ip}`, `Re-auth to block ${pendingCmd.ip}`)}</h3>
-          </div>
-          <div className="lg-card-body">
-            <div className="lg-filter-bar">
-              <input className="lg-input" type="password" value={reauthPwd} onChange={(e) => setReauthPwd(e.target.value)} placeholder={text(language, "登录密码", "Password")} required />
-              <input className="lg-input mono" value={reauthMfa} onChange={(e) => setReauthMfa(e.target.value)} placeholder={text(language, "TOTP 验证码", "TOTP code")} />
-              <button className="lg-btn primary sm" type="submit" disabled={reauthBusy}>{text(language, "确认阻断", "Confirm")}</button>
-              <button className="lg-btn sm" type="button" onClick={() => setPendingCmd(null)}>{text(language, "取消", "Cancel")}</button>
-            </div>
-          </div>
-        </form>
+        <L2ReauthPanel
+          language={language}
+          title={text(language, `二次身份确认：阻断 ${pendingCmd.ip}`, `Re-auth to block ${pendingCmd.ip}`)}
+          actionTitle={text(language, `阻断可疑 IP ${pendingCmd.ip}`, `Block IP ${pendingCmd.ip}`)}
+          actionDetail={`动作：${pendingCmd.commandType}\n目标 IP：${pendingCmd.ip}`}
+          targetResource={pendingCmd.nodeId}
+          riskLevel="high"
+          dangerSubmit
+          submitLabel={text(language, "确认阻断", "Confirm")}
+          onVerified={async () => {
+            await onRefreshUser?.();
+            await executeAiActionV2({
+              analysis_id: "live-network",
+              node_id: pendingCmd.nodeId,
+              command_type: pendingCmd.commandType,
+              args: { ip: pendingCmd.ip, ttl_seconds: pendingCmd.commandType === "contain_ip" ? 3600 : 1800 },
+            });
+            const ip = pendingCmd.ip;
+            setPendingCmd(null);
+            setNotice(text(language, `二次验证成功，已对 ${ip} 下发拦截指令！`, `Verified & dispatched block on ${ip}.`));
+            await load();
+          }}
+          onCancel={() => setPendingCmd(null)}
+        />
       )}
 
       {intelLookup && (

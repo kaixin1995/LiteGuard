@@ -3,6 +3,7 @@
 import { ArrowUpCircle, Check, Copy, Lock, Package, Trash2, Upload } from "lucide-react";
 import { useState } from "react";
 import { copyTextToClipboard, text } from "@/components/ConsoleCommon";
+import { L2ReauthPanel } from "@/components/L2ReauthPanel";
 import {
   PanelApiError,
   createCommandV2,
@@ -142,43 +143,27 @@ export function AgentDistributionCard({
         {err && <div className="lg-notice danger">{err}</div>}
         {okMsg && <div className="lg-notice success">{okMsg}</div>}
         {pendingAction && (
-          <form className="lg-card" onSubmit={submitReleaseReauth} style={{ borderColor: "var(--lg-warning)" }}>
-            <div className="lg-card-head">
-              <h3>
-                <Lock size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-                {text(
-                  language,
-                  pendingAction.kind === "upload" ? "高危发布二次身份确认：上传采集端安装包" : "高危操作二次身份确认：删除安装包",
-                  "Re-authenticate for agent release management",
-                )}
-              </h3>
-            </div>
-            <div className="lg-card-body" style={{ display: "grid", gap: 8 }}>
-              <div className="lg-filter-bar">
-                <input
-                  className="lg-input"
-                  type="password"
-                  autoComplete="current-password"
-                  value={reauthPassword}
-                  onChange={(e) => setReauthPassword(e.target.value)}
-                  placeholder={text(language, "当前登录密码", "Current password")}
-                  required
-                />
-                <input
-                  className="lg-input mono"
-                  value={reauthMfa}
-                  onChange={(e) => setReauthMfa(e.target.value)}
-                  placeholder={text(language, "TOTP 验证码（如已开启）", "TOTP code (if enabled)")}
-                />
-                <button className="lg-btn primary sm" type="submit" disabled={reauthBusy}>
-                  {reauthBusy ? text(language, "验证中…", "Verifying…") : text(language, "确认并继续", "Confirm")}
-                </button>
-                <button className="lg-btn sm" type="button" onClick={() => setPendingAction(null)}>
-                  {text(language, "取消", "Cancel")}
-                </button>
-              </div>
-            </div>
-          </form>
+          <L2ReauthPanel
+            language={language}
+            title={text(
+              language,
+              pendingAction.kind === "upload" ? "高危发布二次身份确认：上传采集端安装包" : "高危操作二次身份确认：删除安装包",
+              "Re-authenticate for agent release management",
+            )}
+            actionTitle={pendingAction.kind === "upload" ? `上传 Agent 安装包 v${version}` : "删除中心分发 Agent 安装包"}
+            targetResource="agent-releases"
+            riskLevel="high"
+            submitLabel={text(language, "确认并继续", "Confirm")}
+            onVerified={async () => {
+              const act = pendingAction;
+              if (act.kind === "upload") {
+                await executeUpload();
+              } else {
+                await handleDelete(act.id);
+              }
+            }}
+            onCancel={() => setPendingAction(null)}
+          />
         )}
 
         <form onSubmit={handleUpload} className="lg-filter-bar" style={{ flexWrap: "wrap", alignItems: "center" }}>
@@ -403,44 +388,23 @@ export function useAgentUpgradeDispatcher(
         {okNotice && <div className="lg-notice success">{okNotice}</div>}
         {errNotice && <div className="lg-notice danger">{errNotice}</div>}
         {pendingNode && (
-          <form className="lg-card" onSubmit={submitReauth} style={{ borderColor: "var(--lg-warning)" }}>
-            <div className="lg-card-head">
-              <h3>
-                <Lock size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-                {text(
-                  language,
-                  `远程升级二次身份确认：${pendingNode.node_name} -> v${pendingNode.latest_agent_version || ""}`,
-                  `Re-authenticate to upgrade ${pendingNode.node_name}`,
-                )}
-              </h3>
-            </div>
-            <div className="lg-card-body" style={{ display: "grid", gap: 8 }}>
-              <div className="lg-filter-bar">
-                <input
-                  className="lg-input"
-                  type="password"
-                  autoComplete="current-password"
-                  value={reauthPassword}
-                  onChange={(e) => setReauthPassword(e.target.value)}
-                  placeholder={text(language, "当前登录密码", "Current password")}
-                  required
-                />
-                <input
-                  className="lg-input mono"
-                  value={reauthMfa}
-                  onChange={(e) => setReauthMfa(e.target.value)}
-                  placeholder={text(language, "TOTP 验证码", "TOTP code")}
-                />
-                <button className="lg-btn primary sm" type="submit" disabled={reauthBusy}>
-                  <ArrowUpCircle size={13} />
-                  {reauthBusy ? text(language, "确认中…", "Confirming…") : text(language, "确认下发升级", "Confirm Upgrade")}
-                </button>
-                <button className="lg-btn sm" type="button" onClick={() => setPendingNode(null)}>
-                  {text(language, "取消", "Cancel")}
-                </button>
-              </div>
-            </div>
-          </form>
+          <L2ReauthPanel
+            language={language}
+            title={text(
+              language,
+              `远程升级二次身份确认：${pendingNode.node_name} -> v${pendingNode.latest_agent_version || ""}`,
+              `Re-authenticate to upgrade ${pendingNode.node_name}`,
+            )}
+            actionTitle={`远程升级 ${pendingNode.node_name} 至 v${pendingNode.latest_agent_version || ""}`}
+            targetResource={pendingNode.node_name}
+            riskLevel="high"
+            submitLabel={text(language, "确认下发升级", "Confirm Upgrade")}
+            onVerified={async () => {
+              const target = pendingNode;
+              await triggerUpgrade(target);
+            }}
+            onCancel={() => setPendingNode(null)}
+          />
         )}
       </div>
     );

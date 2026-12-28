@@ -3504,6 +3504,9 @@ pub(super) fn spawn_butler_patrol_scheduler(state: AppState) {
         ticker.tick().await; // skip immediate tick at boot
         loop {
             ticker.tick().await;
+            if state.master_key.is_sealed() {
+                continue;
+            }
             let (should_run_scheduled, should_run_event_triage) = {
                 let Ok(conn) = state.repo.connection.lock() else {
                     continue;

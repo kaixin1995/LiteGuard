@@ -2013,6 +2013,23 @@ export async function sealZeroGateKmsV2(): Promise<{ sealed: boolean }> {
   });
 }
 
+export async function rotateZeroGateKmsDekV2(): Promise<{
+  ok: boolean;
+  key_id: string;
+  lease_id?: string | null;
+  heartbeat_seconds: number;
+  reencrypted_counts: Record<string, number>;
+  sqlcipher_rekeyed: boolean;
+  plaintext_key_wiped: boolean;
+  offline_recovery_key: string;
+  warning?: string;
+}> {
+  return fetchV2Json("/zerogate/kms/rotate-dek", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
 export async function requestZeroGateApprovalV2(body: {
   action_title: string;
   action_detail?: string;

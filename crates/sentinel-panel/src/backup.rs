@@ -74,6 +74,15 @@ pub async fn backup_sqlite(
     // Verify integrity of standalone snapshot before committing output
     {
         let verify_conn = Connection::open(&tmp_plain)?;
+        #[cfg(feature = "sqlcipher")]
+        if let Some(key) = master_key {
+            if !super::repository::sqlite_file_is_plaintext(&tmp_plain) {
+                super::repository::apply_sqlcipher_key_pragma(
+                    &verify_conn,
+                    &key.derive_sqlcipher_hex_key(),
+                )?;
+            }
+        }
         let integrity: String =
             verify_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if !integrity.eq_ignore_ascii_case("ok") {
@@ -174,6 +183,15 @@ pub fn restore_sqlite(
     // Validate SQLite integrity and required LiteGuard schema tables BEFORE touching active DB
     let integrity_res = (|| -> Result<()> {
         let conn = Connection::open(&tmp_stage)?;
+        #[cfg(feature = "sqlcipher")]
+        if let Some(key) = master_key {
+            if !super::repository::sqlite_file_is_plaintext(&tmp_stage) {
+                super::repository::apply_sqlcipher_key_pragma(
+                    &conn,
+                    &key.derive_sqlcipher_hex_key(),
+                )?;
+            }
+        }
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if !integrity.eq_ignore_ascii_case("ok") {
             return Err(anyhow!("backup failed SQLite integrity_check: {integrity}"));

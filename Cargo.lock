@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "sentinel-panel"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1604,6 +1604,7 @@ dependencies = [
  "sha1",
  "sha2",
  "subtle",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tower",

@@ -1574,8 +1574,25 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
         }
 
         // For L2 high-impact upgradable packages (Docker/containerd/Tailscale/Nginx/Node/SSH/Kernel),
-        // create ONE deduplicated approval proposal per node so the user approves with 1 click!
-        if !l2_pkgs.is_empty() {
+        // create ONE deduplicated approval proposal per node and auto-supersede older stale/failed ones!
+        if l2_pkgs.is_empty() {
+            if let Ok(conn) = state.repo.connection.lock() {
+                let now = Utc::now().to_rfc3339();
+                let _ = conn.execute(
+                    "UPDATE ai_bot_proposals
+                     SET status = 'rejected',
+                         result_detail = '软件包均已为最新，自动归档旧提案',
+                         decided_by = 'ai-butler-auto',
+                         decided_at = ?1,
+                         updated_at = ?1
+                     WHERE node_id = ?2
+                       AND command_type = 'remediate_risk'
+                       AND args_json LIKE '%\"upgrade_os_packages\"%'
+                       AND status IN ('pending', 'failed')",
+                    params![now, snap.node_id],
+                );
+            }
+        } else {
             let pkg_names: Vec<String> = l2_pkgs.iter().take(10).map(|p| p.0.clone()).collect();
             let ver_summary: Vec<String> = l2_pkgs
                 .iter()
@@ -1588,6 +1605,22 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
             })
             .to_string();
             if let Ok(conn) = state.repo.connection.lock() {
+                let now = Utc::now().to_rfc3339();
+                // Supersede older stale/failed upgrade proposals with outdated package lists for the same node
+                let _ = conn.execute(
+                    "UPDATE ai_bot_proposals
+                     SET status = 'rejected',
+                         result_detail = '已由最新软件包清单替代',
+                         decided_by = 'ai-butler-auto',
+                         decided_at = ?1,
+                         updated_at = ?1
+                     WHERE node_id = ?2
+                       AND command_type = 'remediate_risk'
+                       AND args_json LIKE '%\"upgrade_os_packages\"%'
+                       AND args_json != ?3
+                       AND status IN ('pending', 'failed')",
+                    params![now, snap.node_id, args_str],
+                );
                 let exists: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM ai_bot_proposals
@@ -1597,7 +1630,6 @@ pub(super) async fn auto_patch_fixable_l1_vulnerabilities(
                     )
                     .unwrap_or(0);
                 if exists == 0 {
-                    let now = Utc::now().to_rfc3339();
                     let _ = conn.execute(
                         "INSERT INTO ai_bot_proposals
                          (id, session_id, message_id, source, node_id, node_name, title, plain_reason,

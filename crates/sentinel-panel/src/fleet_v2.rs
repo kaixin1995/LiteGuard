@@ -738,6 +738,14 @@ pub(super) async fn agent_enroll(
     Json(body): Json<AgentEnrollRequest>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
+    if state.master_key.is_sealed() {
+        return Err(V2ApiError::new(
+            StatusCode::LOCKED,
+            "kms_sealed",
+            "面板主密钥当前处于密封锁定状态，请先完成 ZeroGate KMS 解封",
+            &request_id,
+        ));
+    }
     super::auth_v2::require_https_or_dev(
         remote_addr.ip(),
         &headers,

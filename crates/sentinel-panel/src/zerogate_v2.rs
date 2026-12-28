@@ -684,6 +684,302 @@ fn secure_wipe_and_remove_file(path: &FsPath) {
     }
 }
 
+pub(crate) fn candidate_plaintext_master_key_paths(
+    database_url: &str,
+    master_key_file: Option<&FsPath>,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(configured_key_file) = master_key_file {
+        paths.push(configured_key_file.to_path_buf());
+    }
+    if let Some(default_key_path) = default_master_key_path(database_url) {
+        if !paths.iter().any(|p| p == &default_key_path) {
+            paths.push(default_key_path);
+        }
+    }
+    // Also check sibling `.master.key` next to panel.db (legacy deployment convention)
+    let db_path = super::sqlite_path_from_url(database_url);
+    if db_path != ":memory:" && !db_path.starts_with("file::memory:") {
+        if let Some(parent) = FsPath::new(&db_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            let dot_master = parent.join(".master.key");
+            if !paths.iter().any(|p| p == &dot_master) {
+                paths.push(dot_master);
+            }
+        }
+    }
+    paths
+}
+
+pub(crate) fn has_lingering_plaintext_master_key(
+    database_url: &str,
+    master_key_file: Option<&FsPath>,
+) -> bool {
+    candidate_plaintext_master_key_paths(database_url, master_key_file)
+        .into_iter()
+        .any(|p| p.exists())
+}
+
+pub(crate) fn wipe_local_plaintext_master_keys(
+    database_url: &str,
+    master_key_file: Option<&FsPath>,
+) -> bool {
+    let mut wiped = false;
+    for key_path in candidate_plaintext_master_key_paths(database_url, master_key_file) {
+        if key_path.exists() {
+            secure_wipe_and_remove_file(&key_path);
+            if !key_path.exists() {
+                wiped = true;
+                warn!(path = %key_path.display(), "securely wiped lingering local plaintext master key file");
+            }
+        }
+    }
+    wiped
+}
+
+/// Atomically re-encrypt every AEAD-protected column across all 6 secret tables from `old_key` to
+/// `new_key`, and (when compiled with SQLCipher on a file DB) execute `PRAGMA rekey` to re-encrypt
+/// the entire SQLite file under the derived key of `new_key`.
+pub(crate) fn reencrypt_all_db_secrets(
+    conn: &Connection,
+    database_url: &str,
+    old_key: &MasterKey,
+    new_key: &MasterKey,
+) -> anyhow::Result<(BTreeMap<String, usize>, bool)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let tx_res = (|| -> anyhow::Result<()> {
+        // 1. user_totp (aad = "totp:{user_id}")
+        {
+            let mut stmt = conn.prepare(
+                "SELECT user_id, secret_ciphertext FROM user_totp WHERE secret_ciphertext IS NOT NULL AND secret_ciphertext != ''",
+            )?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut n = 0usize;
+            for (user_id, cipher) in rows {
+                let aad = format!("totp:{user_id}");
+                let pt = old_key.decrypt_with_aad(&aad, &cipher)?;
+                let re_enc = new_key.encrypt_with_aad(&aad, &pt)?;
+                conn.execute(
+                    "UPDATE user_totp SET secret_ciphertext = ?1 WHERE user_id = ?2",
+                    params![re_enc, user_id],
+                )?;
+                n += 1;
+            }
+            counts.insert("user_totp".to_string(), n);
+        }
+
+        // 2. control_signing_keys (aad = "control-ed25519:default")
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, pkcs8_ciphertext FROM control_signing_keys WHERE pkcs8_ciphertext IS NOT NULL AND pkcs8_ciphertext != ''",
+            )?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut n = 0usize;
+            for (id, cipher) in rows {
+                let pt = old_key.decrypt_with_aad("control-ed25519:default", &cipher)?;
+                let re_enc = new_key.encrypt_with_aad("control-ed25519:default", &pt)?;
+                conn.execute(
+                    "UPDATE control_signing_keys SET pkcs8_ciphertext = ?1 WHERE id = ?2",
+                    params![re_enc, id],
+                )?;
+                n += 1;
+            }
+            counts.insert("control_signing_keys".to_string(), n);
+        }
+
+        // 3. node_credentials (aad = "node-cred:{node_id}:{key_id}")
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, node_id, key_id, secret_ciphertext FROM node_credentials WHERE secret_ciphertext IS NOT NULL AND secret_ciphertext != ''",
+            )?;
+            let rows: Vec<(String, String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut n = 0usize;
+            for (id, node_id, key_id, cipher) in rows {
+                let aad = format!("node-cred:{node_id}:{key_id}");
+                let pt = old_key.decrypt_with_aad(&aad, &cipher)?;
+                let re_enc = new_key.encrypt_with_aad(&aad, &pt)?;
+                conn.execute(
+                    "UPDATE node_credentials SET secret_ciphertext = ?1 WHERE id = ?2",
+                    params![re_enc, id],
+                )?;
+                n += 1;
+            }
+            counts.insert("node_credentials".to_string(), n);
+        }
+
+        // 4. ai_providers (aad = "ai-provider:{id}")
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, api_key_cipher FROM ai_providers WHERE api_key_cipher IS NOT NULL AND api_key_cipher != ''",
+            )?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut n = 0usize;
+            for (id, cipher) in rows {
+                let aad = format!("ai-provider:{id}");
+                let pt = old_key.decrypt_with_aad(&aad, &cipher)?;
+                let re_enc = new_key.encrypt_with_aad(&aad, &pt)?;
+                conn.execute(
+                    "UPDATE ai_providers SET api_key_cipher = ?1 WHERE id = ?2",
+                    params![re_enc, id],
+                )?;
+                n += 1;
+            }
+            counts.insert("ai_providers".to_string(), n);
+        }
+
+        // 5. notification_channels (aad = "notify:{id}")
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, config_ciphertext FROM notification_channels WHERE config_ciphertext IS NOT NULL AND config_ciphertext != ''",
+            )?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut n = 0usize;
+            for (id, cipher) in rows {
+                let aad = format!("notify:{id}");
+                let pt = old_key.decrypt_with_aad(&aad, &cipher)?;
+                let re_enc = new_key.encrypt_with_aad(&aad, &pt)?;
+                conn.execute(
+                    "UPDATE notification_channels SET config_ciphertext = ?1 WHERE id = ?2",
+                    params![re_enc, id],
+                )?;
+                n += 1;
+            }
+            counts.insert("notification_channels".to_string(), n);
+        }
+
+        // 6. threat_intel_feeds (aad = "intel-feed:{id}")
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, api_key_cipher FROM threat_intel_feeds WHERE api_key_cipher IS NOT NULL AND api_key_cipher != ''",
+            )?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut n = 0usize;
+            for (id, cipher) in rows {
+                let aad = format!("intel-feed:{id}");
+                let pt = old_key.decrypt_with_aad(&aad, &cipher)?;
+                let re_enc = new_key.encrypt_with_aad(&aad, &pt)?;
+                conn.execute(
+                    "UPDATE threat_intel_feeds SET api_key_cipher = ?1 WHERE id = ?2",
+                    params![re_enc, id],
+                )?;
+                n += 1;
+            }
+            counts.insert("threat_intel_feeds".to_string(), n);
+        }
+
+        Ok(())
+    })();
+
+    if let Err(err) = tx_res {
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(err);
+    }
+    conn.execute_batch("COMMIT;")?;
+
+    let mut sqlcipher_rekeyed = false;
+    if super::repository::sqlcipher_compiled()
+        && super::repository::is_sqlite_file_backed(database_url)
+    {
+        let new_hex_key = new_key.derive_sqlcipher_hex_key();
+        super::repository::rekey_sqlcipher_connection(conn, &new_hex_key)?;
+        sqlcipher_rekeyed = true;
+    }
+
+    Ok((counts, sqlcipher_rekeyed))
+}
+
+/// Activate an unsealed `MasterKey`: opens (or migrates!) the SQLCipher-encrypted file DB,
+/// swaps it into `state.repo`, ensures schema/liveness defaults, wipes any lingering plaintext
+/// key file when KMS is enabled, and finally transitions `MasterKeyVault` to unsealed.
+pub(crate) async fn activate_vault_and_open_db(
+    state: &AppState,
+    key: MasterKey,
+    kms_managed: bool,
+    lease_id: Option<String>,
+    heartbeat_seconds: u64,
+) -> anyhow::Result<bool> {
+    if super::repository::is_sqlite_file_backed(&state.database_url) {
+        let conn = super::Repository::open_connection_with_key(&state.database_url, Some(&key))?;
+        state.repo.swap_connection(conn)?;
+        state.repo.init_schema().await?;
+        let policy = {
+            let guard = state
+                .repo
+                .connection
+                .lock()
+                .map_err(|_| anyhow::anyhow!("sqlite connection lock poisoned during unseal"))?;
+            let _ = super::liveness_v2::ensure_liveness_table(&guard);
+            let _ = super::intel_v2::ensure_default_upstream_feeds_seeded(&guard);
+            super::liveness_v2::load_liveness_policy(&guard)
+        };
+        if let Ok(mut guard) = state.liveness_policy.write() {
+            *guard = policy;
+        }
+    }
+
+    let plaintext_wiped = if kms_managed {
+        wipe_local_plaintext_master_keys(&state.database_url, state.master_key_file.as_deref())
+    } else {
+        false
+    };
+
+    state
+        .master_key
+        .unseal(key, kms_managed, lease_id, heartbeat_seconds);
+    state.zerogate.set_pending_unseal(None);
+    super::invalidate_summary_cache(state);
+    Ok(plaintext_wiped)
+}
+
+/// Seal the panel vault immediately: revoke active sessions & log audit entry, zeroize in-memory
+/// DEK, and close the file-backed SQLCipher handle so zero decrypted pages or keys stay in RAM.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn seal_vault_and_close_db(
+    state: &AppState,
+    reason: String,
+    actor_user_id: Option<&str>,
+    actor: &str,
+    action: &str,
+    target_id: &str,
+    detail: Value,
+    source_ip: &str,
+    request_id: &str,
+) {
+    // 1. Immediately mark vault sealed so no concurrent API request can decrypt secrets or auth.
+    state.master_key.seal_and_zeroize(reason);
+    // 2. Revoke active sessions and persist audit record before closing the SQLCipher handle.
+    revoke_all_sessions_immediately(state);
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id,
+            actor,
+            action,
+            target_type: "system",
+            target_id,
+            result: "success",
+            detail,
+            source_ip,
+            request_id,
+        })
+        .await;
+    // 3. Close the real SQLCipher file connection & purge in-memory page cache / cipher state.
+    state.repo.seal_and_close_file_db(&state.database_url);
+    super::invalidate_summary_cache(state);
+}
+
 /// Encrypt 32-byte DEK with a generated offline break-glass recovery key (`LGRK-...`).
 pub(crate) fn create_offline_recovery_wrap(dek: &[u8; 32]) -> anyhow::Result<(String, String)> {
     let mut raw_rec = [0u8; 24];
@@ -911,23 +1207,19 @@ pub(crate) fn spawn_zerogate_kms_heartbeat(state: AppState) {
                             .as_str()
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or("管理员已在 ZeroGate 远程冻结/吊销 KMS 租约");
-                        warn!(lease_id = %lease_id, reason = %reason, "ZeroGate KMS freeze received! Zeroizing master key and revoking all sessions");
-                        state.master_key.seal_and_zeroize(reason.to_string());
-                        revoke_all_sessions_immediately(&state);
-                        let _ = state
-                            .repo
-                            .append_audit_log(AuditLogEntry {
-                                actor_user_id: None,
-                                actor: "zerogate-kms",
-                                action: "zerogate_kms_frozen",
-                                target_type: "system",
-                                target_id: lease_id,
-                                result: "success",
-                                detail: json!({ "reason": reason }),
-                                source_ip: "zerogate",
-                                request_id: "kms-heartbeat",
-                            })
-                            .await;
+                        warn!(lease_id = %lease_id, reason = %reason, "ZeroGate KMS freeze received! Zeroizing master key, closing DB, and revoking all sessions");
+                        seal_vault_and_close_db(
+                            &state,
+                            reason.to_string(),
+                            None,
+                            "zerogate-kms",
+                            "zerogate_kms_frozen",
+                            lease_id,
+                            json!({ "reason": reason }),
+                            "zerogate",
+                            "kms-heartbeat",
+                        )
+                        .await;
                     } else {
                         state.master_key.record_heartbeat_ok();
                     }
@@ -1402,6 +1694,15 @@ pub(super) async fn zerogate_config_get(
     )
     .unwrap_or(true);
     let origin = request_public_origin(remote_addr.ip(), &state.trusted_proxies, &headers, secure);
+    let db_encryption = {
+        let guard = state.repo.connection.lock().ok();
+        let conn_ref = if vault.sealed { None } else { guard.as_deref() };
+        super::repository::db_encryption_status_json(&state.database_url, conn_ref)
+    };
+    let plaintext_key_present = has_lingering_plaintext_master_key(
+        &state.database_url,
+        state.master_key_file.as_deref(),
+    );
     Ok(json_with_request_id(
         &request_id,
         json!({
@@ -1421,6 +1722,8 @@ pub(super) async fn zerogate_config_get(
             "kms_host_name": cfg.effective_host_name(),
             "kms_key_id": cfg.kms_key_id,
             "has_recovery_wrap": !cfg.kms_recovery_wrapped_dek.is_empty(),
+            "plaintext_key_present": plaintext_key_present,
+            "db_encryption": db_encryption,
             "vault": {
                 "sealed": vault.sealed,
                 "kms_managed": vault.kms_managed,
@@ -1764,25 +2067,11 @@ pub(super) async fn zerogate_kms_enable(
         )
     })?;
 
-    // Wipe & remove ALL local plaintext master key files (both configured PANEL_MASTER_KEY_FILE and default path)
-    let mut plaintext_wiped = false;
-    let mut candidate_paths: Vec<PathBuf> = Vec::new();
-    if let Some(configured_key_file) = state.master_key_file.as_ref() {
-        candidate_paths.push(configured_key_file.clone());
-    }
-    if let Some(default_key_path) = default_master_key_path(&state.database_url) {
-        if !candidate_paths.iter().any(|p| p == &default_key_path) {
-            candidate_paths.push(default_key_path);
-        }
-    }
-    for key_path in candidate_paths {
-        if key_path.exists() {
-            secure_wipe_and_remove_file(&key_path);
-            if !key_path.exists() {
-                plaintext_wiped = true;
-            }
-        }
-    }
+    // Wipe & remove ALL local plaintext master key files (configured PANEL_MASTER_KEY_FILE, default path, sibling .master.key)
+    let plaintext_wiped = wipe_local_plaintext_master_keys(
+        &state.database_url,
+        state.master_key_file.as_deref(),
+    );
 
     state
         .master_key
@@ -1823,6 +2112,328 @@ pub(super) async fn zerogate_kms_enable(
     ))
 }
 
+/// Rotate the 32-byte MasterKey (DEK) online:
+/// 1. Wraps a fresh random 32-byte DEK with ZeroGate KMS first (pre-flight).
+/// 2. Atomically re-encrypts all AEAD secret columns + SQLCipher `PRAGMA rekey`.
+/// 3. Saves updated `panel.db.zerogate.json` with fresh offline recovery key (`LGRK-...`).
+/// 4. Wipes any lingering plaintext master key file on disk.
+pub(super) async fn zerogate_kms_rotate_dek(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, V2ApiError> {
+    let request_id = request_id_from_headers(&headers);
+    let (user, session) =
+        require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    if !user.role.can_manage_users() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "仅管理员可轮换面板主密钥 (DEK)",
+            &request_id,
+        ));
+    }
+    let now = Utc::now();
+    if !session.recently_reauthenticated(now) {
+        let zg = state.zerogate.config();
+        let msg = if zg.approval_enabled && zg.approval_required_for_l2 && zg.has_credentials() {
+            "轮换面板主密钥属于极高危操作，请先通过 ZeroGate 手机审批确认"
+        } else {
+            "轮换面板主密钥需要最近 5 分钟内完成二次身份确认"
+        };
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "reauth_required",
+            msg,
+            &request_id,
+        ));
+    }
+
+    let mut cfg = state.zerogate.config();
+    if !cfg.kms_enabled || !cfg.has_credentials() {
+        return Err(V2ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "kms_not_enabled",
+            "需先启用 ZeroGate KMS 托管后才可执行在线 DEK 轮换",
+            &request_id,
+        ));
+    }
+
+    let old_key = state.master_key.export_master_key().map_err(|e| {
+        V2ApiError::new(StatusCode::LOCKED, "kms_sealed", e.to_string(), &request_id)
+    })?;
+    let mut new_key = MasterKey::random();
+    let new_dek_b64 = BASE64_STANDARD.encode(new_key.as_bytes());
+
+    // Step 1: Pre-flight wrap with ZeroGate BEFORE touching database or local config
+    let url = format!("{}/api/v1/kms/wrap", cfg.normalized_issuer());
+    let resp = state
+        .zerogate
+        .http
+        .post(&url)
+        .header("X-ZeroGate-Client-Id", cfg.client_id.trim())
+        .bearer_auth(cfg.client_secret.trim())
+        .json(&json!({
+            "dekB64": new_dek_b64,
+            "hostName": cfg.effective_host_name(),
+            "requireApproval": cfg.kms_require_approval,
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            new_key.zeroize();
+            V2ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "kms_wrap_failed",
+                format!("调用 ZeroGate KMS 封装新主密钥失败（原密钥未受影响）: {e}"),
+                &request_id,
+            )
+        })?;
+    let status = resp.status();
+    let resp_json: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        new_key.zeroize();
+        let msg = resp_json["error"]
+            .as_str()
+            .or_else(|| resp_json["message"].as_str())
+            .unwrap_or("KMS 封装被拒绝");
+        return Err(V2ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "kms_wrap_rejected",
+            format!("ZeroGate KMS 拒绝封装新主密钥 (HTTP {status}): {msg}"),
+            &request_id,
+        ));
+    }
+    let wrapped_dek = resp_json["wrappedDek"]
+        .as_str()
+        .or_else(|| resp_json["wrapped_dek"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if wrapped_dek.is_empty() {
+        new_key.zeroize();
+        return Err(V2ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "kms_wrap_invalid",
+            "ZeroGate KMS 响应缺少 wrappedDek",
+            &request_id,
+        ));
+    }
+    let key_id = resp_json["keyId"]
+        .as_str()
+        .or_else(|| resp_json["key_id"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let lease_id = resp_json["leaseId"]
+        .as_str()
+        .or_else(|| resp_json["lease_id"].as_str())
+        .map(str::to_string);
+    let heartbeat_seconds = resp_json["heartbeatSeconds"]
+        .as_u64()
+        .or_else(|| resp_json["heartbeat_seconds"].as_u64())
+        .unwrap_or(45);
+
+    let (recovery_key, recovery_wrapped) =
+        create_offline_recovery_wrap(new_key.as_bytes()).map_err(|e| {
+            new_key.zeroize();
+            V2ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "recovery_wrap_failed",
+                e.to_string(),
+                &request_id,
+            )
+        })?;
+
+    // Step 2: Atomically re-encrypt all 6 secret tables + SQLCipher PRAGMA rekey
+    let (reencrypted_counts, sqlcipher_rekeyed) = {
+        let conn = state.repo.connection.lock().map_err(|_| {
+            new_key.zeroize();
+            V2ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_lock",
+                "数据库锁异常",
+                &request_id,
+            )
+        })?;
+        reencrypt_all_db_secrets(&conn, &state.database_url, &old_key, &new_key).map_err(|e| {
+            new_key.zeroize();
+            V2ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dek_rotation_db_failed",
+                format!("重加密数据库密钥失败（事务已回滚，原密钥有效）: {e}"),
+                &request_id,
+            )
+        })?
+    };
+
+    // Step 3: Persist new wrapped DEK & offline recovery wrap, swap vault, wipe stale plaintext keys
+    cfg.kms_key_id = key_id.clone();
+    cfg.kms_wrapped_dek = wrapped_dek;
+    cfg.kms_recovery_wrapped_dek = recovery_wrapped;
+    state.zerogate.save_config(cfg).map_err(|e| {
+        V2ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "save_failed",
+            format!("保存新 KMS 封装配置失败: {e}"),
+            &request_id,
+        )
+    })?;
+    state
+        .master_key
+        .unseal(new_key, true, lease_id.clone(), heartbeat_seconds);
+    let plaintext_wiped = wipe_local_plaintext_master_keys(
+        &state.database_url,
+        state.master_key_file.as_deref(),
+    );
+
+    let client_ip =
+        effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
+    let _ = state
+        .repo
+        .append_audit_log(AuditLogEntry {
+            actor_user_id: Some(&user.id),
+            actor: &user.username,
+            action: "zerogate_kms_rotate_dek",
+            target_type: "system",
+            target_id: &key_id,
+            result: "success",
+            detail: json!({
+                "reencrypted_counts": reencrypted_counts,
+                "sqlcipher_rekeyed": sqlcipher_rekeyed,
+                "plaintext_key_wiped": plaintext_wiped,
+            }),
+            source_ip: &client_ip,
+            request_id: &request_id,
+        })
+        .await;
+
+    Ok(json_with_request_id(
+        &request_id,
+        json!({
+            "ok": true,
+            "key_id": key_id,
+            "lease_id": lease_id,
+            "heartbeat_seconds": heartbeat_seconds,
+            "reencrypted_counts": reencrypted_counts,
+            "sqlcipher_rekeyed": sqlcipher_rekeyed,
+            "plaintext_key_wiped": plaintext_wiped,
+            "offline_recovery_key": recovery_key,
+            "warning": "主密钥 DEK 已完成轮换且历史旧密钥已彻底失效！请立即离线保存上方全新恢复密钥（旧恢复密钥已作废）。",
+        }),
+    ))
+}
+
+/// Offline CLI helper for rotating DEK + migrating plaintext `panel.db` to SQLCipher + shredding
+/// any lingering local plaintext master key while the Panel service is briefly stopped.
+pub(crate) async fn rotate_dek_offline_for_cli(
+    database_url: &str,
+    inline_master_key: Option<&str>,
+    master_key_file: Option<&FsPath>,
+    recovery_key_arg: Option<&str>,
+) -> anyhow::Result<()> {
+    let rt = ZeroGateRuntime::load(database_url);
+    let mut cfg = rt.config();
+    if !cfg.kms_enabled || !cfg.has_credentials() {
+        anyhow::bail!("ZeroGate KMS 未启用或凭据不完整，无法执行 zerogate-rotate-dek");
+    }
+
+    // Resolve old DEK from: (1) --recovery-key, (2) inline PANEL_MASTER_KEY, (3) local .master.key / default key file
+    let old_key = if let Some(rk) = recovery_key_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        if cfg.kms_recovery_wrapped_dek.trim().is_empty() {
+            anyhow::bail!("panel.db.zerogate.json 中不存在离线恢复密文");
+        }
+        unwrap_offline_recovery_dek(rk, &cfg.kms_recovery_wrapped_dek)?
+    } else if let Some(raw) = inline_master_key.map(str::trim).filter(|s| !s.is_empty()) {
+        MasterKey::parse(raw)?
+    } else {
+        let mut found = None;
+        for p in candidate_plaintext_master_key_paths(database_url, master_key_file) {
+            if p.exists() {
+                let raw = fs::read_to_string(&p)?;
+                found = Some(MasterKey::parse(raw.trim())?);
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            anyhow::anyhow!(
+                "未找到旧主密钥：请传入 --recovery-key <LGRK-...> 以离线解封当前主密钥后轮换"
+            )
+        })?
+    };
+
+    // Open (and if compiled with sqlcipher + still plaintext, migrate!) DB with old_key first
+    let conn = super::Repository::open_connection_with_key(database_url, Some(&old_key))?;
+    let mut new_key = MasterKey::random();
+    let new_dek_b64 = BASE64_STANDARD.encode(new_key.as_bytes());
+
+    // Pre-flight wrap new DEK with ZeroGate KMS
+    let url = format!("{}/api/v1/kms/wrap", cfg.normalized_issuer());
+    let resp = rt
+        .http
+        .post(&url)
+        .header("X-ZeroGate-Client-Id", cfg.client_id.trim())
+        .bearer_auth(cfg.client_secret.trim())
+        .json(&json!({
+            "dekB64": new_dek_b64,
+            "hostName": cfg.effective_host_name(),
+            "requireApproval": cfg.kms_require_approval,
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            new_key.zeroize();
+            anyhow::anyhow!("调用 ZeroGate KMS 封装新主密钥失败: {e}")
+        })?;
+    let status = resp.status();
+    let resp_json: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        new_key.zeroize();
+        let msg = resp_json["error"]
+            .as_str()
+            .or_else(|| resp_json["message"].as_str())
+            .unwrap_or("KMS 封装被拒绝");
+        anyhow::bail!("ZeroGate KMS 返回 HTTP {status}: {msg}");
+    }
+    let wrapped_dek = resp_json["wrappedDek"]
+        .as_str()
+        .or_else(|| resp_json["wrapped_dek"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if wrapped_dek.is_empty() {
+        new_key.zeroize();
+        anyhow::bail!("ZeroGate KMS 响应缺少 wrappedDek");
+    }
+    let key_id = resp_json["keyId"]
+        .as_str()
+        .or_else(|| resp_json["key_id"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let (recovery_key, recovery_wrapped) = create_offline_recovery_wrap(new_key.as_bytes())?;
+
+    let (reencrypted_counts, sqlcipher_rekeyed) =
+        reencrypt_all_db_secrets(&conn, database_url, &old_key, &new_key)?;
+    drop(conn);
+
+    cfg.kms_key_id = key_id.clone();
+    cfg.kms_wrapped_dek = wrapped_dek;
+    cfg.kms_recovery_wrapped_dek = recovery_wrapped;
+    rt.save_config(cfg)?;
+    let plaintext_wiped = wipe_local_plaintext_master_keys(database_url, master_key_file);
+    new_key.zeroize();
+
+    println!("DEK_ROTATED=true");
+    println!("KMS_KEY_ID={key_id}");
+    println!("SQLCIPHER_REKEYED={sqlcipher_rekeyed}");
+    println!("PLAINTEXT_KEY_WIPED={plaintext_wiped}");
+    println!(
+        "REENCRYPTED_COUNTS={}",
+        serde_json::to_string(&reencrypted_counts).unwrap_or_default()
+    );
+    println!("NEW_OFFLINE_RECOVERY_KEY={recovery_key}");
+    Ok(())
+}
+
 /// Public-safe KMS vault status endpoint (works even when sealed / unauthenticated so the Sealed UI can render).
 pub(super) async fn zerogate_kms_status(
     State(state): State<AppState>,
@@ -1832,6 +2443,11 @@ pub(super) async fn zerogate_kms_status(
     let vault = state.master_key.status();
     let cfg = state.zerogate.config();
     let pending = state.zerogate.pending_unseal();
+    let db_encryption = {
+        let guard = state.repo.connection.lock().ok();
+        let conn_ref = if vault.sealed { None } else { guard.as_deref() };
+        super::repository::db_encryption_status_json(&state.database_url, conn_ref)
+    };
     Ok(json_with_request_id(
         &request_id,
         json!({
@@ -1844,6 +2460,11 @@ pub(super) async fn zerogate_kms_status(
             "last_heartbeat_at": vault.last_heartbeat_at.map(|t| t.to_rfc3339()),
             "last_heartbeat_error": vault.last_heartbeat_error,
             "pending_unseal": pending,
+            "db_encryption": db_encryption,
+            "plaintext_key_present": has_lingering_plaintext_master_key(
+                &state.database_url,
+                state.master_key_file.as_deref(),
+            ),
         }),
     ))
 }
@@ -1909,10 +2530,22 @@ pub(super) async fn zerogate_kms_unseal(
             lease_id,
             heartbeat_seconds,
         }) => {
-            state
-                .master_key
-                .unseal(key, true, lease_id.clone(), heartbeat_seconds);
-            state.zerogate.set_pending_unseal(None);
+            let plaintext_wiped = activate_vault_and_open_db(
+                &state,
+                key,
+                true,
+                lease_id.clone(),
+                heartbeat_seconds,
+            )
+            .await
+            .map_err(|e| {
+                V2ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_unlock_failed",
+                    format!("主密钥已解封，但解锁加密数据库失败: {e}"),
+                    &request_id,
+                )
+            })?;
             state.rate_limiter.record_success(&client_ip, "__kms_unseal__");
             let _ = state
                 .repo
@@ -1923,7 +2556,10 @@ pub(super) async fn zerogate_kms_unseal(
                     target_type: "system",
                     target_id: lease_id.as_deref().unwrap_or("kms"),
                     result: "success",
-                    detail: json!({ "method": "remote_kms" }),
+                    detail: json!({
+                        "method": "remote_kms",
+                        "plaintext_key_wiped": plaintext_wiped,
+                    }),
                     source_ip: &client_ip,
                     request_id: &request_id,
                 })
@@ -1934,6 +2570,7 @@ pub(super) async fn zerogate_kms_unseal(
                     "status": "unsealed",
                     "lease_id": lease_id,
                     "heartbeat_seconds": heartbeat_seconds,
+                    "plaintext_key_wiped": plaintext_wiped,
                 }),
             ))
         }
@@ -2018,8 +2655,22 @@ pub(super) async fn zerogate_kms_recover(
 
     match unwrap_offline_recovery_dek(&body.recovery_key, &cfg.kms_recovery_wrapped_dek) {
         Ok(key) => {
-            state.master_key.unseal(key, cfg.kms_enabled, None, 45);
-            state.zerogate.set_pending_unseal(None);
+            let plaintext_wiped = activate_vault_and_open_db(
+                &state,
+                key,
+                cfg.kms_enabled,
+                None,
+                45,
+            )
+            .await
+            .map_err(|e| {
+                V2ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_unlock_failed",
+                    format!("离线恢复密钥正确，但解锁加密数据库失败: {e}"),
+                    &request_id,
+                )
+            })?;
             state.rate_limiter.record_success(&client_ip, "__kms_recover__");
             let _ = state
                 .repo
@@ -2030,14 +2681,21 @@ pub(super) async fn zerogate_kms_recover(
                     target_type: "system",
                     target_id: "master-key",
                     result: "success",
-                    detail: json!({ "method": "break_glass_recovery_key" }),
+                    detail: json!({
+                        "method": "break_glass_recovery_key",
+                        "plaintext_key_wiped": plaintext_wiped,
+                    }),
                     source_ip: &client_ip,
                     request_id: &request_id,
                 })
                 .await;
             Ok(json_with_request_id(
                 &request_id,
-                json!({ "status": "unsealed", "method": "offline_recovery" }),
+                json!({
+                    "status": "unsealed",
+                    "method": "offline_recovery",
+                    "plaintext_key_wiped": plaintext_wiped,
+                }),
             ))
         }
         Err(err) => {
@@ -2080,26 +2738,20 @@ pub(super) async fn zerogate_kms_seal(
             &request_id,
         ));
     }
-    state
-        .master_key
-        .seal_and_zeroize(format!("管理员 {} 手动触发紧急密封自锁", user.username));
-    revoke_all_sessions_immediately(&state);
     let client_ip =
         effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
-    let _ = state
-        .repo
-        .append_audit_log(AuditLogEntry {
-            actor_user_id: Some(&user.id),
-            actor: &user.username,
-            action: "zerogate_kms_manual_seal",
-            target_type: "system",
-            target_id: "master-key",
-            result: "success",
-            detail: json!({}),
-            source_ip: &client_ip,
-            request_id: &request_id,
-        })
-        .await;
+    seal_vault_and_close_db(
+        &state,
+        format!("管理员 {} 手动触发紧急密封自锁", user.username),
+        Some(&user.id),
+        &user.username,
+        "zerogate_kms_manual_seal",
+        "master-key",
+        json!({}),
+        &client_ip,
+        &request_id,
+    )
+    .await;
     Ok(json_with_request_id(&request_id, json!({ "sealed": true })))
 }
 
@@ -2281,23 +2933,56 @@ pub(super) async fn zerogate_approval_wait(
     let mut reauth_elevated = false;
 
     if approval_status == "approved" {
-        if let Some(jwt) = data["approvalJwt"]
+        let jwt = data["approvalJwt"]
             .as_str()
             .or_else(|| data["approval_jwt"].as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            state
-                .zerogate
-                .verify_rs256_jwt(&cfg.normalized_issuer(), jwt, None)
-                .await
-                .map_err(|e| {
-                    V2ApiError::new(
-                        StatusCode::UNAUTHORIZED,
-                        "approval_jwt_invalid",
-                        format!("ZeroGate 审批令牌 RS256 验签失败: {e}"),
-                        &request_id,
-                    )
-                })?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                V2ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "approval_jwt_missing",
+                    "ZeroGate 审批响应缺少 RS256 签名的 approvalJwt，已拒绝放行",
+                    &request_id,
+                )
+            })?;
+        let claims = state
+            .zerogate
+            .verify_rs256_jwt(&cfg.normalized_issuer(), jwt, None)
+            .await
+            .map_err(|e| {
+                V2ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "approval_jwt_invalid",
+                    format!("ZeroGate 审批令牌 RS256 验签失败: {e}"),
+                    &request_id,
+                )
+            })?;
+        if let Some(typ) = claims["typ"].as_str() {
+            if typ != "zerogate.approval" {
+                return Err(V2ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "approval_jwt_type_mismatch",
+                    format!("ZeroGate 审批令牌类型不匹配: {typ}"),
+                    &request_id,
+                ));
+            }
+        }
+        if claims["decision"].as_str() != Some("approved") {
+            return Err(V2ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "approval_jwt_not_approved",
+                "ZeroGate 审批令牌 decision 非 approved，已拒绝放行",
+                &request_id,
+            ));
+        }
+        if claims["ticket_id"].as_str() != Some(ticket_id.trim()) {
+            return Err(V2ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "approval_jwt_ticket_mismatch",
+                "ZeroGate 审批令牌 ticket_id 与当前审批单不一致，已拒绝放行",
+                &request_id,
+            ));
         }
 
         // One-time consumption anti-replay check

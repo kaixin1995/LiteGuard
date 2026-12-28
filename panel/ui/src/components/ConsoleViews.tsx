@@ -42,6 +42,7 @@ import {
 import { AiButlerInboxCard } from "@/components/AiButlerBot";
 import { AiModelSettingsPanel } from "@/components/AiModelSettingsPanel";
 import { ZeroGateSettingsCard } from "@/components/ZeroGateSettingsCard";
+import { L2ReauthPanel } from "@/components/L2ReauthPanel";
 import {
   CheckStatusBadge,
   EventStatusBadge,
@@ -2765,39 +2766,21 @@ export function DefenseConsoleView({
                   <StatePanel loading={!commands.length && loading} error={error} empty={false} language={language} />
 
                   {reauthNeeded && canIssueCommand && (
-                    <form className="lg-card" onSubmit={submitReauthAndRetry}>
-                      <div className="lg-card-head">
-                        <h3>{text(language, "敏感操作二次验证", "Security Re-authentication")}</h3>
-                      </div>
-                      <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
-                        <div className="lg-filter-bar">
-                          <input
-                            className="lg-input"
-                            type="password"
-                            autoComplete="current-password"
-                            value={reauthPassword}
-                            onChange={(e) => setReauthPassword(e.target.value)}
-                            placeholder={translate(language, "currentPasswordLabel")}
-                            required
-                          />
-                          {currentUser?.totp_enabled && (
-                            <input
-                              className="lg-input mono"
-                              value={reauthMfaCode}
-                              onChange={(e) => setReauthMfaCode(e.target.value)}
-                              placeholder={translate(language, "totpCodePlaceholder")}
-                              required
-                            />
-                          )}
-                          <button className="lg-btn primary" type="submit" disabled={reauthBusy}>
-                            {text(language, "验证并下发", "Verify & Dispatch")}
-                          </button>
-                          <button className="lg-btn" type="button" onClick={() => setReauthNeeded(false)}>
-                            {translate(language, "cancelBtn")}
-                          </button>
-                        </div>
-                      </div>
-                    </form>
+                    <L2ReauthPanel
+                      language={language}
+                      title={text(language, "敏感操作二次验证", "Security Re-authentication")}
+                      actionTitle={text(language, `下发远程安全指令 (${cmdType})`, `Dispatch remote command (${cmdType})`)}
+                      actionDetail={`节点：${effectiveCmdNode}\n指令：${cmdType}${cmdIp ? ` (${cmdIp})` : ""}`}
+                      targetResource={effectiveCmdNode}
+                      riskLevel="high"
+                      submitLabel={text(language, "验证并下发", "Verify & Dispatch")}
+                      onVerified={async () => {
+                        setReauthNeeded(false);
+                        await onRefreshUser?.();
+                        await queuePendingCommand();
+                      }}
+                      onCancel={() => setReauthNeeded(false)}
+                    />
                   )}
 
                   {canIssueCommand && (

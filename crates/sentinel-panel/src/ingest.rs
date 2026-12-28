@@ -7,6 +7,9 @@ pub(super) async fn ingest(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, PanelApiError> {
+    if state.master_key.is_sealed() {
+        return Err(PanelApiError::new(StatusCode::LOCKED, "kms_sealed"));
+    }
     if body.len() > state.max_body_bytes {
         return Err(PanelApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,

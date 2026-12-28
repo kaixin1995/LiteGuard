@@ -44,6 +44,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyTextToClipboard, text } from "@/components/ConsoleCommon";
+import { L2ReauthPanel } from "@/components/L2ReauthPanel";
 import { emitToast } from "@/components/EmergencyAlertsCenter";
 import {
   approveBotProposalV2,
@@ -594,29 +595,22 @@ export function AiButlerProposalCard({
       )}
 
       {needReauth && (
-        <form onSubmit={(e) => void submitReauthAndApprove(e)} className="lg-prop-reauth">
-          <Lock size={14} style={{ color: "var(--lg-warn)", flexShrink: 0 }} />
-          <input
-            type="password"
-            className="lg-input"
-            style={{ width: 150, minHeight: 30, fontSize: 12 }}
-            placeholder={text(language, "当前登录密码", "Password")}
-            value={reauthPwd}
-            onChange={(e) => setReauthPwd(e.target.value)}
-            required
+        <div style={{ marginTop: 6 }}>
+          <L2ReauthPanel
+            language={language}
+            compact
+            actionTitle={proposal.title}
+            actionDetail={`${proposal.node_name ? `目标主机：${proposal.node_name}\n` : ""}${proposal.plain_reason || proposal.title}`}
+            targetResource={proposal.node_name || "liteguard-panel"}
+            riskLevel="high"
+            submitLabel={text(language, "验证并执行", "Verify & Run")}
+            onVerified={async () => {
+              setNeedReauth(false);
+              await doApprove();
+            }}
+            onCancel={() => setNeedReauth(false)}
           />
-          <input
-            type="text"
-            className="lg-input mono"
-            style={{ width: 130, minHeight: 30, fontSize: 12 }}
-            placeholder={text(language, "6位 TOTP 验证码", "TOTP 6-digit")}
-            value={reauthTotp}
-            onChange={(e) => setReauthTotp(e.target.value)}
-          />
-          <button type="submit" className="lg-btn sm primary" disabled={busy}>
-            {text(language, "验证并执行", "Verify & Run")}
-          </button>
-        </form>
+        </div>
       )}
     </div>
   );

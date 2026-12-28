@@ -1057,7 +1057,9 @@ pub(crate) async fn issue_signed_node_command(
             ));
         }
         if !session.recently_reauthenticated(now) {
-            let msg = if approval_active {
+            let msg = if approval_active && zg.approval_required_for_l2 {
+                "已启用强制 ZeroGate 手机审批，请先在手机端 ZeroGate 确认放行后再执行高风险远程指令"
+            } else if approval_active {
                 "需要最近 5 分钟内通过 ZeroGate 手机审批或二次口令/TOTP 确认才可执行高风险远程指令"
             } else {
                 "需要最近 5 分钟内二次口令/TOTP 确认才可执行高风险远程指令"

@@ -226,18 +226,28 @@ pub(super) async fn auth_status(
     headers: HeaderMap,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
-    let user_count = state
-        .repo
-        .count_users()
-        .await
-        .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?;
     let zg = state.zerogate.config();
     let vault = state.master_key.status();
     let pending_unseal = state.zerogate.pending_unseal();
+    let initialized = if vault.sealed {
+        true
+    } else {
+        state
+            .repo
+            .count_users()
+            .await
+            .map_err(|err| V2ApiError::from_panel_error(err, &request_id))?
+            > 0
+    };
+    let db_enc = {
+        let guard = state.repo.connection.lock().ok();
+        let conn_ref = if vault.sealed { None } else { guard.as_deref() };
+        super::repository::db_encryption_status_json(&state.database_url, conn_ref)
+    };
     Ok(json_with_request_id(
         &request_id,
         json!({
-            "initialized": user_count > 0,
+            "initialized": initialized,
             "https_required": !state.allow_insecure_http,
             "legacy_token_enabled": state.legacy_token_enabled,
             "server_time": Utc::now().to_rfc3339(),
@@ -251,6 +261,11 @@ pub(super) async fn auth_status(
                 "sealed_reason": vault.sealed_reason,
                 "has_recovery_wrap": !zg.kms_recovery_wrapped_dek.is_empty(),
                 "pending_unseal": pending_unseal,
+                "db_encryption": db_enc,
+                "plaintext_key_present": super::zerogate_v2::has_lingering_plaintext_master_key(
+                    &state.database_url,
+                    state.master_key_file.as_deref(),
+                ),
             }
         }),
     ))
@@ -1839,6 +1854,15 @@ pub(super) async fn auth_reauth(
     let request_id = request_id_from_headers(&headers);
     let (user, session) =
         require_session_write(&state, remote_addr.ip(), &headers, &request_id, true).await?;
+    let zg = state.zerogate.config();
+    if zg.approval_enabled && zg.approval_required_for_l2 && zg.has_credentials() {
+        return Err(V2ApiError::new(
+            StatusCode::FORBIDDEN,
+            "zerogate_approval_required",
+            "已启用「高危操作强制 ZeroGate 手机审批」，禁止使用本地密码/TOTP 跳过手机确认，请通过 ZeroGate 手机端批准",
+            &request_id,
+        ));
+    }
     let client_ip =
         effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
     let now_ts = Utc::now().timestamp();

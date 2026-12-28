@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { EventStatusBadge, SeverityBadge, text } from "@/components/ConsoleCommon";
+import { L2ReauthPanel } from "@/components/L2ReauthPanel";
 import {
   PanelApiError,
   fetchNodeProcessesV2,
@@ -788,40 +789,27 @@ export function NodeProcessesPanel({
               {killError && <div className="lg-notice danger">{killError}</div>}
 
               {needReauth ? (
-                <form onSubmit={submitReauthAndKill} style={{ display: "grid", gap: 8, borderTop: "1px solid var(--lg-border)", paddingTop: 10 }}>
-                  <strong style={{ fontSize: 12.5 }}>
-                    {text(language, "二次身份验证（验证后自动执行结束进程）", "Re-authenticate to Proceed")}
-                  </strong>
-                  <input
-                    className="lg-input"
-                    type="password"
-                    required
-                    value={reauthPassword}
-                    onChange={(e) => setReauthPassword(e.target.value)}
-                    placeholder={text(language, "当前账户密码", "Current password")}
+                <div style={{ borderTop: "1px solid var(--lg-border)", paddingTop: 10 }}>
+                  <L2ReauthPanel
+                    language={language}
+                    compact
+                    dangerSubmit
+                    actionTitle={text(
+                      language,
+                      `结束 ${nodeName} 进程 ${killTarget.name} (PID ${killTarget.pid})`,
+                      `Terminate ${killTarget.name} (PID ${killTarget.pid}) on ${nodeName}`,
+                    )}
+                    actionDetail={`目标节点：${nodeName}\n进程：${killTarget.name} (PID ${killTarget.pid})\n信号：SIG${killSignal}`}
+                    targetResource={nodeName}
+                    riskLevel="high"
+                    submitLabel={text(language, "验证并结束进程", "Verify & Terminate")}
+                    onVerified={async () => {
+                      setNeedReauth(false);
+                      await executeKill(killTarget, killSignal);
+                    }}
+                    onCancel={() => setKillTarget(null)}
                   />
-                  <input
-                    className="lg-input mono"
-                    value={reauthMfa}
-                    onChange={(e) => setReauthMfa(e.target.value)}
-                    placeholder={text(language, "TOTP 6 位验证码（如已开启）", "6-digit TOTP code (if enabled)")}
-                  />
-                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                    <button
-                      type="button"
-                      className="lg-btn sm"
-                      disabled={reauthBusy}
-                      onClick={() => setKillTarget(null)}
-                    >
-                      {text(language, "取消", "Cancel")}
-                    </button>
-                    <button type="submit" className="lg-btn sm danger" disabled={reauthBusy}>
-                      {reauthBusy
-                        ? text(language, "验证执行中…", "Verifying…")
-                        : text(language, "验证并结束进程", "Verify & Terminate")}
-                    </button>
-                  </div>
-                </form>
+                </div>
               ) : (
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                   <button

@@ -1066,6 +1066,9 @@ pub(super) fn spawn_notification_worker(state: AppState) {
         let mut interval = tokio::time::interval(StdDuration::from_secs(5));
         loop {
             interval.tick().await;
+            if state.master_key.is_sealed() {
+                continue;
+            }
             if let Err(err) = process_pending_notification_jobs(&state).await {
                 warn!(error = %err, "notification dispatch cycle encountered error");
             }

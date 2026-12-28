@@ -221,6 +221,18 @@ impl MasterKey {
         &self.bytes
     }
 
+    /// Derive a domain-separated 256-bit raw SQLCipher database key (`x'<64-hex>'`)
+    /// from the 32-byte MasterKey so SQLCipher encrypts the entire `panel.db` with
+    /// AES-256-CBC + HMAC-SHA512 using a key cryptographically independent from
+    /// ChaCha20-Poly1305 field-level encryption.
+    pub(crate) fn derive_sqlcipher_hex_key(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"liteguard-panel-sqlcipher-v1:");
+        hasher.update(self.bytes);
+        let digest = hasher.finalize();
+        format!("x'{}'", hex_encode(&digest))
+    }
+
     pub(crate) fn zeroize(&mut self) {
         for slot in &mut self.bytes {
             // SAFETY: slot is a valid mutable reference to an initialized u8.
@@ -442,6 +454,10 @@ impl MasterKeyVault {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("面板主密钥当前处于密封锁定状态 (423 Locked)"))?;
         Ok(*key.as_bytes())
+    }
+
+    pub(crate) fn export_master_key(&self) -> anyhow::Result<MasterKey> {
+        Ok(MasterKey::from_bytes(self.export_bytes()?))
     }
 
     pub(crate) fn mark_kms_managed(&self, lease_id: Option<String>, heartbeat_seconds: u64) {

@@ -3,6 +3,7 @@
 import {
   Check,
   Copy,
+  Database,
   KeyRound,
   Lock,
   RefreshCw,
@@ -13,11 +14,14 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { text } from "@/components/ConsoleCommon";
+import { invalidateZeroGateStatusCache, L2ReauthPanel } from "@/components/L2ReauthPanel";
 import {
   cancelZeroGateApprovalV2,
   enableZeroGateKmsV2,
   fetchZeroGateConfigV2,
+  PanelApiError,
   requestZeroGateApprovalV2,
+  rotateZeroGateKmsDekV2,
   sealZeroGateKmsV2,
   testZeroGateConnectionV2,
   updateZeroGateConfigV2,
@@ -62,6 +66,7 @@ export function ZeroGateSettingsCard({
   } | null>(null);
 
   const [kmsBusy, setKmsBusy] = useState(false);
+  const [needRotateReauth, setNeedRotateReauth] = useState(false);
   const [recoveryKeyOnce, setRecoveryKeyOnce] = useState("");
   const [copiedKey, setCopiedKey] = useState<string>("");
 
@@ -134,6 +139,7 @@ export function ZeroGateSettingsCard({
         kms_host_name: kmsHostName.trim(),
       });
       setNotice(text(language, "ZeroGate 零信任配置已保存生效。", "ZeroGate configuration saved."));
+      invalidateZeroGateStatusCache();
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -190,6 +196,50 @@ export function ZeroGateSettingsCard({
     } finally {
       setKmsBusy(false);
     }
+  }
+
+  async function executeRotateDek() {
+    setKmsBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await rotateZeroGateKmsDekV2();
+      setNeedRotateReauth(false);
+      setRecoveryKeyOnce(res.offline_recovery_key);
+      const totalSecrets = Object.values(res.reencrypted_counts || {}).reduce((a, b) => a + b, 0);
+      setNotice(
+        text(
+          language,
+          `主密钥 DEK 轮换完成（新 Key ID: ${res.key_id}，重加密 ${totalSecrets} 条密钥记录${res.sqlcipher_rekeyed ? " + SQLCipher 全库重加密完成" : ""}${res.plaintext_key_wiped ? " + 残留明文密钥已彻底擦除" : ""}）。历史旧密钥与旧恢复码已彻底作废，请立即离线保存下方全新恢复密钥！`,
+          `DEK rotated (Key ID: ${res.key_id}, ${totalSecrets} secrets re-encrypted${res.sqlcipher_rekeyed ? ", SQLCipher rekeyed" : ""}). Save the new one-time offline recovery key immediately!`,
+        ),
+      );
+      invalidateZeroGateStatusCache();
+      await load();
+    } catch (err) {
+      if (err instanceof PanelApiError && err.code === "reauth_required") {
+        setNeedRotateReauth(true);
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setKmsBusy(false);
+    }
+  }
+
+  async function handleRotateDek() {
+    if (
+      !window.confirm(
+        text(
+          language,
+          "确定轮换面板主密钥 (DEK) 吗？\n\n系统将生成全新 32 字节随机主密钥、重加密数据库内全部核心密钥与 SQLCipher 整库，并向 ZeroGate 重新封装。轮换后所有旧密钥与旧恢复码将永久失效！",
+          "Rotate panel Master Key (DEK)? Generates a brand-new 32-byte key, re-encrypts all DB secrets & SQLCipher DB, and invalidates the previous key and recovery code.",
+        ),
+      )
+    ) {
+      return;
+    }
+    await executeRotateDek();
   }
 
   async function handleManualSeal() {
@@ -527,8 +577,28 @@ export function ZeroGateSettingsCard({
           {cfg?.kms_enabled && (
             <div className="lg-kpi-grid">
               <div className="lg-kpi-card">
-                <span className="lg-kpi-label">KMS Key ID</span>
-                <strong className="mono" style={{ fontSize: 13 }}>{cfg.kms_key_id || "-"}</strong>
+                <span className="lg-kpi-label" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <Database size={12} /> {text(language, "数据库加密等级", "DB Encryption")}
+                </span>
+                <strong style={{ fontSize: 13, color: cfg.db_encryption?.db_encrypted_on_disk ? "var(--lg-ok)" : "var(--lg-warn)" }}>
+                  {cfg.db_encryption?.db_encrypted_on_disk
+                    ? text(language, "SQLCipher 全库加密", "SQLCipher Full-DB")
+                    : text(language, "仅字段级加密", "Field-Level Only")}
+                </strong>
+                <span className="lg-kpi-sub">
+                  {cfg.db_encryption?.db_encrypted_on_disk
+                    ? `AES-256-CBC + HMAC-SHA512${cfg.db_encryption?.cipher_version ? ` (v${cfg.db_encryption.cipher_version})` : ""}`
+                    : text(language, "需使用带 sqlcipher 特性的服务端编译版本", "Requires sqlcipher-enabled panel build")}
+                </span>
+              </div>
+              <div className="lg-kpi-card">
+                <span className="lg-kpi-label">{text(language, "磁盘明文主密钥", "Disk Plaintext Key")}</span>
+                <strong style={{ fontSize: 13, color: cfg.plaintext_key_present ? "var(--lg-danger)" : "var(--lg-ok)" }}>
+                  {cfg.plaintext_key_present
+                    ? text(language, "检测到残留！请立即轮换", "Residual Found!")
+                    : text(language, "已彻底擦除（零明文）", "Wiped (Zero Disk Key)")}
+                </strong>
+                <span className="lg-kpi-sub">KMS Key ID: <code className="mono">{cfg.kms_key_id || "-"}</code></span>
               </div>
               <div className="lg-kpi-card">
                 <span className="lg-kpi-label">{text(language, "租约心跳", "Heartbeat")}</span>
@@ -550,6 +620,23 @@ export function ZeroGateSettingsCard({
             </div>
           )}
 
+          {needRotateReauth && (
+            <L2ReauthPanel
+              language={language}
+              title={text(language, "轮换主密钥 (DEK) 身份确认", "Verify Identity to Rotate DEK")}
+              actionTitle={text(language, "轮换 LiteGuard 面板主密钥 (DEK) 并重加密全库", "Rotate LiteGuard Master Key (DEK)")}
+              actionDetail={text(
+                language,
+                "生成全新 32 字节主密钥，原子重加密所有节点凭据/Ed25519私钥/AI密钥与 SQLCipher 整库，彻底作废旧密钥。",
+                "Generate new 32-byte DEK, re-encrypt all secrets and SQLCipher DB, invalidate old key.",
+              )}
+              riskLevel="critical"
+              targetResource="liteguard-panel-kms"
+              onVerified={() => executeRotateDek()}
+              onCancel={() => setNeedRotateReauth(false)}
+            />
+          )}
+
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
             <button
               className="lg-btn primary"
@@ -559,9 +646,20 @@ export function ZeroGateSettingsCard({
             >
               <ShieldCheck size={14} />
               {cfg?.kms_enabled
-                ? text(language, "重新封装 KMS 密钥并轮换恢复密钥", "Re-wrap KMS & Rotate Recovery Key")
+                ? text(language, "重新封装当前 KMS 密钥", "Re-wrap Current KMS Key")
                 : text(language, "一键启用 ZeroGate KMS 防拖库", "Enable ZeroGate KMS Protection")}
             </button>
+            {cfg?.kms_enabled && (
+              <button
+                className="lg-btn"
+                type="button"
+                disabled={kmsBusy}
+                onClick={() => void handleRotateDek()}
+              >
+                <KeyRound size={14} />
+                {text(language, "轮换全新主密钥 (DEK) 并重加密全库", "Rotate Brand-New DEK & Re-encrypt DB")}
+              </button>
+            )}
             {cfg?.kms_enabled && (
               <button
                 className="lg-btn danger"
@@ -656,7 +754,11 @@ export function ZeroGateSettingsCard({
                 disabled={!approvalEnabled}
                 onChange={(e) => setApprovalRequiredForL2(e.target.checked)}
               />
-              {text(language, "L2 极高危操作优先使用 ZeroGate 手机审批", "Prefer ZeroGate mobile approval for L2 actions")}
+              {text(
+                language,
+                "L2 高危操作强制使用 ZeroGate 手机审批（禁用本地密码/TOTP 绕过）",
+                "Enforce ZeroGate mobile approval for L2 actions (disable local password/TOTP bypass)",
+              )}
             </label>
             <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
               <span>{text(language, "推送通道：", "Channel:")}</span>

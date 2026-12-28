@@ -17,6 +17,14 @@ export interface AuthUser {
   updated_at?: string;
 }
 
+export interface ZeroGateDbEncryptionStatus {
+  sqlcipher_compiled: boolean;
+  file_backed: boolean;
+  db_encrypted_on_disk: boolean;
+  cipher_version?: string | null;
+  algorithm?: string;
+}
+
 export interface ZeroGatePublicStatus {
   oidc_enabled: boolean;
   oidc_only: boolean;
@@ -26,6 +34,8 @@ export interface ZeroGatePublicStatus {
   kms_sealed: boolean;
   sealed_reason?: string | null;
   has_recovery_wrap: boolean;
+  plaintext_key_present?: boolean;
+  db_encryption?: ZeroGateDbEncryptionStatus;
   pending_unseal?: {
     ticket_id: string;
     challenge_code: string;
@@ -51,6 +61,8 @@ export interface ZeroGateConfigResponse {
   kms_host_name: string;
   kms_key_id: string;
   has_recovery_wrap: boolean;
+  plaintext_key_present?: boolean;
+  db_encryption?: ZeroGateDbEncryptionStatus;
   vault: {
     sealed: boolean;
     kms_managed: boolean;

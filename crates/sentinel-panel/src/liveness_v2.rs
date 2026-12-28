@@ -594,6 +594,9 @@ pub(crate) fn spawn_node_liveness_monitor(state: AppState) {
         ticker.tick().await; // skip immediate boot tick
         loop {
             ticker.tick().await;
+            if state.master_key.is_sealed() {
+                continue;
+            }
             let now = Utc::now();
             let policy = state
                 .liveness_policy

@@ -1,24 +1,310 @@
 use super::*;
 
+pub(crate) const SQLITE_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+pub(crate) fn is_sqlite_file_backed(url: &str) -> bool {
+    let path = sqlite_path_from_url(url);
+    path != ":memory:" && !path.starts_with("file::memory:")
+}
+
+pub(crate) fn sqlite_file_is_plaintext(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    std::io::Read::read_exact(&mut file, &mut header).is_ok() && &header == SQLITE_PLAINTEXT_HEADER
+}
+
+pub(crate) fn sqlite_file_is_encrypted(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 16 {
+        return false;
+    }
+    !sqlite_file_is_plaintext(path)
+}
+
+pub(crate) fn sqlcipher_compiled() -> bool {
+    cfg!(feature = "sqlcipher")
+}
+
+#[cfg(feature = "sqlcipher")]
+pub(crate) fn escape_sql_single_quotes(raw: &str) -> String {
+    raw.replace('\'', "''")
+}
+
+#[cfg(feature = "sqlcipher")]
+pub(crate) fn apply_sqlcipher_key_pragma(conn: &Connection, hex_key: &str) -> Result<()> {
+    let escaped = escape_sql_single_quotes(hex_key);
+    conn.execute_batch(&format!("PRAGMA key = \"{escaped}\";"))
+        .context("failed to apply SQLCipher PRAGMA key")?;
+    Ok(())
+}
+
+#[cfg(feature = "sqlcipher")]
+pub(crate) fn rekey_sqlcipher_connection(conn: &Connection, new_hex_key: &str) -> Result<()> {
+    let escaped = escape_sql_single_quotes(new_hex_key);
+    conn.execute_batch(&format!(
+        "PRAGMA wal_checkpoint(TRUNCATE);
+         PRAGMA journal_mode = DELETE;
+         PRAGMA rekey = \"{escaped}\";
+         PRAGMA journal_mode = WAL;
+         PRAGMA wal_checkpoint(TRUNCATE);"
+    ))
+    .context("failed to rekey SQLCipher database")?;
+    Ok(())
+}
+
+#[cfg(not(feature = "sqlcipher"))]
+#[allow(dead_code)]
+pub(crate) fn rekey_sqlcipher_connection(_conn: &Connection, _new_hex_key: &str) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn query_sqlcipher_version(conn: &Connection) -> Option<String> {
+    conn.query_row("PRAGMA cipher_version;", [], |r| r.get::<_, String>(0))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn db_encryption_status_json(database_url: &str, conn: Option<&Connection>) -> Value {
+    let file_backed = is_sqlite_file_backed(database_url);
+    let path_str = sqlite_path_from_url(database_url);
+    let path = Path::new(&path_str);
+    let db_encrypted_on_disk = file_backed && sqlite_file_is_encrypted(path);
+    let cipher_version = conn.and_then(query_sqlcipher_version);
+    json!({
+        "sqlcipher_compiled": sqlcipher_compiled(),
+        "file_backed": file_backed,
+        "db_encrypted_on_disk": db_encrypted_on_disk,
+        "cipher_version": cipher_version,
+        "algorithm": if db_encrypted_on_disk { "SQLCipher 4 (AES-256-CBC + HMAC-SHA512)" } else { "field-level ChaCha20-Poly1305" },
+    })
+}
+
+fn apply_standard_sqlite_pragmas(conn: &Connection, path: &str, encrypted: bool) -> Result<()> {
+    let temp_store = if encrypted { "MEMORY" } else { "FILE" };
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA journal_mode = WAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -1024;
+         PRAGMA temp_store = {temp_store};
+         PRAGMA journal_size_limit = 8388608;
+         PRAGMA mmap_size = 0;"
+    ))
+    .with_context(|| format!("configure sqlite pragmas: {path}"))?;
+    Ok(())
+}
+
+#[cfg(feature = "sqlcipher")]
+fn secure_wipe_header_and_remove(path: &Path) {
+    if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
+        use std::io::Write;
+        let zeros = vec![0u8; 64 * 1024];
+        let _ = file.write_all(&zeros);
+        let _ = file.sync_all();
+    }
+    let _ = fs::remove_file(path);
+}
+
+/// Atomically migrate an existing legacy plaintext SQLite file to a SQLCipher 4 encrypted database
+/// using `sqlcipher_export`, verifying `PRAGMA quick_check` and table count BEFORE swapping files
+/// and securely wiping the old plaintext file.
+#[cfg(feature = "sqlcipher")]
+fn migrate_plaintext_sqlite_to_sqlcipher(path: &Path, hex_key: &str) -> Result<()> {
+    let path_str = path.to_string_lossy().to_string();
+    let tmp_enc = PathBuf::from(format!("{path_str}.sqlcipher.tmp"));
+    let old_plain = PathBuf::from(format!("{path_str}.plaintext.migrating"));
+    for stale in [&tmp_enc, &old_plain] {
+        if stale.exists() {
+            let _ = fs::remove_file(stale);
+        }
+    }
+
+    let orig_table_count: i64 = {
+        let plain_conn = Connection::open(path)
+            .with_context(|| format!("open plaintext sqlite for SQLCipher migration: {path_str}"))?;
+        plain_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let qc: String = plain_conn.query_row("PRAGMA quick_check;", [], |r| r.get(0))?;
+        if !qc.eq_ignore_ascii_case("ok") {
+            return Err(anyhow!(
+                "refusing SQLCipher migration: plaintext database quick_check failed ({qc})"
+            ));
+        }
+        let table_count: i64 = plain_conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+            [],
+            |r| r.get(0),
+        )?;
+        let escaped_tmp = escape_sql_single_quotes(&tmp_enc.to_string_lossy());
+        let escaped_key = escape_sql_single_quotes(hex_key);
+        plain_conn
+            .execute_batch(&format!(
+                "ATTACH DATABASE '{escaped_tmp}' AS encrypted KEY \"{escaped_key}\";
+                 SELECT sqlcipher_export('encrypted');
+                 DETACH DATABASE encrypted;"
+            ))
+            .context("sqlcipher_export failed during plaintext->SQLCipher migration")?;
+        table_count
+    };
+
+    // Verify exported file is genuinely encrypted, readable with key, intact, and preserves all tables.
+    if sqlite_file_is_plaintext(&tmp_enc) || !sqlite_file_is_encrypted(&tmp_enc) {
+        let _ = fs::remove_file(&tmp_enc);
+        return Err(anyhow!(
+            "SQLCipher migration verification failed: output file still appears plaintext"
+        ));
+    }
+    {
+        let verify_conn = Connection::open(&tmp_enc)?;
+        apply_sqlcipher_key_pragma(&verify_conn, hex_key)?;
+        let qc: String = verify_conn.query_row("PRAGMA quick_check;", [], |r| r.get(0))?;
+        if !qc.eq_ignore_ascii_case("ok") {
+            let _ = fs::remove_file(&tmp_enc);
+            return Err(anyhow!(
+                "SQLCipher migration verification failed: encrypted quick_check={qc}"
+            ));
+        }
+        let enc_table_count: i64 = verify_conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+            [],
+            |r| r.get(0),
+        )?;
+        if enc_table_count != orig_table_count {
+            let _ = fs::remove_file(&tmp_enc);
+            return Err(anyhow!(
+                "SQLCipher migration table count mismatch: orig={orig_table_count}, enc={enc_table_count}"
+            ));
+        }
+    }
+
+    // Remove legacy plaintext WAL/SHM before atomic swap (no connections are open).
+    for suffix in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{path_str}{suffix}"));
+        if side.exists() {
+            secure_wipe_header_and_remove(&side);
+        }
+    }
+    fs::rename(path, &old_plain)
+        .with_context(|| format!("stage legacy plaintext db {path_str}"))?;
+    if let Err(err) = fs::rename(&tmp_enc, path) {
+        let _ = fs::rename(&old_plain, path);
+        let _ = fs::remove_file(&tmp_enc);
+        return Err(anyhow!("atomic rename of SQLCipher database failed: {err}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    // Securely wipe header and delete legacy plaintext file so zero plaintext copy remains on disk.
+    secure_wipe_header_and_remove(&old_plain);
+    tracing::info!(
+        path = %path_str,
+        tables = orig_table_count,
+        "successfully migrated panel.db from plaintext SQLite to SQLCipher 4 full-database encryption"
+    );
+    Ok(())
+}
+
 impl Repository {
-    pub(super) async fn connect(_backend: DatabaseBackend, url: &str) -> Result<Self> {
-        let path = sqlite_path_from_url(url);
-        let connection =
-            Connection::open(&path).with_context(|| format!("connect sqlite database: {path}"))?;
-        connection
-            .execute_batch(
-                "PRAGMA foreign_keys = ON;
-                 PRAGMA journal_mode = WAL;
-                 PRAGMA busy_timeout = 5000;
-                 PRAGMA cache_size = -1024;
-                 PRAGMA temp_store = FILE;
-                 PRAGMA journal_size_limit = 8388608;
-                 PRAGMA mmap_size = 0;",
-            )
-            .with_context(|| format!("configure sqlite pragmas: {path}"))?;
+    /// Open an empty in-memory placeholder used while ZeroGate KMS is sealed (423 Locked),
+    /// ensuring the encrypted `panel.db` on disk is never opened or decrypted in RAM until unseal.
+    pub(super) fn sealed_placeholder() -> Result<Self> {
+        let connection = Connection::open_in_memory()
+            .context("open in-memory sealed placeholder sqlite connection")?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
+    }
+
+    pub(super) fn open_connection_with_key(
+        url: &str,
+        master_key: Option<&auth_v2::MasterKey>,
+    ) -> Result<Connection> {
+        let path_str = sqlite_path_from_url(url);
+        let file_backed = is_sqlite_file_backed(url);
+
+        #[cfg(feature = "sqlcipher")]
+        if file_backed {
+            if let Some(mk) = master_key {
+                let path = Path::new(&path_str);
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                let hex_key = mk.derive_sqlcipher_hex_key();
+                if path.exists() && sqlite_file_is_plaintext(path) {
+                    migrate_plaintext_sqlite_to_sqlcipher(path, &hex_key)?;
+                }
+                let connection = Connection::open(&path_str)
+                    .with_context(|| format!("connect sqlcipher database: {path_str}"))?;
+                apply_sqlcipher_key_pragma(&connection, &hex_key)?;
+                // Verify key immediately so wrong keys fail fast with a clear error.
+                connection
+                    .query_row("SELECT count(*) FROM sqlite_master;", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "failed to unlock SQLCipher database {path_str} (wrong master key or corrupted file)"
+                        )
+                    })?;
+                apply_standard_sqlite_pragmas(&connection, &path_str, true)?;
+                return Ok(connection);
+            }
+        }
+
+        let _ = (file_backed, master_key);
+        let connection = Connection::open(&path_str)
+            .with_context(|| format!("connect sqlite database: {path_str}"))?;
+        apply_standard_sqlite_pragmas(&connection, &path_str, false)?;
+        Ok(connection)
+    }
+
+    pub(super) async fn connect_with_key(
+        _backend: DatabaseBackend,
+        url: &str,
+        master_key: Option<&auth_v2::MasterKey>,
+    ) -> Result<Self> {
+        let connection = Self::open_connection_with_key(url, master_key)?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) async fn connect(backend: DatabaseBackend, url: &str) -> Result<Self> {
+        Self::connect_with_key(backend, url, None).await
+    }
+
+    /// Replace the live SQLite connection handle atomically (used on KMS unseal to attach the
+    /// decrypted SQLCipher database handle).
+    pub(crate) fn swap_connection(&self, next: Connection) -> Result<()> {
+        let mut guard = self
+            .connection
+            .lock()
+            .map_err(|err| anyhow!("sqlite connection lock poisoned: {err}"))?;
+        let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+        *guard = next;
+        Ok(())
+    }
+
+    /// Close the file-backed SQLite/SQLCipher handle and drop all in-memory page caches & cipher
+    /// state immediately when ZeroGate KMS seals/freezes the vault.
+    pub(crate) fn seal_and_close_file_db(&self, database_url: &str) {
+        if !is_sqlite_file_backed(database_url) {
+            return;
+        }
+        if let Ok(mut guard) = self.connection.lock() {
+            let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+            if let Ok(placeholder) = Connection::open_in_memory() {
+                *guard = placeholder;
+            }
+        }
+        sentinel_core::mem_tune::trim_heap_to_os();
     }
 
     pub(super) async fn init_schema(&self) -> Result<()> {

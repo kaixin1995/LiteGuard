@@ -423,10 +423,16 @@ async fn require_admin_release_write(
         ));
     }
     if !session.recently_reauthenticated(Utc::now()) {
+        let zg = state.zerogate.config();
+        let msg = if zg.approval_enabled && zg.approval_required_for_l2 && zg.has_credentials() {
+            "已启用强制 ZeroGate 手机审批，请先在手机端 ZeroGate 确认放行后再变更中心分发安装包"
+        } else {
+            "需要最近 5 分钟内二次口令/TOTP 确认才可变更中心分发安装包"
+        };
         return Err(V2ApiError::new(
             StatusCode::FORBIDDEN,
             "reauth_required",
-            "需要最近 5 分钟内二次口令/TOTP 确认才可变更中心分发安装包",
+            msg,
             request_id,
         ));
     }
@@ -601,6 +607,14 @@ async fn verify_valid_enrollment_bearer(
     headers: &HeaderMap,
     request_id: &str,
 ) -> Result<(Option<String>, String), V2ApiError> {
+    if state.master_key.is_sealed() {
+        return Err(V2ApiError::new(
+            StatusCode::LOCKED,
+            "kms_sealed",
+            "面板主密钥当前处于密封锁定状态，请先完成 ZeroGate KMS 解封",
+            request_id,
+        ));
+    }
     let client_ip = effective_client_ip(remote_ip, headers, &state.trusted_proxies).to_string();
     let now = Utc::now();
     if let Err(retry) = state

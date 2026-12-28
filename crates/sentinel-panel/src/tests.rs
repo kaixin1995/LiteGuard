@@ -7665,3 +7665,283 @@ async fn at_v0130_cve_l1_autopatch_and_l2_reauth_gate_e2e() {
     assert_eq!(prop_tier, "L2");
     assert_eq!(prop_status, "pending");
 }
+
+#[tokio::test]
+async fn at_v0132_zerogate_reauth_lockdown_dek_rotation_key_wipe_and_sealed_boot_e2e() {
+    let state = test_state(None);
+    state.repo.init_schema().await.expect("schema");
+    let app = build_router(
+        state.clone(),
+        Path::new(crate::DEFAULT_WEB_DIR),
+        128 * 1024,
+        1024 * 1024,
+    );
+
+    // 1. Initialize admin
+    let (init_token, _) = state.repo.create_init_token().await.unwrap();
+    let (st, init_headers, init_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/init",
+        None,
+        None,
+        Some(json!({
+            "init_token": init_token,
+            "username": "admin",
+            "password": "StrongPassword!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie = extract_session_cookie(&init_headers);
+    let csrf = init_body["csrf_token"].as_str().unwrap().to_string();
+
+    // 2. Enable ZeroGate OIDC + mandatory L2 mobile approval
+    let (st_upd, _, _) = send_req(
+        &app,
+        "PUT",
+        "/api/v2/zerogate/config",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "issuer_url": "https://auth.example.com",
+            "client_id": "lg-client",
+            "client_secret": "super-secret-value",
+            "oidc_enabled": true,
+            "oidc_only": true,
+            "approval_enabled": true,
+            "approval_channel": "feishu",
+            "approval_required_for_l2": true
+        })),
+    )
+    .await;
+    assert_eq!(st_upd, StatusCode::OK);
+
+    // 3. CRITICAL: Local password+TOTP reauth MUST be blocked with 403 zerogate_approval_required!
+    let (st_reauth, _, reauth_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/auth/reauth",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "current_password": "StrongPassword!2026",
+            "mfa_code": ""
+        })),
+    )
+    .await;
+    assert_eq!(st_reauth, StatusCode::FORBIDDEN);
+    assert_eq!(reauth_body["code"], json!("zerogate_approval_required"));
+
+    // 4. Populate ALL 6 AEAD-encrypted secret tables and verify atomic DEK rotation!
+    let old_key = state.master_key.export_master_key().unwrap();
+    let now = Utc::now().to_rfc3339();
+    let admin_id = init_body["user"]["id"].as_str().unwrap().to_string();
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        let totp_ct = old_key.encrypt_with_aad(&format!("totp:{admin_id}"), b"TOTP-RAW-SECRET-20B!").unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO user_totp (user_id, secret_ciphertext, enabled, last_used_step, created_at) VALUES (?1, ?2, 1, 0, ?3)",
+            rusqlite::params![admin_id, totp_ct, now],
+        )
+        .unwrap();
+
+        let ctrl_ct = old_key.encrypt_with_aad("control-ed25519:default", b"ED25519-PKCS8-MOCK").unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO control_signing_keys (id, pkcs8_ciphertext, public_key_hex, created_at) VALUES ('default', ?1, 'deadbeef', ?2)",
+            rusqlite::params![ctrl_ct, now],
+        )
+        .unwrap();
+
+        let node_ct = old_key.encrypt_with_aad("node-cred:node-1:k-1", b"NODE-HMAC-SECRET").unwrap();
+        conn.execute(
+            "INSERT INTO node_credentials (id, node_id, key_id, secret_ciphertext, status, created_at) VALUES ('nc-1', 'node-1', 'k-1', ?1, 'active', ?2)",
+            rusqlite::params![node_ct, now],
+        )
+        .unwrap();
+
+        let ai_ct = old_key.encrypt_with_aad("ai-provider:ai-1", b"sk-test-ai-key").unwrap();
+        conn.execute(
+            "INSERT INTO ai_providers (id, name, protocol, base_url, model, api_key_cipher, created_at, updated_at) VALUES ('ai-1', 'test-ai', 'openai', 'https://api.example.com', 'gpt', ?1, ?2, ?2)",
+            rusqlite::params![ai_ct, now],
+        )
+        .unwrap();
+
+        let notify_ct = old_key.encrypt_with_aad("notify:ch-1", b"{\"token\":\"bot-secret\"}").unwrap();
+        conn.execute(
+            "INSERT INTO notification_channels (id, name, kind, config_ciphertext, min_severity, categories_json, dedup_window_seconds, enabled, created_at, updated_at) VALUES ('ch-1', 'tg', 'telegram', ?1, 'high', '[]', 300, 1, ?2, ?2)",
+            rusqlite::params![notify_ct, now],
+        )
+        .unwrap();
+
+        let intel_ct = old_key.encrypt_with_aad("intel-feed:if-1", b"intel-api-key-999").unwrap();
+        conn.execute(
+            "INSERT INTO threat_intel_feeds (id, name, provider_kind, url, api_key_cipher, enabled, sync_interval_seconds, created_at, updated_at) VALUES ('if-1', 'abuseipdb', 'custom', 'https://intel.example.com', ?1, 1, 3600, ?2, ?2)",
+            rusqlite::params![intel_ct, now],
+        )
+        .unwrap();
+    }
+
+    let new_key = super::auth_v2::MasterKey::random();
+    let counts = {
+        let conn = state.repo.connection.lock().unwrap();
+        let (counts, _) = super::zerogate_v2::reencrypt_all_db_secrets(
+            &conn,
+            &state.database_url,
+            &old_key,
+            &new_key,
+        )
+        .expect("reencrypt_all_db_secrets should succeed");
+        counts
+    };
+    assert_eq!(counts.get("user_totp"), Some(&1));
+    assert_eq!(counts.get("control_signing_keys"), Some(&1));
+    assert_eq!(counts.get("node_credentials"), Some(&1));
+    assert_eq!(counts.get("ai_providers"), Some(&1));
+    assert_eq!(counts.get("notification_channels"), Some(&1));
+    assert_eq!(counts.get("threat_intel_feeds"), Some(&1));
+
+    // Verify OLD key can NO LONGER decrypt ANY table, while NEW key decrypts EVERY table verbatim!
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        let check_cases: Vec<(&str, String, &[u8])> = vec![
+            (
+                "SELECT secret_ciphertext FROM user_totp WHERE user_id = ?1",
+                format!("totp:{admin_id}"),
+                b"TOTP-RAW-SECRET-20B!",
+            ),
+            (
+                "SELECT pkcs8_ciphertext FROM control_signing_keys WHERE id = 'default'",
+                "control-ed25519:default".to_string(),
+                b"ED25519-PKCS8-MOCK",
+            ),
+            (
+                "SELECT secret_ciphertext FROM node_credentials WHERE id = 'nc-1'",
+                "node-cred:node-1:k-1".to_string(),
+                b"NODE-HMAC-SECRET",
+            ),
+            (
+                "SELECT api_key_cipher FROM ai_providers WHERE id = 'ai-1'",
+                "ai-provider:ai-1".to_string(),
+                b"sk-test-ai-key",
+            ),
+            (
+                "SELECT config_ciphertext FROM notification_channels WHERE id = 'ch-1'",
+                "notify:ch-1".to_string(),
+                b"{\"token\":\"bot-secret\"}",
+            ),
+            (
+                "SELECT api_key_cipher FROM threat_intel_feeds WHERE id = 'if-1'",
+                "intel-feed:if-1".to_string(),
+                b"intel-api-key-999",
+            ),
+        ];
+        for (sql, aad, expected) in check_cases {
+            let ct: String = if sql.contains("?1") {
+                conn.query_row(sql, rusqlite::params![admin_id], |r| r.get(0)).unwrap()
+            } else {
+                conn.query_row(sql, [], |r| r.get(0)).unwrap()
+            };
+            assert!(old_key.decrypt_with_aad(&aad, &ct).is_err(), "old key must fail for {aad}");
+            assert_eq!(new_key.decrypt_with_aad(&aad, &ct).unwrap(), expected, "new key must decrypt {aad}");
+        }
+    }
+
+    // 5. Verify residual plaintext master key detector & wiper covers sibling `.master.key` AND `panel.db.master.key`
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("panel.db");
+    let db_url = format!("sqlite://{}", db_path.display());
+    let dot_key = dir.path().join(".master.key");
+    let def_key = dir.path().join("panel.db.master.key");
+    std::fs::write(&dot_key, "0000000000000000000000000000000000000000000000000000000000000000").unwrap();
+    std::fs::write(&def_key, "1111111111111111111111111111111111111111111111111111111111111111").unwrap();
+    assert!(super::zerogate_v2::has_lingering_plaintext_master_key(&db_url, Some(&dot_key)));
+    assert!(super::zerogate_v2::wipe_local_plaintext_master_keys(&db_url, Some(&dot_key)));
+    assert!(!dot_key.exists());
+    assert!(!def_key.exists());
+    assert!(!super::zerogate_v2::has_lingering_plaintext_master_key(&db_url, Some(&dot_key)));
+
+    // 6. Verify sealed vault blocks enroll/ingest with 423 while /api/v2/auth/status & /api/v1/settings stay 200 OK
+    state.master_key.seal_and_zeroize("test sealed mode".to_string());
+    let (st_status, _, status_body) = send_req(&app, "GET", "/api/v2/auth/status", None, None, None).await;
+    assert_eq!(st_status, StatusCode::OK);
+    assert_eq!(status_body["zerogate"]["kms_sealed"], json!(true));
+    let (st_set, _, set_body) = send_req(&app, "GET", "/api/v1/settings", None, None, None).await;
+    assert_eq!(st_set, StatusCode::OK);
+    assert_eq!(set_body["zerogate"]["kms_sealed"], json!(true));
+    let (st_enroll, _, enroll_body) = send_req(
+        &app,
+        "POST",
+        "/api/v2/agent/enroll",
+        None,
+        None,
+        Some(json!({ "enrollment_token": "tok", "hostname": "h1", "agent_version": "0.13.1" })),
+    )
+    .await;
+    assert_eq!(st_enroll, StatusCode::LOCKED);
+    assert_eq!(enroll_body["code"], json!("kms_sealed"));
+}
+
+#[cfg(feature = "sqlcipher")]
+#[tokio::test]
+async fn at_v0132_sqlcipher_full_db_migration_rekey_and_zero_plaintext_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("panel.db");
+    let db_url = format!("sqlite://{}", db_path.display());
+
+    // 1. Seed a legacy plaintext SQLite database with sensitive hostnames/messages
+    {
+        let plain = rusqlite::Connection::open(&db_path).unwrap();
+        plain
+            .execute_batch(
+                "CREATE TABLE demo_secrets (id INTEGER PRIMARY KEY, note TEXT NOT NULL);
+                 INSERT INTO demo_secrets (note) VALUES ('SUPER-CONFIDENTIAL-HOSTNAME-192-168-99-88');",
+            )
+            .unwrap();
+    }
+    assert!(super::repository::sqlite_file_is_plaintext(&db_path));
+    let raw_before = std::fs::read(&db_path).unwrap();
+    assert!(raw_before.windows(18).any(|w| w == b"SUPER-CONFIDENTIAL"));
+
+    // 2. Open via Repository::connect_with_key -> MUST atomically migrate plaintext -> SQLCipher 4
+    let key1 = super::auth_v2::MasterKey::random();
+    let repo = super::Repository::connect_with_key(DatabaseBackend::Sqlite, &db_url, Some(&key1))
+        .await
+        .expect("connect_with_key must migrate plaintext to SQLCipher");
+    repo.init_schema().await.unwrap();
+    {
+        let conn = repo.connection.lock().unwrap();
+        let note: String = conn
+            .query_row("SELECT note FROM demo_secrets WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(note, "SUPER-CONFIDENTIAL-HOSTNAME-192-168-99-88");
+        assert!(super::repository::query_sqlcipher_version(&conn).is_some());
+    }
+
+    // 3. Verify file on disk is 100% encrypted ciphertext (no SQLite header, no plaintext substring!)
+    assert!(!super::repository::sqlite_file_is_plaintext(&db_path));
+    assert!(super::repository::sqlite_file_is_encrypted(&db_path));
+    let raw_after = std::fs::read(&db_path).unwrap();
+    assert!(!raw_after.starts_with(b"SQLite format 3\0"));
+    assert!(!raw_after.windows(18).any(|w| w == b"SUPER-CONFIDENTIAL"));
+
+    // 4. Rotate DEK -> SQLCipher PRAGMA rekey -> old key MUST fail, new key MUST unlock!
+    let key2 = super::auth_v2::MasterKey::random();
+    {
+        let conn = repo.connection.lock().unwrap();
+        let (_, rekeyed) = super::zerogate_v2::reencrypt_all_db_secrets(&conn, &db_url, &key1, &key2)
+            .expect("SQLCipher rekey must succeed");
+        assert!(rekeyed);
+    }
+    repo.seal_and_close_file_db(&db_url);
+
+    // Opening with OLD key must fail!
+    assert!(super::Repository::open_connection_with_key(&db_url, Some(&key1)).is_err());
+    // Opening with NEW key succeeds and preserves all data!
+    let reopened = super::Repository::open_connection_with_key(&db_url, Some(&key2))
+        .expect("reopen with rotated DEK must succeed");
+    let note2: String = reopened
+        .query_row("SELECT note FROM demo_secrets WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(note2, "SUPER-CONFIDENTIAL-HOSTNAME-192-168-99-88");
+}

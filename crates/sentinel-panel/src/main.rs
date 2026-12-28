@@ -212,6 +212,11 @@ enum PanelCommand {
     },
     /// Emergency local recovery: disable ZeroGate OIDC-only lock so local password login works again.
     ZerogateReset,
+    /// Rotate the 32-byte MasterKey (DEK), re-encrypt all secret columns + SQLCipher DB, wrap with ZeroGate KMS, and wipe any local plaintext key.
+    ZerogateRotateDek {
+        #[arg(long)]
+        recovery_key: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -735,10 +740,69 @@ fn main() -> Result<()> {
 async fn async_main() -> Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt().with_target(false).init();
-    let repo = Repository::connect(args.database_backend, &args.database_url).await?;
-    repo.init_schema().await?;
+
+    // Handle CLI commands that do not open the database before anything else
+    if let Some(PanelCommand::ZerogateReset) = args.command.as_ref() {
+        let rt = zerogate_v2::ZeroGateRuntime::load(&args.database_url);
+        let mut cfg = rt.config();
+        cfg.oidc_only = false;
+        cfg.oidc_enabled = false;
+        rt.save_config(cfg)?;
+        println!("ZeroGate OIDC-only lock disabled; local password login is now restored.");
+        return Ok(());
+    }
+    if let Some(PanelCommand::ZerogateRotateDek { recovery_key }) = args.command.as_ref() {
+        zerogate_v2::rotate_dek_offline_for_cli(
+            &args.database_url,
+            args.master_key.as_deref(),
+            args.master_key_file.as_deref(),
+            recovery_key.as_deref(),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let zerogate = Arc::new(zerogate_v2::ZeroGateRuntime::load(&args.database_url));
 
     if let Some(command) = args.command {
+        // Resolve optional MasterKey for SQLCipher-encrypted CLI operations (backup/restore/admin)
+        let cli_master_key: Option<MasterKey> = if zerogate.config().kms_enabled {
+            args.master_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| MasterKey::parse(s).ok())
+                .or_else(|| {
+                    args.master_key_file
+                        .as_deref()
+                        .and_then(|p| fs::read_to_string(p).ok())
+                        .and_then(|raw| MasterKey::parse(raw.trim()).ok())
+                })
+        } else {
+            MasterKey::load_or_create(
+                args.master_key.as_deref(),
+                args.master_key_file.as_deref(),
+                &args.database_url,
+            )
+            .ok()
+        };
+
+        if let PanelCommand::Restore { input } = command {
+            let preserved =
+                backup::restore_sqlite(&args.database_url, cli_master_key.as_ref(), &input)?;
+            println!("restored_from={}", input.display());
+            println!("previous_db_staged={}", preserved.display());
+            return Ok(());
+        }
+
+        let repo = Repository::connect_with_key(
+            args.database_backend,
+            &args.database_url,
+            cli_master_key.as_ref(),
+        )
+        .await?;
+        repo.init_schema().await?;
+
         match command {
             PanelCommand::InitToken => {
                 let (token, expires_at) = repo
@@ -782,11 +846,14 @@ async fn async_main() -> Result<()> {
             }
             PanelCommand::Backup { output, encrypted } => {
                 let key = if encrypted {
-                    Some(MasterKey::load_or_create(
-                        args.master_key.as_deref(),
-                        args.master_key_file.as_deref(),
-                        &args.database_url,
-                    )?)
+                    cli_master_key.or_else(|| {
+                        MasterKey::load_or_create(
+                            args.master_key.as_deref(),
+                            args.master_key_file.as_deref(),
+                            &args.database_url,
+                        )
+                        .ok()
+                    })
                 } else {
                     None
                 };
@@ -798,19 +865,9 @@ async fn async_main() -> Result<()> {
                 println!("backup_sha256={}", report.sha256);
                 return Ok(());
             }
-            PanelCommand::Restore { input } => {
-                drop(repo);
-                let key = MasterKey::load_or_create(
-                    args.master_key.as_deref(),
-                    args.master_key_file.as_deref(),
-                    &args.database_url,
-                )
-                .ok();
-                let preserved = backup::restore_sqlite(&args.database_url, key.as_ref(), &input)?;
-                println!("restored_from={}", input.display());
-                println!("previous_db_staged={}", preserved.display());
-                return Ok(());
-            }
+            PanelCommand::Restore { .. }
+            | PanelCommand::ZerogateReset
+            | PanelCommand::ZerogateRotateDek { .. } => unreachable!(),
             PanelCommand::Prune { retention_days } => {
                 let conn = repo
                     .connection
@@ -868,15 +925,6 @@ async fn async_main() -> Result<()> {
                 println!("expires_at={}", issued.expires_at);
                 return Ok(());
             }
-            PanelCommand::ZerogateReset => {
-                let rt = zerogate_v2::ZeroGateRuntime::load(&args.database_url);
-                let mut cfg = rt.config();
-                cfg.oidc_only = false;
-                cfg.oidc_enabled = false;
-                rt.save_config(cfg)?;
-                println!("ZeroGate OIDC-only lock disabled; local password login is now restored.");
-                return Ok(());
-            }
         }
     }
 
@@ -892,7 +940,6 @@ async fn async_main() -> Result<()> {
         .filter(|token| !token.is_empty())
         .map(str::to_string);
     let public_pages = parse_public_pages(&args.public_pages);
-    let zerogate = Arc::new(zerogate_v2::ZeroGateRuntime::load(&args.database_url));
     let master_key = zerogate
         .bootstrap_master_key_vault(
             args.master_key.as_deref(),
@@ -900,6 +947,38 @@ async fn async_main() -> Result<()> {
             &args.database_url,
         )
         .await?;
+
+    // True sealed boot: when KMS is sealed, DO NOT open or decrypt panel.db on disk until unseal!
+    let (repo, liveness_policy) = if master_key.is_sealed() {
+        let placeholder = Repository::sealed_placeholder()?;
+        (placeholder, liveness_v2::NodeLivenessPolicy::default())
+    } else {
+        let boot_key = master_key.export_master_key().ok();
+        let repo = Repository::connect_with_key(
+            args.database_backend,
+            &args.database_url,
+            boot_key.as_ref(),
+        )
+        .await?;
+        repo.init_schema().await?;
+        if zerogate.config().kms_enabled {
+            let _ = zerogate_v2::wipe_local_plaintext_master_keys(
+                &args.database_url,
+                args.master_key_file.as_deref(),
+            );
+        }
+        let policy = {
+            let conn = repo
+                .connection
+                .lock()
+                .map_err(|_| anyhow!("failed locking sqlite connection during boot"))?;
+            let _ = liveness_v2::ensure_liveness_table(&conn);
+            let _ = intel_v2::ensure_default_upstream_feeds_seeded(&conn);
+            liveness_v2::load_liveness_policy(&conn)
+        };
+        (repo, policy)
+    };
+
     let trusted_proxies = parse_trusted_proxies(args.trusted_proxies.as_deref())?;
     if !args.allow_insecure_http && trusted_proxies.is_empty() {
         warn!("HTTPS enforcement is enabled for browser auth (PANEL_TRUSTED_PROXIES is empty and PANEL_ALLOW_INSECURE_HTTP=false); configure TLS reverse proxy + PANEL_TRUSTED_PROXIES for login");
@@ -936,15 +1015,6 @@ async fn async_main() -> Result<()> {
     let themes = parse_panel_themes(&args.themes);
     let default_timezone = timezone::normalize_timezone(&args.timezone)
         .map_err(|msg| anyhow!("invalid PANEL_TIMEZONE / --timezone: {msg}"))?;
-    let liveness_policy = {
-        let conn = repo
-            .connection
-            .lock()
-            .map_err(|_| anyhow!("failed locking sqlite connection during boot"))?;
-        let _ = liveness_v2::ensure_liveness_table(&conn);
-        let _ = intel_v2::ensure_default_upstream_feeds_seeded(&conn);
-        liveness_v2::load_liveness_policy(&conn)
-    };
     let state = AppState {
         repo: Arc::new(repo),
         secrets: Arc::new(secrets),
@@ -1009,6 +1079,9 @@ fn spawn_memory_and_retention_housekeeper(state: AppState) {
         let mut tick_count: u64 = 0;
         loop {
             ticker.tick().await;
+            if state.master_key.is_sealed() {
+                continue;
+            }
             tick_count = tick_count.wrapping_add(1);
             let run_retention = tick_count == 1 || tick_count % 72 == 0; // boot+5m, then every 6h
             let mut deleted_any = false;
@@ -1092,6 +1165,11 @@ fn build_router(
         .route(
             "/api/v2/zerogate/kms/seal",
             post(zerogate_v2::zerogate_kms_seal)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/zerogate/kms/rotate-dek",
+            post(zerogate_v2::zerogate_kms_rotate_dek)
                 .layer(DefaultBodyLimit::max(write_body_limit)),
         )
         .route(
@@ -1659,12 +1737,27 @@ async fn settings(
     headers: HeaderMap,
     Query(query): Query<SettingsQuery>,
 ) -> Json<Value> {
-    let auth = resolve_auth_context(&state, &headers).await.ok();
-    let role = auth.as_ref().map(auth_v2::AuthContext::panel_role);
-    let initialized = state.repo.count_users().await.unwrap_or(0) > 0;
+    let zg = state.zerogate.config();
+    let vault = state.master_key.status();
+    let pending_unseal = state.zerogate.pending_unseal();
     let public_pages = state.public_pages.iter().cloned().collect::<Vec<_>>();
     let management_route = request_path_matches_admin(&state.admin_path, query.path.as_deref());
     let auth_required = management_route || !panel_public_access_enabled(&state);
+
+    let (auth, initialized, display_timezone) = if vault.sealed {
+        (None, true, state.default_timezone.clone())
+    } else {
+        let auth = resolve_auth_context(&state, &headers).await.ok();
+        let initialized = state.repo.count_users().await.unwrap_or(0) > 0;
+        let display_timezone = state
+            .repo
+            .get_display_timezone(&state.default_timezone)
+            .await
+            .unwrap_or_else(|_| state.default_timezone.clone());
+        (auth, initialized, display_timezone)
+    };
+
+    let role = auth.as_ref().map(auth_v2::AuthContext::panel_role);
     let is_authenticated = matches!(
         auth,
         Some(auth_v2::AuthContext::Session { .. } | auth_v2::AuthContext::LegacyToken)
@@ -1685,19 +1778,16 @@ async fn settings(
         ),
         _ => (Value::Null, Value::Null),
     };
-    let dictionaries_value = if is_authenticated || panel_public_access_enabled(&state) {
+    let dictionaries_value = if !vault.sealed && (is_authenticated || panel_public_access_enabled(&state)) {
         panel_dictionaries()
     } else {
         json!({})
     };
-    let display_timezone = state
-        .repo
-        .get_display_timezone(&state.default_timezone)
-        .await
-        .unwrap_or_else(|_| state.default_timezone.clone());
-    let zg = state.zerogate.config();
-    let vault = state.master_key.status();
-    let pending_unseal = state.zerogate.pending_unseal();
+    let db_encryption = {
+        let guard = state.repo.connection.lock().ok();
+        let conn_ref = if vault.sealed { None } else { guard.as_deref() };
+        repository::db_encryption_status_json(&state.database_url, conn_ref)
+    };
     let liveness = state
         .liveness_policy
         .read()
@@ -1739,6 +1829,11 @@ async fn settings(
             "sealed_reason": vault.sealed_reason,
             "has_recovery_wrap": !zg.kms_recovery_wrapped_dek.is_empty(),
             "pending_unseal": pending_unseal,
+            "db_encryption": db_encryption,
+            "plaintext_key_present": zerogate_v2::has_lingering_plaintext_master_key(
+                &state.database_url,
+                state.master_key_file.as_deref(),
+            ),
         }
     }))
 }
