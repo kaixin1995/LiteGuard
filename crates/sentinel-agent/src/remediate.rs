@@ -2892,14 +2892,14 @@ fn run_privileged_upgrade_command(program: &str, args: &[&str]) -> SentinelResul
             "--collect".to_string(),
             "--wait".to_string(),
             format!("--unit={unit_name}"),
-            "--property=TimeoutStartSec=240".to_string(),
+            "--property=TimeoutStartSec=600".to_string(),
             "--".to_string(),
             program.to_string(),
         ];
         sr_args.extend(args.iter().map(|s| (*s).to_string()));
         let sr_refs: Vec<&str> = sr_args.iter().map(String::as_str).collect();
-        let res = command_output("systemd-run", &sr_refs, Duration::from_secs(250)).ok_or_else(
-            || SentinelError::Command("调用 systemd-run 执行软件包升级超时或失败".to_string()),
+        let res = command_output("systemd-run", &sr_refs, Duration::from_secs(620)).ok_or_else(
+            || SentinelError::Command("调用 systemd-run 执行软件包升级超时（>600s）或失败".to_string()),
         )?;
         if !res.status_success {
             let err_tail: String = res
@@ -2924,8 +2924,8 @@ fn run_privileged_upgrade_command(program: &str, args: &[&str]) -> SentinelResul
         return Ok(res.stdout);
     }
 
-    let res = command_output(program, args, Duration::from_secs(240)).ok_or_else(|| {
-        SentinelError::Command(format!("执行软件包管理器 {program} 超时或不可用"))
+    let res = command_output(program, args, Duration::from_secs(600)).ok_or_else(|| {
+        SentinelError::Command(format!("执行软件包管理器 {program} 超时（>600s）或不可用"))
     })?;
     if !res.status_success {
         return Err(SentinelError::Command(format!(
@@ -2990,8 +2990,8 @@ fn execute_upgrade_os_packages(
 
         let _ = command_output(
             "apt-get",
-            &["-qq", "-o", "DPkg::Lock::Timeout=30", "update"],
-            Duration::from_secs(45),
+            &["-qq", "-o", "DPkg::Lock::Timeout=60", "update"],
+            Duration::from_secs(60),
         );
         let mut policy_args: Vec<&str> = vec!["LC_ALL=C", "apt-cache", "policy", "--"];
         for p in &pkgs {
@@ -3066,7 +3066,7 @@ fn execute_upgrade_os_packages(
             "-y",
             "--only-upgrade",
             "-o",
-            "DPkg::Lock::Timeout=30",
+            "DPkg::Lock::Timeout=60",
             "-o",
             "Dpkg::Options::=--force-confdef",
             "-o",
@@ -3077,7 +3077,7 @@ fn execute_upgrade_os_packages(
         for p in &upgradable {
             cmd_args.push(p.as_str());
         }
-        run_privileged_upgrade_command("/usr/bin/env", &cmd_args)?;
+        let upgrade_res = run_privileged_upgrade_command("/usr/bin/env", &cmd_args);
         // Clean apt package cache on tight disks (< 1536 MiB free) so small VPS disks never bloat
         if preflight.var_avail_mb < 1536 {
             let _ = command_output("apt-get", &["-qq", "clean"], Duration::from_secs(15));
@@ -3085,17 +3085,36 @@ fn execute_upgrade_os_packages(
         crate::panel::invalidate_os_packages_cache();
 
         let after_vers = query_dpkg_versions(&upgradable);
-        let mut summary_parts = Vec::new();
-        for p in &upgradable {
-            let old_v = before_vers.get(p).map(String::as_str).unwrap_or("?");
-            let new_v = after_vers.get(p).map(String::as_str).unwrap_or("?");
-            summary_parts.push(format!("{p}: {old_v} → {new_v}"));
-        }
+        let (all_advanced, summary_parts) =
+            reconcile_post_upgrade_versions(&upgradable, &before_vers, &after_vers);
         let skip_note = if skipped.is_empty() {
             String::new()
         } else {
             format!("（已跳过无更新包：{}）", skipped.join(", "))
         };
+        if let Err(err) = upgrade_res {
+            // Reconcile against actual dpkg state so slow downloads that completed in the background
+            // never cause false "execution failed" alerts.
+            let dpkg_clean = command_output("dpkg", &["--audit"], Duration::from_secs(10))
+                .map_or(true, |o| o.stdout.trim().is_empty());
+            if all_advanced && dpkg_clean {
+                return Ok(RemediationOutcome {
+                    action: "upgrade_os_packages".to_string(),
+                    status: "applied".to_string(),
+                    detail: format!(
+                        "升级耗时较长但经实机 dpkg 复核已全部安全升级 {} 个软件包（dpkg 状态正常）：{}{skip_note}",
+                        upgradable.len(),
+                        summary_parts.join("；")
+                    ),
+                    changed_files: Vec::new(),
+                    backup_files: Vec::new(),
+                });
+            }
+            return Err(SentinelError::Command(format!(
+                "{err}（实机复核版本：{}）",
+                summary_parts.join("；")
+            )));
+        }
         return Ok(RemediationOutcome {
             action: "upgrade_os_packages".to_string(),
             status: "applied".to_string(),
@@ -3151,6 +3170,24 @@ fn execute_upgrade_os_packages(
     Err(SentinelError::Config(
         "当前主机未检测到受支持的包管理器（apt-get / apk / dnf）".to_string(),
     ))
+}
+
+fn reconcile_post_upgrade_versions(
+    upgradable: &[String],
+    before_vers: &BTreeMap<String, String>,
+    after_vers: &BTreeMap<String, String>,
+) -> (bool, Vec<String>) {
+    let mut all_advanced = !upgradable.is_empty();
+    let mut summary_parts = Vec::with_capacity(upgradable.len());
+    for p in upgradable {
+        let old_v = before_vers.get(p).map(String::as_str).unwrap_or("?");
+        let new_v = after_vers.get(p).map(String::as_str).unwrap_or("?");
+        if new_v == "?" || new_v.is_empty() || new_v == old_v {
+            all_advanced = false;
+        }
+        summary_parts.push(format!("{p}: {old_v} → {new_v}"));
+    }
+    (all_advanced, summary_parts)
 }
 
 #[cfg(test)]
@@ -3544,5 +3581,32 @@ containerd.io:
 
         let sim_dangerous = "Remv docker-ce [5:29.10.1]\nInst curl [7.88.1]\n";
         assert_eq!(parse_apt_sim_removals(sim_dangerous), vec!["docker-ce"]);
+
+        // Verify post-timeout version reconciliation accurately detects completed vs stalled upgrades
+        let pkgs = vec!["docker-ce".to_string(), "tailscale".to_string()];
+        let before: BTreeMap<String, String> = [
+            ("docker-ce".to_string(), "5:29.10.1".to_string()),
+            ("tailscale".to_string(), "1.104.7".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let after_all: BTreeMap<String, String> = [
+            ("docker-ce".to_string(), "5:29.10.2".to_string()),
+            ("tailscale".to_string(), "1.106.6".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let (ok_all, parts_all) = reconcile_post_upgrade_versions(&pkgs, &before, &after_all);
+        assert!(ok_all);
+        assert_eq!(parts_all.len(), 2);
+
+        let after_partial: BTreeMap<String, String> = [
+            ("docker-ce".to_string(), "5:29.10.1".to_string()),
+            ("tailscale".to_string(), "1.106.6".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let (ok_partial, _) = reconcile_post_upgrade_versions(&pkgs, &before, &after_partial);
+        assert!(!ok_partial);
     }
 }

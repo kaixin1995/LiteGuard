@@ -7664,6 +7664,45 @@ async fn at_v0130_cve_l1_autopatch_and_l2_reauth_gate_e2e() {
     assert!(!prop_args.contains("curl"));
     assert_eq!(prop_tier, "L2");
     assert_eq!(prop_status, "pending");
+
+    // Insert an older stale failed upgrade proposal for the same node and re-run auto-patch -> must auto-supersede it!
+    let stale_id = "stale-failed-upgrade-prop";
+    {
+        let conn = state.repo.connection.lock().unwrap();
+        let now_s = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO ai_bot_proposals
+             (id, session_id, message_id, source, node_id, node_name, title, plain_reason,
+              impact_summary, rollback_hint, risk_tier, action_kind, command_type, args_json,
+              status, command_id, result_detail, decided_by, decided_at, created_at, updated_at)
+             VALUES (?1, 'butler-patrol-feed', '', 'cve_patrol', ?2, 'srv-a', 'old 5 pkgs', 'old',
+                     'old', 'old', 'L2', 'node_command', 'remediate_risk',
+                     '{\"action\":\"upgrade_os_packages\",\"packages\":[\"containerd.io\",\"docker-ce\"]}',
+                     'failed', '', 'old timeout', '', '', ?3, ?3)",
+            rusqlite::params![stale_id, nid, now_s],
+        )
+        .unwrap();
+    }
+    let (st2, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/v2/cve/auto-patch-l1",
+        Some(&admin_cookie),
+        Some(&admin_csrf),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let stale_status: String = {
+        let conn = state.repo.connection.lock().unwrap();
+        conn.query_row(
+            "SELECT status FROM ai_bot_proposals WHERE id = ?1",
+            rusqlite::params![stale_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(stale_status, "rejected");
 }
 
 #[tokio::test]

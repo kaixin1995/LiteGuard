@@ -48,6 +48,9 @@ pub(super) async fn stream(
     headers: HeaderMap,
     Query(query): Query<StreamQuery>,
 ) -> Result<Response, PanelApiError> {
+    if state.master_key.is_sealed() {
+        return Err(PanelApiError::new(StatusCode::LOCKED, "kms_sealed"));
+    }
     if headers.get(header::ORIGIN).is_none() {
         return Err(PanelApiError::new(StatusCode::FORBIDDEN, "missing_origin"));
     }
@@ -109,6 +112,9 @@ async fn stream_socket(mut socket: WebSocket, state: AppState, ticket: StreamTic
     loop {
         tokio::select! {
             event = receiver.recv() => {
+                if state.master_key.is_sealed() {
+                    break;
+                }
                 if let Some(session_id) = ticket.session_id.as_deref() {
                     if !state.repo.is_session_active(session_id).await.unwrap_or(false) {
                         break;
@@ -151,6 +157,9 @@ async fn stream_socket(mut socket: WebSocket, state: AppState, ticket: StreamTic
                 }
             }
             _ = heartbeat.tick() => {
+                if state.master_key.is_sealed() {
+                    break;
+                }
                 if let Some(session_id) = ticket.session_id.as_deref() {
                     if !state.repo.is_session_active(session_id).await.unwrap_or(false) {
                         break;

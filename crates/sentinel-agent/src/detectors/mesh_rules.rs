@@ -116,20 +116,104 @@ fn is_high_risk_nas_lateral_port(port: u16) -> bool {
     )
 }
 
-fn is_benign_internal_infra_daemon(proc_name: &str) -> bool {
+fn is_trusted_system_binary_path(exe: Option<&str>) -> bool {
+    let Some(raw) = exe.map(str::trim).filter(|s| !s.is_empty()) else {
+        // Short-lived / unresolvable /proc/<pid>/exe falls back to process_name only
+        return true;
+    };
+    if raw.contains(" (deleted)") || raw.contains("..") {
+        return false;
+    }
+    let trusted_prefixes = ["/usr/", "/bin/", "/sbin/", "/opt/", "/lib/", "/snap/"];
+    trusted_prefixes.iter().any(|p| raw.starts_with(p))
+}
+
+fn is_known_mesh_vpn_daemon(proc_name: &str, exe: Option<&str>) -> bool {
+    if !is_trusted_system_binary_path(exe) {
+        return false;
+    }
+    let norm = proc_name.trim().trim_end_matches('.').to_ascii_lowercase();
     matches!(
-        proc_name.to_ascii_lowercase().as_str(),
+        norm.as_str(),
         "tailscaled"
-            | "dockerd"
-            | "containerd"
-            | "coredns"
-            | "systemd-resolved"
-            | "kubelet"
-            | "nginx"
-            | "caddy"
-            | "haproxy"
-            | "traefik"
+            | "easytier-core"
+            | "easytier"
+            | "zerotier-one"
+            | "headscale"
+            | "nebula"
+            | "wireguard-go"
+            | "boringtun"
+            | "tincd"
+            | "netbird"
+            | "wg-quick"
+            | "frpc"
+            | "frps"
     )
+}
+
+/// Official cloud host agents communicating with their provider's VPC internal metadata / DNS /
+/// assist subnet (e.g. Alibaba Cloud `100.100.100.0/24` or standard cloud IMDS `169.254.169.254`)
+/// on standard DNS/HTTP/HTTPS ports only. Web/script runtimes (`php-fpm`, `python3`, `curl`, etc.)
+/// and binaries running out of `/tmp`, `/var/tmp`, `/dev/shm`, `/home`, or webroots are NEVER
+/// exempted here so SSRF or process-name spoofing is still detected at Critical severity.
+fn is_official_cloud_agent_metadata_access(
+    proc_name: &str,
+    exe: Option<&str>,
+    remote_ip: IpAddr,
+    port: u16,
+) -> bool {
+    if !matches!(port, 53 | 80 | 443) || !is_trusted_system_binary_path(exe) {
+        return false;
+    }
+    let is_cloud_service_ip = match remote_ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // Alibaba Cloud internal DNS / metadata / Cloud Assist (100.100.100.0/24)
+            // or standard cloud IMDS (169.254.169.254)
+            (o[0] == 100 && o[1] == 100 && o[2] == 100) || o == [169, 254, 169, 254]
+        }
+        IpAddr::V6(_) => false,
+    };
+    if !is_cloud_service_ip {
+        return false;
+    }
+    let norm = proc_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "aliyun-service"
+            | "aliyundun"
+            | "aliyundunupdate"
+            | "aegis"
+            | "assist_daemon"
+            | "cloudmonitor"
+            | "cloud-init"
+            | "waagent"
+            | "google_guest_ag"
+            | "amazon-ssm-agen"
+            | "tat_agent"
+            | "uniagent"
+            | "hostguard"
+    )
+}
+
+fn is_benign_internal_infra_daemon(proc_name: &str, exe: Option<&str>) -> bool {
+    if !is_trusted_system_binary_path(exe) {
+        return false;
+    }
+    let norm = proc_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    is_known_mesh_vpn_daemon(&norm, exe)
+        || matches!(
+            norm.as_str(),
+            "dockerd"
+                | "containerd"
+                | "coredns"
+                | "systemd-resolved"
+                | "kubelet"
+                | "nginx"
+                | "caddy"
+                | "haproxy"
+                | "traefik"
+        )
 }
 
 fn parse_ip(raw: Option<&str>) -> Option<IpAddr> {
@@ -206,12 +290,18 @@ fn detect_outbound_lateral_probing(index: &EventIndex<'_>, ctx: &DetectContext) 
             .field("process_name")
             .or_else(|| event.field("comm"))
             .unwrap_or("unknown");
-        // Exclude tailscaled daemon control/DERP connections and benign reverse proxies/infra daemons
-        // unless they actively emit SYN probes to internal peers.
-        if proc_name == "tailscaled" && !nas_port {
+        let exe = event.field("executable");
+        // Exclude known Mesh/Overlay VPN daemons (tailscaled, easytier-core, zerotier-one, etc.)
+        // performing normal peer/tunnel discovery from trusted system paths, unless they probe NAS/DB/RDP ports.
+        if is_known_mesh_vpn_daemon(proc_name, exe) && !nas_port {
             continue;
         }
-        if !is_syn_sent && is_benign_internal_infra_daemon(proc_name) {
+        // Exclude official cloud host agents talking to cloud metadata/assist endpoints on 53/80/443
+        // (web/script processes or spoofed binaries in /tmp /dev/shm are NEVER exempted).
+        if !nas_port && is_official_cloud_agent_metadata_access(proc_name, exe, remote_ip, port) {
+            continue;
+        }
+        if !is_syn_sent && is_benign_internal_infra_daemon(proc_name, exe) {
             continue;
         }
         let pid = event.field("pid").unwrap_or("0");
@@ -489,4 +579,90 @@ fn detect_inbound_mesh_ssh_bruteforce(index: &EventIndex<'_>, ctx: &DetectContex
         );
     }
     findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn make_outbound(proc_name: &str, pid: &str, remote_ip: &str, remote_port: u16, syn_sent: bool) -> RawEvent {
+        let mut fields = BTreeMap::new();
+        fields.insert("process_name".to_string(), proc_name.to_string());
+        fields.insert("pid".to_string(), pid.to_string());
+        fields.insert("remote_addr".to_string(), remote_ip.to_string());
+        fields.insert("remote_port".to_string(), remote_port.to_string());
+        fields.insert(
+            "socket_state".to_string(),
+            if syn_sent { "syn_sent" } else { "established" }.to_string(),
+        );
+        RawEvent {
+            id: "ev-test".to_string(),
+            timestamp: Utc::now(),
+            source: "net".to_string(),
+            kind: "outbound_connection".to_string(),
+            fields,
+        }
+    }
+
+    #[test]
+    fn easytier_tunnel_and_aliyun_agent_exempted_while_nas_and_ssrf_still_detected() {
+        let detector = MeshDetector;
+        let ctx = DetectContext::new(std::sync::Arc::new(sentinel_core::SentinelConfig::default()));
+
+        // 1. easytier-core normal peer discovery on port 11010 -> 0 findings
+        let easytier_benign = vec![
+            make_outbound("easytier-core", "514334", "169.254.1.106", 11010, true),
+            make_outbound("easytier-core", "514334", "169.254.117.7", 11010, true),
+            make_outbound("easytier-core", "514334", "192.168.21.1", 11010, true),
+            make_outbound("easytier-core", "514334", "192.168.32.2", 11010, true),
+            make_outbound("easytier-core", "514334", "169.254.211.241", 11010, true),
+        ];
+        assert!(detector.detect(&easytier_benign, &ctx).is_empty());
+
+        // 2. easytier-core probing NAS/RDP port (445/3389) -> MUST STILL TRIGGER MESH-001!
+        let easytier_malicious = vec![
+            make_outbound("easytier-core", "514334", "192.168.3.110", 445, true),
+        ];
+        let mal_findings = detector.detect(&easytier_malicious, &ctx);
+        assert!(mal_findings.iter().any(|f| f.rule_id == "MESH-001"));
+
+        // 3. aliyun-service. talking to Alibaba VPC metadata/assist 100.100.100.x:80/443 -> 0 findings
+        let aliyun_benign = vec![
+            make_outbound("aliyun-service.", "2895750", "100.100.100.10", 80, true),
+            make_outbound("aliyun-service.", "2895750", "100.100.100.66", 443, true),
+            make_outbound("aliyun-service.", "2895750", "100.100.100.200", 80, true),
+        ];
+        assert!(detector.detect(&aliyun_benign, &ctx).is_empty());
+
+        // 4. php-fpm SSRF probing Alibaba metadata 100.100.100.200 or python3 probing RDP 3389 -> MUST TRIGGER!
+        let ssrf_events = vec![
+            make_outbound("php-fpm", "9001", "100.100.100.200", 80, true),
+            make_outbound("php-fpm", "9001", "100.100.100.10", 80, true),
+            make_outbound("python3", "507208", "192.168.3.110", 3389, true),
+        ];
+        let ssrf_findings = detector.detect(&ssrf_events, &ctx);
+        assert!(ssrf_findings.iter().any(|f| f.rule_id == "MESH-001" && f.subject.starts_with("php-fpm")));
+        assert!(ssrf_findings.iter().any(|f| f.rule_id == "MESH-001" && f.subject.starts_with("python3")));
+
+        // 5. Anti-spoofing: attacker drops a scanner as /tmp/easytier-core or /dev/shm/aliyun-service -> MUST TRIGGER!
+        let mut spoof1 = make_outbound("easytier-core", "7777", "169.254.1.106", 11010, true);
+        spoof1.fields.insert("executable".to_string(), "/tmp/easytier-core".to_string());
+        let mut spoof2 = make_outbound("easytier-core", "7777", "192.168.21.1", 11010, true);
+        spoof2.fields.insert("executable".to_string(), "/tmp/easytier-core".to_string());
+        let mut spoof3 = make_outbound("easytier-core", "7777", "192.168.21.2", 11010, true);
+        spoof3.fields.insert("executable".to_string(), "/tmp/easytier-core".to_string());
+        let mut spoof4 = make_outbound("easytier-core", "7777", "192.168.21.3", 11010, true);
+        spoof4.fields.insert("executable".to_string(), "/tmp/easytier-core".to_string());
+        let mut spoof_cloud1 = make_outbound("aliyun-service", "8888", "100.100.100.200", 80, true);
+        spoof_cloud1.fields.insert("executable".to_string(), "/dev/shm/aliyun-service".to_string());
+        let mut spoof_cloud2 = make_outbound("aliyun-service", "8888", "100.100.100.10", 80, true);
+        spoof_cloud2.fields.insert("executable".to_string(), "/dev/shm/aliyun-service".to_string());
+        let spoof_findings = detector.detect(
+            &[spoof1, spoof2, spoof3, spoof4, spoof_cloud1, spoof_cloud2],
+            &ctx,
+        );
+        assert!(spoof_findings.iter().any(|f| f.rule_id == "MESH-001" && f.subject.starts_with("easytier-core")));
+        assert!(spoof_findings.iter().any(|f| f.rule_id == "MESH-001" && f.subject.starts_with("aliyun-service")));
+    }
 }

@@ -2234,7 +2234,9 @@ pub(crate) async fn dispatch_autonomous_l1_command(
 
     let command_id = Uuid::new_v4().to_string();
     let idempotency_key = command_id.clone();
-    let expires_at = (now + Duration::seconds(120)).to_rfc3339();
+    let is_pkg_upgrade = cmd_type == "remediate_risk"
+        && args["action"].as_str().map(str::trim) == Some("upgrade_os_packages");
+    let expires_at = (now + Duration::seconds(if is_pkg_upgrade { 900 } else { 120 })).to_rfc3339();
     let now_str = now.to_rfc3339();
     let args_canonical = canonical_json_string(&args);
     let sig_hex = match sign_command_ed25519(
@@ -2319,8 +2321,9 @@ pub(crate) async fn dispatch_autonomous_l1_command(
         })
         .await;
 
+    let max_wait = if is_pkg_upgrade { 620 } else { 90 };
     let deadline = std::time::Instant::now()
-        + std::time::Duration::from_secs(timeout_secs.clamp(5, 90));
+        + std::time::Duration::from_secs(timeout_secs.clamp(5, max_wait));
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let poll_res: Option<(String, String)> = state

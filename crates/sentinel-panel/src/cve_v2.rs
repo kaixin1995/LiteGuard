@@ -1757,7 +1757,7 @@ pub(super) async fn cve_patch_packages(
         node_id: &req.node_id,
         command_type: "remediate_risk",
         args,
-        expires_in_seconds: Some(300),
+        expires_in_seconds: Some(900),
         idempotency_key: "",
         audit_action: "cve_package_upgrade",
         request_id: &request_id,

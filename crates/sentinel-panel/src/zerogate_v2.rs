@@ -1156,10 +1156,13 @@ fn consume_approval_ticket_once(
     Ok(())
 }
 
-/// Revoke all active web sessions immediately (used on KMS freeze / manual seal).
+/// Revoke all active web sessions and WS stream tickets immediately (used on KMS freeze / manual seal).
 pub(crate) fn revoke_all_sessions_immediately(state: &AppState) {
     if let Ok(conn) = state.repo.connection.lock() {
         let _ = conn.execute("DELETE FROM sessions", []);
+    }
+    if let Ok(mut tickets) = state.stream_tickets.lock() {
+        tickets.clear();
     }
     let _ = state.events.send(PanelStreamEvent::refresh(PanelRole::Private));
 }
@@ -1333,6 +1336,9 @@ pub(super) async fn auth_oidc_callback(
     Query(query): Query<OidcCallbackQuery>,
 ) -> Result<Response, V2ApiError> {
     let request_id = request_id_from_headers(&headers);
+    if state.master_key.is_sealed() {
+        return Ok(Redirect::temporary("/").into_response());
+    }
     if let Some(err_code) = query.error.as_deref().filter(|s| !s.is_empty()) {
         let desc = query.error_description.as_deref().unwrap_or(err_code);
         return Ok(Redirect::temporary(&format!(

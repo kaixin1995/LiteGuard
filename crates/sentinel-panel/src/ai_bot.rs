@@ -2563,6 +2563,8 @@ async fn approve_single_proposal_internal(
                     ));
                 }
             }
+            let is_pkg_upgrade = prop.command_type.eq_ignore_ascii_case("remediate_risk")
+                && prop.args["action"].as_str().map(str::trim) == Some("upgrade_os_packages");
             let cmd = issue_signed_node_command(IssueSignedCommandInput {
                 state,
                 actor,
@@ -2572,7 +2574,7 @@ async fn approve_single_proposal_internal(
                 node_id: &prop.node_id,
                 command_type: &prop.command_type,
                 args: prop.args.clone(),
-                expires_in_seconds: Some(300),
+                expires_in_seconds: Some(if is_pkg_upgrade { 900 } else { 300 }),
                 idempotency_key: &format!("bot-prop-{}", prop.id),
                 audit_action: "ai_bot_proposal_approved",
                 request_id,
