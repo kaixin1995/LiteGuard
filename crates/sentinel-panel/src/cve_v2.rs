@@ -512,6 +512,236 @@ fn extract_osv_package_detail(
     (summary, fixed, severity, urgency)
 }
 
+fn ecosystem_family(ecosystem: &str) -> String {
+    ecosystem
+        .trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn ecosystem_release_order(ecosystem: &str) -> Option<Vec<u64>> {
+    let rest = ecosystem.trim().split_once(':')?.1.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if matches!(lower.as_str(), "sid" | "unstable" | "rolling" | "rawhide") {
+        return Some(vec![u64::MAX]);
+    }
+    let mut nums = Vec::new();
+    for seg in rest.split(|c: char| !c.is_ascii_digit()) {
+        if !seg.is_empty() {
+            if let Ok(v) = seg.parse::<u64>() {
+                nums.push(v);
+            }
+        }
+    }
+    if nums.is_empty() {
+        None
+    } else {
+        Some(nums)
+    }
+}
+
+/// Returns true if an OSV fixed version string represents a downstream distro backport patch
+/// (e.g. `+deb12u1`, `~deb12u3`, `ubuntu1.4`, `+esm`) rather than a clean upstream release.
+/// Downstream backports must NOT be treated as proving an upstream third-party version is fixed.
+fn is_distro_backport_fixed_version(version: &str) -> bool {
+    let lower = version.trim().to_ascii_lowercase();
+    for marker in ["+deb", "~deb", "+esm", "~esm", "+rpt", ".el"] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = &lower[pos + marker.len()..];
+            if tail.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if let Some(pos) = lower.find("ubuntu") {
+        let tail = &lower[pos + "ubuntu".len()..];
+        if tail.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpstreamSemver {
+    parts: Vec<u64>,
+    is_prerelease: bool,
+}
+
+impl Ord for UpstreamSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let max_len = self.parts.len().max(other.parts.len());
+        for i in 0..max_len {
+            let a = self.parts.get(i).copied().unwrap_or(0);
+            let b = other.parts.get(i).copied().unwrap_or(0);
+            match a.cmp(&b) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        // Release (false) sorts strictly greater than prerelease (true)
+        (!self.is_prerelease).cmp(&!other.is_prerelease)
+    }
+}
+
+impl PartialOrd for UpstreamSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Parse the leading numeric upstream version (stripping optional epoch `N:`) and detect
+/// immediate pre-release markers (`~rc1`, `-rc1`, `-beta`, etc.), ignoring Debian repack
+/// suffixes like `+dfsg+~cs24.19.2-1` and packaging revisions like `-1nodesource1`.
+fn parse_upstream_semver(raw: &str) -> Option<UpstreamSemver> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip optional numeric epoch prefix like `5:` or `1:`
+    let after_epoch = match trimmed.split_once(':') {
+        Some((ep, rest)) if !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => trimmed,
+    };
+    let bytes = after_epoch.as_bytes();
+    let mut i = 0usize;
+    let mut parts = Vec::new();
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let num = after_epoch[start..i].parse::<u64>().ok()?;
+        parts.push(num);
+        if i < bytes.len() && bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let tail = &after_epoch[i..];
+    let is_prerelease = tail.starts_with('~')
+        || (tail.starts_with('-')
+            && tail
+                .as_bytes()
+                .get(1)
+                .is_some_and(|b| b.is_ascii_alphabetic()));
+    Some(UpstreamSemver {
+        parts,
+        is_prerelease,
+    })
+}
+
+/// When a host runs a third-party high-version package (e.g. `nodejs 24.24.0-1nodesource1` on
+/// `Debian:12`), OSV may report an unbounded `introduced: "0"` range for the older distro release
+/// (`Debian:12`) even though a newer sibling release in the same distro family (`Debian:14`)
+/// already records the clean upstream fix (`24.22.1+dfsg+~cs24.19.2-1`).
+///
+/// Returns `Some(fixed_version)` ONLY when ALL safety guards pass:
+/// 1. Installed package is a third-party upstream build (`nodesource`, `~docker`, etc.).
+/// 2. Target ecosystem entry has no explicit `fixed` version (open/unfixed distro track).
+/// 3. Sibling entries in the same distro family & exact same package name have clean
+///    non-backport upstream `fixed` version(s).
+/// 4. Either:
+///    - Same major branch (`installed.major == fixed.major`) and `installed >= max_same_major_fixed`, OR
+///    - `installed >= max_clean_fixed` across all sibling releases AND no strictly newer sibling
+///      release than the fixed release remains unfixed.
+fn is_third_party_fixed_by_sibling_osv_release(
+    val: &Value,
+    target_ecosystem: &str,
+    target_pkg: &str,
+    installed_version: &str,
+    target_fixed_version: &str,
+) -> Option<String> {
+    if !is_third_party_package_version(installed_version) || !target_fixed_version.trim().is_empty() {
+        return None;
+    }
+    let installed = parse_upstream_semver(installed_version)?;
+    let target_family = ecosystem_family(target_ecosystem);
+    if target_family.is_empty() {
+        return None;
+    }
+    let affected = val["affected"].as_array()?;
+
+    let mut clean_fixes: Vec<(UpstreamSemver, Option<Vec<u64>>, String)> = Vec::new();
+    let mut max_unfixed_eco_order: Option<Vec<u64>> = None;
+
+    for aff in affected {
+        let aff_pkg = aff["package"]["name"].as_str().unwrap_or("").trim();
+        let aff_eco = aff["package"]["ecosystem"].as_str().unwrap_or("").trim();
+        if !aff_pkg.eq_ignore_ascii_case(target_pkg) || ecosystem_family(aff_eco) != target_family {
+            continue;
+        }
+        let eco_order = ecosystem_release_order(aff_eco);
+        let mut entry_has_any_fixed = false;
+        if let Some(ranges) = aff["ranges"].as_array() {
+            for r in ranges {
+                if let Some(events) = r["events"].as_array() {
+                    for ev in events {
+                        if let Some(fx) = ev["fixed"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            entry_has_any_fixed = true;
+                            if !is_distro_backport_fixed_version(fx) {
+                                if let Some(parsed) = parse_upstream_semver(fx) {
+                                    clean_fixes.push((parsed, eco_order.clone(), fx.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !entry_has_any_fixed {
+            if let Some(ord) = eco_order {
+                if max_unfixed_eco_order.as_ref().map_or(true, |cur| &ord > cur) {
+                    max_unfixed_eco_order = Some(ord);
+                }
+            }
+        }
+    }
+
+    if clean_fixes.is_empty() {
+        return None;
+    }
+
+    // Check same-major branch first (strongest guarantee, e.g. Node 24.24.0 >= 24.22.1)
+    let installed_major = installed.parts[0];
+    if let Some((same_major_ver, _, same_major_raw)) = clean_fixes
+        .iter()
+        .filter(|(v, _, _)| v.parts[0] == installed_major)
+        .max_by(|a, b| a.0.cmp(&b.0))
+    {
+        if &installed >= same_major_ver {
+            return Some(same_major_raw.clone());
+        }
+        // Same-major fix exists and installed is strictly below it -> definitely STILL vulnerable!
+        return None;
+    }
+
+    // Cross-major fallback (e.g. installed 25.x while newest sibling release fixed 24.22.1):
+    // require installed >= highest clean upstream fix AND no strictly newer sibling release unfixed.
+    let (max_ver, max_eco_order, max_raw) = clean_fixes
+        .iter()
+        .max_by(|a, b| a.0.cmp(&b.0))?;
+    if &installed < max_ver {
+        return None;
+    }
+    if let (Some(unfixed_ord), Some(fixed_ord)) = (&max_unfixed_eco_order, max_eco_order) {
+        if unfixed_ord > fixed_ord {
+            return None;
+        }
+    }
+    Some(max_raw.clone())
+}
+
 fn is_third_party_package_version(installed_version: &str) -> bool {
     let lower = installed_version.to_ascii_lowercase();
     [
@@ -657,6 +887,7 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
     let mut total_kev_found = 0usize;
     let mut osv_raw_cache: BTreeMap<String, Value> = BTreeMap::new();
     let mut detail_fetches_remaining = 80usize;
+    let mut priority_detail_fetches_remaining = 80usize;
 
     struct ScannedCveRecord {
         cve_id: String,
@@ -728,7 +959,18 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
                 let Some(vulns) = res_item["vulns"].as_array() else {
                     continue;
                 };
-                for v in vulns.iter().take(15) {
+                // Prioritize CISA KEV entries before truncating long per-package lists
+                let mut ordered_vulns: Vec<&Value> = vulns.iter().collect();
+                ordered_vulns.sort_by_key(|v| {
+                    let oid = v["id"].as_str().unwrap_or("").trim();
+                    let cid = extract_canonical_cve_id(oid).unwrap_or_else(|| oid.to_string());
+                    if kev_map.contains_key(&cid) {
+                        0u8
+                    } else {
+                        1u8
+                    }
+                });
+                for v in ordered_vulns.into_iter().take(15) {
                     let osv_id = v["id"].as_str().unwrap_or("").trim().to_string();
                     if osv_id.is_empty() {
                         continue;
@@ -740,17 +982,30 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
                     }
                     let kev_info = kev_map.get(&cve_id);
                     let is_kev = kev_info.is_some();
+                    let is_third_party = is_third_party_package_version(&pkg.version);
 
                     let should_fetch_detail = is_kev
+                        || is_third_party
                         || !pkg.candidate_version.is_empty()
                         || is_high_exposure_package(&pkg.name);
-                    if should_fetch_detail
-                        && !osv_raw_cache.contains_key(&osv_id)
-                        && detail_fetches_remaining > 0
-                    {
-                        detail_fetches_remaining -= 1;
-                        if let Some(doc) = fetch_osv_vuln_json(&client, &osv_id).await {
-                            osv_raw_cache.insert(osv_id.clone(), doc);
+                    if should_fetch_detail && !osv_raw_cache.contains_key(&osv_id) {
+                        let budget_ok = if is_kev || is_third_party {
+                            if priority_detail_fetches_remaining > 0 {
+                                priority_detail_fetches_remaining -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if detail_fetches_remaining > 0 {
+                            detail_fetches_remaining -= 1;
+                            true
+                        } else {
+                            false
+                        };
+                        if budget_ok {
+                            if let Some(doc) = fetch_osv_vuln_json(&client, &osv_id).await {
+                                osv_raw_cache.insert(osv_id.clone(), doc);
+                            }
                         }
                     }
 
@@ -769,6 +1024,26 @@ pub(super) async fn scan_fleet_vulnerabilities_osv(
                                 String::new(),
                             )
                         });
+
+                    if let Some(sibling_fixed) = osv_raw_cache.get(&osv_id).and_then(|doc| {
+                        is_third_party_fixed_by_sibling_osv_release(
+                            doc,
+                            &node.ecosystem,
+                            &pkg.name,
+                            &pkg.version,
+                            &fixed_version,
+                        )
+                    }) {
+                        info!(
+                            node = %node.node_name,
+                            package = %pkg.name,
+                            installed = %pkg.version,
+                            cve_id = %cve_id,
+                            sibling_fixed = %sibling_fixed,
+                            "skipping CVE already fixed in third-party upstream package version"
+                        );
+                        continue;
+                    }
 
                     let (summary, severity) = if let Some((kname, kdesc, kact)) = kev_info {
                         let sum = format!(
@@ -1928,6 +2203,7 @@ pub(super) fn spawn_upstream_intel_and_cve_scheduler(state: AppState) {
 mod tests {
     use super::{
         classify_cve_fixability, extract_canonical_cve_id, extract_osv_package_detail,
+        is_third_party_fixed_by_sibling_osv_release, parse_upstream_semver,
     };
     use serde_json::json;
 
@@ -2051,5 +2327,172 @@ mod tests {
         assert!(check_panel_node_upgrade_readiness(&healthy)
             .unwrap()
             .contains("CPU"));
+    }
+
+    #[test]
+    fn third_party_upstream_version_reconciles_against_sibling_release_fix_safely() {
+        let osv_doc = json!({
+            "id": "DEBIAN-CVE-2026-111497",
+            "affected": [
+                {
+                    "package": { "name": "brotli", "ecosystem": "Debian:12" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "1.0.9-2+deb12u1" }] }]
+                },
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:12" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }]
+                },
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:13" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }]
+                },
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:14" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "24.22.1+dfsg+~cs24.19.2-1" }] }]
+                }
+            ]
+        });
+
+        // Vulnerable third-party version (24.19.0 < 24.22.1) MUST remain flagged
+        assert_eq!(
+            is_third_party_fixed_by_sibling_osv_release(
+                &osv_doc,
+                "Debian:12",
+                "nodejs",
+                "24.19.0-1nodesource1",
+                ""
+            ),
+            None
+        );
+
+        // Pre-release of fixed version (24.22.1~rc1 < 24.22.1) MUST remain flagged
+        assert_eq!(
+            is_third_party_fixed_by_sibling_osv_release(
+                &osv_doc,
+                "Debian:12",
+                "nodejs",
+                "24.22.1~rc1-1nodesource1",
+                ""
+            ),
+            None
+        );
+
+        // Upgraded third-party version (24.24.0 >= 24.22.1) is recognized as fixed!
+        assert_eq!(
+            is_third_party_fixed_by_sibling_osv_release(
+                &osv_doc,
+                "Debian:12",
+                "nodejs",
+                "24.24.0-1nodesource1",
+                ""
+            )
+            .as_deref(),
+            Some("24.22.1+dfsg+~cs24.19.2-1")
+        );
+
+        // Exact fixed version (24.22.1 >= 24.22.1) is recognized as fixed!
+        assert_eq!(
+            is_third_party_fixed_by_sibling_osv_release(
+                &osv_doc,
+                "Debian:12",
+                "nodejs",
+                "24.22.1-1nodesource1",
+                ""
+            )
+            .as_deref(),
+            Some("24.22.1+dfsg+~cs24.19.2-1")
+        );
+
+        // Official Debian package (not third-party) MUST NOT be suppressed
+        assert_eq!(
+            is_third_party_fixed_by_sibling_osv_release(
+                &osv_doc,
+                "Debian:12",
+                "nodejs",
+                "24.24.0+dfsg-1~deb12u1",
+                ""
+            ),
+            None
+        );
+
+        // Downstream backport fix (+deb13u1) MUST NOT suppress upstream third-party builds
+        let backport_only = json!({
+            "id": "DEBIAN-CVE-2026-99999",
+            "affected": [
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:12" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }]
+                },
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:13" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "20.19.0+dfsg-1+deb13u1" }] }]
+                }
+            ]
+        });
+        assert_eq!(
+            is_third_party_fixed_by_sibling_osv_release(
+                &backport_only,
+                "Debian:12",
+                "nodejs",
+                "24.24.0-1nodesource1",
+                ""
+            ),
+            None
+        );
+
+        // Older sibling branch fixed (Debian:13 = 20.20.1) while newer release (Debian:14) is STILL unfixed:
+        // 22.5.0 (different major) MUST remain flagged, whereas 20.21.0 (same major >= 20.20.1) is fixed.
+        let split_branch = json!({
+            "id": "DEBIAN-CVE-2026-88888",
+            "affected": [
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:12" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }]
+                },
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:13" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "20.20.1+dfsg-1" }] }]
+                },
+                {
+                    "package": { "name": "nodejs", "ecosystem": "Debian:14" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }]
+                }
+            ]
+        });
+        assert_eq!(
+            is_third_party_fixed_by_sibling_osv_release(
+                &split_branch,
+                "Debian:12",
+                "nodejs",
+                "22.5.0-1nodesource1",
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            is_third_party_fixed_by_sibling_osv_release(
+                &split_branch,
+                "Debian:12",
+                "nodejs",
+                "20.21.0-1nodesource1",
+                ""
+            )
+            .as_deref(),
+            Some("20.20.1+dfsg-1")
+        );
+
+        // Sanity check UpstreamSemver ordering (epoch, repack, prerelease)
+        assert!(
+            parse_upstream_semver("24.24.0-1nodesource1")
+                > parse_upstream_semver("24.22.1+dfsg+~cs24.19.2-1")
+        );
+        assert!(
+            parse_upstream_semver("24.22.1~rc1-1nodesource1")
+                < parse_upstream_semver("24.22.1+dfsg+~cs24.19.2-1")
+        );
+        assert_eq!(
+            parse_upstream_semver("5:29.10.2-1~debian.12~bookworm"),
+            parse_upstream_semver("29.10.2-1")
+        );
     }
 }
