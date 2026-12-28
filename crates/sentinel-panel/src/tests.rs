@@ -7905,7 +7905,7 @@ async fn at_v0132_sqlcipher_full_db_migration_rekey_and_zero_plaintext_e2e() {
 
     // 2. Open via Repository::connect_with_key -> MUST atomically migrate plaintext -> SQLCipher 4
     let key1 = super::auth_v2::MasterKey::random();
-    let repo = super::Repository::connect_with_key(DatabaseBackend::Sqlite, &db_url, Some(&key1))
+    let repo = super::Repository::connect_with_key(crate::DatabaseBackend::Sqlite, &db_url, Some(&key1))
         .await
         .expect("connect_with_key must migrate plaintext to SQLCipher");
     repo.init_schema().await.unwrap();
