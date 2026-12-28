@@ -45,14 +45,22 @@ pub(crate) fn apply_sqlcipher_key_pragma(conn: &Connection, hex_key: &str) -> Re
 #[cfg(feature = "sqlcipher")]
 pub(crate) fn rekey_sqlcipher_connection(conn: &Connection, new_hex_key: &str) -> Result<()> {
     let escaped = escape_sql_single_quotes(new_hex_key);
-    conn.execute_batch(&format!(
-        "PRAGMA wal_checkpoint(TRUNCATE);
-         PRAGMA journal_mode = DELETE;
-         PRAGMA rekey = \"{escaped}\";
-         PRAGMA journal_mode = WAL;
-         PRAGMA wal_checkpoint(TRUNCATE);"
-    ))
-    .context("failed to rekey SQLCipher database")?;
+    // Execute each PRAGMA in its own finalized statement so no SQLite schema/table lock lingers
+    // across journal_mode transitions and SQLCipher `PRAGMA rekey`.
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    });
+    let _ = conn.query_row("PRAGMA journal_mode = DELETE;", [], |r| {
+        r.get::<_, String>(0)
+    });
+    conn.execute_batch(&format!("PRAGMA rekey = \"{escaped}\";"))
+        .context("failed to rekey SQLCipher database")?;
+    let _ = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| {
+        r.get::<_, String>(0)
+    });
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    });
     Ok(())
 }
 
