@@ -305,19 +305,25 @@ pub fn is_high_signal_ephemeral_exec(
     let parent_l = parent_name.trim().to_ascii_lowercase();
 
     // 1. Fileless memory execution or deleted binary or staging/web dir execution
-    if exe_l.starts_with("memfd:")
-        || exe_l.starts_with("/memfd:")
-        || exe_l.ends_with(" (deleted)")
-        || [
-            "/tmp/",
-            "/var/tmp/",
-            "/dev/shm/",
-            "/run/shm/",
-            "/var/www/",
-            "/srv/www/",
-        ]
-        .iter()
-        .any(|prefix| exe_l.starts_with(prefix))
+    // Exempt benign container runtime memfd self-clones (`runc`/`crun` CVE-2019-5736 protection)
+    let is_benign_runtime_memfd = (exe_l.starts_with("memfd:") || exe_l.starts_with("/memfd:"))
+        && ["runc", "crun", "containerd-shim", "docker-runc"]
+            .iter()
+            .any(|rt| exe_l.contains(rt) || name_l.contains(rt) || cmd_l.contains(rt));
+    if !is_benign_runtime_memfd
+        && (exe_l.starts_with("memfd:")
+            || exe_l.starts_with("/memfd:")
+            || exe_l.ends_with(" (deleted)")
+            || [
+                "/tmp/",
+                "/var/tmp/",
+                "/dev/shm/",
+                "/run/shm/",
+                "/var/www/",
+                "/srv/www/",
+            ]
+            .iter()
+            .any(|prefix| exe_l.starts_with(prefix)))
     {
         return true;
     }
@@ -328,40 +334,48 @@ pub fn is_high_signal_ephemeral_exec(
     }
 
     // 3. Web or database process spawning an interpreter/shell/downloader/tunnel
-    let web_or_db_parent = matches!(
-        parent_l.as_str(),
-        "nginx"
-            | "apache2"
-            | "httpd"
-            | "php-fpm"
-            | "php-fpm8.2"
-            | "php-fpm8.3"
-            | "caddy"
-            | "mysqld"
-            | "mariadbd"
-            | "postgres"
-            | "redis-server"
-            | "mongod"
-    ) || parent_l.starts_with("php-fpm");
-    let suspicious_child = matches!(
-        name_l.as_str(),
-        "sh" | "bash"
-            | "dash"
-            | "zsh"
-            | "ash"
-            | "python"
-            | "python3"
-            | "perl"
-            | "ruby"
-            | "curl"
-            | "wget"
-            | "nc"
-            | "ncat"
-            | "netcat"
-            | "socat"
-            | "chmod"
-            | "chown"
-    );
+    // Note: exclude helper shell scripts like `php-fpm.sh` and local Unix-socket healthchecks (`nc -U /var/run/...`)
+    let web_or_db_parent = !parent_l.ends_with(".sh")
+        && (matches!(
+            parent_l.as_str(),
+            "nginx"
+                | "apache2"
+                | "httpd"
+                | "php-fpm"
+                | "php-fpm8.2"
+                | "php-fpm8.3"
+                | "caddy"
+                | "mysqld"
+                | "mariadbd"
+                | "postgres"
+                | "redis-server"
+                | "mongod"
+        ) || parent_l.starts_with("php-fpm"));
+    let is_local_unix_socket_probe =
+        matches!(name_l.as_str(), "nc" | "ncat" | "netcat")
+            && (cmd_l.contains(" -u /var/run/") || cmd_l.contains(" -u /run/"))
+            && !cmd_l.contains(" -e ")
+            && !cmd_l.contains(" -c ");
+    let suspicious_child = !is_local_unix_socket_probe
+        && matches!(
+            name_l.as_str(),
+            "sh" | "bash"
+                | "dash"
+                | "zsh"
+                | "ash"
+                | "python"
+                | "python3"
+                | "perl"
+                | "ruby"
+                | "curl"
+                | "wget"
+                | "nc"
+                | "ncat"
+                | "netcat"
+                | "socat"
+                | "chmod"
+                | "chown"
+        );
     if web_or_db_parent && suspicious_child {
         return true;
     }
@@ -821,6 +835,19 @@ mod tests {
             "/usr/bin/grep",
             "grep -i error /var/log/syslog",
             "cron"
+        ));
+        // Container runtime runc memfd self-clone and php-fpm.sh Unix socket healthcheck ignored
+        assert!(!is_high_signal_ephemeral_exec(
+            "memfd:runc_clon",
+            "/memfd:runc_cloned:/proc/self/exe (deleted)",
+            "runc init",
+            "containerd-shim"
+        ));
+        assert!(!is_high_signal_ephemeral_exec(
+            "nc",
+            "/usr/bin/nc.openbsd",
+            "nc -U /var/run/php-fpm.sock",
+            "php-fpm.sh"
         ));
 
         // Fileless memfd execution caught
