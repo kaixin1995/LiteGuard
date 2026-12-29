@@ -222,7 +222,16 @@ pub(super) async fn sync_cisa_kev_catalog(state: &AppState) -> Result<Value, Str
         .connection
         .lock()
         .ok()
-        .map(|conn| read_setting(&conn, SETTING_CVE_KEV_ETAG))
+        .map(|conn| {
+            let existing_rows: i64 = conn
+                .query_row("SELECT COUNT(1) FROM cve_kev_catalog", [], |r| r.get(0))
+                .unwrap_or(0);
+            if existing_rows > 0 {
+                read_setting(&conn, SETTING_CVE_KEV_ETAG)
+            } else {
+                String::new()
+            }
+        })
         .unwrap_or_default();
 
     let client = build_pinned_http_client(&parsed_url, &addrs, 25)

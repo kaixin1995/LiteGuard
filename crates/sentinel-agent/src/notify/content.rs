@@ -251,6 +251,33 @@ fn zh_rule(finding: &Finding) -> Option<LocalizedFinding> {
                 "保留进程与网络连接证据，遏制出站 C2 或内网横向连接，并轮换相关凭据。",
             ],
         },
+        "PROC-008" => RuleMessage {
+            title: "检测到无文件内存执行（memfd_create）",
+            description: "发现进程直接从匿名内核内存描述符（memfd）启动运行，这是 0-Day 漏洞利用与免杀木马绕过磁盘查杀的典型手法。",
+            impact: &["无文件木马不会在磁盘留下可执行文件，可直接驻留内存窃取凭据、植入后门或横向扩散。"],
+            recommendations: &[
+                "立即核查该 PID 的父进程、命令行与外连 IP，并保留 /proc/<pid>/exe 内存镜像证据。",
+                "如非受信任容器运行时自克隆行为，立即终止该进程并全面排查入侵入口与持久化项。",
+            ],
+        },
+        "PROC-009" => RuleMessage {
+            title: "用户态程序伪装 Linux 内核线程名",
+            description: "一个拥有真实磁盘路径的用户态进程将自身进程名伪装成 [kworker/...] 等内核线程格式。",
+            impact: &["真正的内核线程不存在用户态可执行文件路径；此类伪装几乎只见于高隐蔽性恶意后门或挖矿木马。"],
+            recommendations: &[
+                "立即核查该进程真实可执行文件路径（exe_path）、父进程和网络连接。",
+                "隔离可疑二进制文件并终止恶意进程，同时排查计划任务与 systemd 持久化入口。",
+            ],
+        },
+        "PROC-010" => RuleMessage {
+            title: "进程携带异常 LD_PRELOAD 共享库注入",
+            description: "运行中的进程环境变量包含指向非常规路径（如 /tmp、/dev/shm 或非系统库目录）的 LD_PRELOAD 动态库。",
+            impact: &["攻击者可通过 LD_PRELOAD 劫持系统调用以隐藏进程/连接、窃取密码或植入用户态 Rootkit。"],
+            recommendations: &[
+                "核查该进程的 LD_PRELOAD 路径与对应 .so 文件来源和哈希。",
+                "如非受控调试环境，立即隔离相关 .so 文件并检查 /etc/ld.so.preload 与 Shell 启动脚本。",
+            ],
+        },
         "SERVICE-001" => RuleMessage {
             title: "发现新的监听服务画像",
             description: "当前监听服务相对上一轮服务画像出现新增项。系统会结合协议、端口、公网暴露和进程身份判断是否需要关注。",
@@ -476,6 +503,33 @@ fn zh_rule(finding: &Finding) -> Option<LocalizedFinding> {
                 "如启用 L2+ 主动防御，LiteGuard 将在主机防火墙联动封禁该来源 IP。",
             ],
         },
+        "WEB-004" => RuleMessage {
+            title: "检测到针对 Web 登录或 API 认证的高频爆破",
+            description: "同一公网 IP 在短时间内对登录或鉴权接口发起大量失败请求（401/403/429）。",
+            impact: &["攻击者正在对后台或 API 执行弱口令撞库，一旦命中将直接获得应用层管理权限。"],
+            recommendations: &[
+                "确认主动防御已临时封禁该来源 IP，并核查同一时间窗口是否出现过 200 成功登录。",
+                "为管理后台启用强口令、多因素认证或限制仅内网/ZeroGate 访问。",
+            ],
+        },
+        "WEB-005" => RuleMessage {
+            title: "WAF 识别到恶意扫描器或 WebShell 控制端特征",
+            description: "Web 访问日志捕获到 sqlmap、nuclei、蚁剑、冰蝎、哥斯拉等已知渗透扫描或 WebShell 控制端 User-Agent。",
+            impact: &["攻击者正在对网站执行自动化漏洞利用或直接连接已植入的 WebShell。"],
+            recommendations: &[
+                "核查该来源 IP 访问的完整 URI 列表，确认是否出现 200 响应的可疑脚本文件。",
+                "如已启用主动防御，LiteGuard 将在 3 秒内本地联动防火墙封禁该攻击源 IP。",
+            ],
+        },
+        "WEB-006" => RuleMessage {
+            title: "API 或导出接口出现异常大流量响应（疑似拖库）",
+            description: "同一公网 IP 在短时间内频繁请求 API/导出接口并拉取了异常大规模响应数据。",
+            impact: &["若非预期批量同步或下载，可能存在接口越权、未授权导出或批量数据抓取拖库风险。"],
+            recommendations: &[
+                "核对被拉取的接口路径、调用者身份及响应状态码，确认是否为授权业务拉取。",
+                "如确认异常，立即封禁该 IP 并修复对应接口鉴权、分页上限与频率限制。",
+            ],
+        },
         "ACTIVE-001" => RuleMessage {
             title: "主动响应已封禁大量 IP",
             description: "本轮扫描中主动响应封禁了多个来源 IP；明细请在服务器上查看。",
@@ -560,6 +614,24 @@ fn zh_rule(finding: &Finding) -> Option<LocalizedFinding> {
                 "如非授权运维操作，立即保留 /tmp 与审计日志证据并开展横向排查。",
             ],
         },
+        "ROOTKIT-001" => RuleMessage {
+            title: "Rootkit 信号：发现被隐藏的存活进程（PID 交叉验证异常）",
+            description: "内核事件捕获到的存活 PID 在直接访问 /proc/<pid> 时存在，但在枚举 /proc 目录时不可见。",
+            impact: &["该特征强烈指向内核级或 ld.so.preload 级 Rootkit 正在劫持目录遍历以隐藏恶意进程。"],
+            recommendations: &[
+                "切勿仅依赖本机常规 ps/top 判断；请通过带外快照或可信只读环境取证核查异常 PID。",
+                "尽快排查 /etc/ld.so.preload、内核模块与近期登录记录，必要时从干净镜像重建主机。",
+            ],
+        },
+        "ROOTKIT-002" => RuleMessage {
+            title: "Rootkit 信号：发现隐藏内核模块或运行期内核污染漂移",
+            description: "/sys/module 存在处于 live 状态但未出现在 /proc/modules 的内核模块，或运行期新加载了未签名/树外内核模块。",
+            impact: &["内核级 Rootkit 常通过摘除模块链表来躲避 lsmod 检查，一旦植入将获得最高内核控制权。"],
+            recommendations: &[
+                "核对近期是否执行过驱动/内核更新或安全模块加载；若无合法运维变更则按高危入侵响应。",
+                "立即留存 dmesg 与取证快照，隔离主机网络并从可信基线重装系统。",
+            ],
+        },
         "ROOTKIT-003" => RuleMessage {
             title: "Rootkit 信号：ld.so.preload 存在活动条目",
             description:
@@ -568,6 +640,15 @@ fn zh_rule(finding: &Finding) -> Option<LocalizedFinding> {
             recommendations: &[
                 "验证 ld.so.preload 中列出的每个库路径。",
                 "如怀疑入侵，请从可信介质比对受影响二进制和软件包完整性。",
+            ],
+        },
+        "ROOTKIT-004" => RuleMessage {
+            title: "Rootkit 信号：发现无宿主进程的孤儿监听 TCP 端口",
+            description: "/proc/net/tcp 存在正在监听的端口，但枚举所有可见进程的 /proc/<pid>/fd 均未找到对应 socket 句柄。",
+            impact: &["被隐藏的后门进程常留下无可见属主的监听端口，用于在常规监控之外保持远控通道。"],
+            recommendations: &[
+                "立即核对该监听端口与本机已知服务清单，通过上游防火墙或安全组阻断该端口入站。",
+                "结合 ROOTKIT-001/002 与内核日志深度排查是否存在隐藏进程或内核级后门。",
             ],
         },
         _ => return None,

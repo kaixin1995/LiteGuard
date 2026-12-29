@@ -1059,12 +1059,15 @@ fn classify_probe_path(path: &str) -> Option<ProbeSignature> {
     }
     for (marker, family) in [
         (".env", ProbeFamily::EnvFile),
+        ("/wp-config.php", ProbeFamily::EnvFile),
         ("/.git", ProbeFamily::GitExposure),
         ("/.svn", ProbeFamily::SvnExposure),
         ("wc.db", ProbeFamily::SvnExposure),
         (".svn-base", ProbeFamily::SvnExposure),
         ("wp-admin", ProbeFamily::WordpressAdmin),
         ("phpmyadmin", ProbeFamily::PhpMyAdmin),
+        ("/adminer.php", ProbeFamily::PhpMyAdmin),
+        ("/phpinfo.php", ProbeFamily::ServerStatus),
         ("boaform", ProbeFamily::BoaForm),
         ("actuator", ProbeFamily::Actuator),
         ("server-status", ProbeFamily::ServerStatus),
@@ -1221,10 +1224,6 @@ impl NormalizedPath {
             "auto_prepend_file=php://",
             "/console/login/loginform.jsp",
             "/solr/admin/cores",
-            "/wp-config.php",
-            "/adminer.php",
-            "/phpinfo.php",
-            "__schema",
         ]
         .iter()
         .any(|marker| self.spaced.contains(marker))

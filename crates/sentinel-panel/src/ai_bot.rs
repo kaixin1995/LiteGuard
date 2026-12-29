@@ -538,6 +538,21 @@ fn build_proposal_execution_details(
                     ],
                     cli_preview,
                 ),
+                "enable_nginx_lite_waf" => (
+                    format!("在 {target_label} 启用 Nginx 轻量内联 WAF 防护规则（拦截扫描器 UA、目录穿越、SQLi 与云元数据探测）。"),
+                    "写入规则前强制执行 nginx -t 校验，不通过立即自动回滚移除，保障线上站点零中断。".to_string(),
+                    vec![
+                        "写入 /etc/nginx/conf.d/00-liteguard-waf-maps.conf 映射规则与 server 级引用片段".to_string(),
+                        "执行 nginx -t 语法校验并热重载 Nginx（失败自动回滚）".to_string(),
+                    ],
+                    cli_preview,
+                ),
+                "disable_nginx_lite_waf" => (
+                    format!("在 {target_label} 关闭并移除 LiteGuard 托管的 Nginx 轻量 WAF 规则片段。"),
+                    "删除托管片段后执行 nginx -t 校验并热重载 Nginx。".to_string(),
+                    vec!["移除 Nginx 轻量 WAF 映射与引用片段并重载 Nginx".to_string()],
+                    cli_preview,
+                ),
                 "upgrade_os_packages" => {
                     let pkgs: Vec<&str> = args["packages"]
                         .as_array()

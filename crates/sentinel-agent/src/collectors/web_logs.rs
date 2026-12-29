@@ -96,7 +96,7 @@ pub fn parse_web_log_line(line: &str, source: &str) -> Option<RawEvent> {
         .or_else(|| parse_error_log_line(line, source))
 }
 
-fn parse_web_log_line_with_config(
+pub(crate) fn parse_web_log_line_with_config(
     line: &str,
     source: &str,
     config: &WebConfig,

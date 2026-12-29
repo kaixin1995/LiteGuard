@@ -1758,6 +1758,24 @@ fn build_offline_event_analysis(
             "检查完整命令行与父进程：确认为正常组件脚本可加入 process_command_contains 白名单，否则立即停用排查。",
             "high",
         ),
+        "PROC-008" | "PROC-009" | "PROC-010" => (
+            format!("{}：高危免杀/无文件进程异常（{}）", node_name, rule_id),
+            format!("检测到疑似无文件内存执行、内核线程名伪装或 LD_PRELOAD 注入（{}）。", subject),
+            "优先核查该进程的父进程、真实可执行路径与外连目标；若非受控调试或容器运行时，立即终止并排查入侵入口。",
+            "critical",
+        ),
+        "WEB-004" | "WEB-005" | "WEB-006" => (
+            format!("{}：应用层 Web/API 攻击或异常拉取（{}）", node_name, rule_id),
+            format!("Web/WAF 规则 {} 识别到来自 {} 的高频爆破、扫描器/WebShell 特征或大流量接口拉取。", rule_id, subject),
+            "核对来源 IP 与对应请求路径是否出现 200 成功响应；确认异常后保持防火墙封禁并加固接口鉴权或限流。",
+            "high",
+        ),
+        "ROOTKIT-001" | "ROOTKIT-002" | "ROOTKIT-003" | "ROOTKIT-004" => (
+            format!("{}：疑似内核/用户态 Rootkit 隐藏信号（{}）", node_name, rule_id),
+            format!("交叉校验发现 {} 异常信号（{}），可能存在隐藏进程、隐藏内核模块或无主监听端口。", rule_id, subject),
+            "请勿仅凭常规 ps/lsmod 下结论；优先隔离主机并核对 dmesg、/etc/ld.so.preload 与近期变更，确认入侵后建议干净重建。",
+            "critical",
+        ),
         "SSH-001" => (
             format!("{}：root SSH 登录成功（{}）", node_name, subject),
             format!("root 账号成功通过 SSH 登录（{}）。", subject),
@@ -5976,6 +5994,14 @@ pub(super) fn risk_metadata_for_action(command_type: &str, args: &Value) -> (&'s
             "enable_nginx_access_log" | "harden_mysql_secure_file_priv" => (
                 "低风险",
                 "自动备份原配置并在重载前校验语法，失败自动回滚",
+            ),
+            "enable_nginx_lite_waf" => (
+                "可逆加固",
+                "下发 Nginx 轻量内联 403 WAF 规则并强制执行 nginx -t 语法预检，失败自动回滚移除，随时可一键关闭",
+            ),
+            "disable_nginx_lite_waf" => (
+                "需复核",
+                "移除 LiteGuard 托管的 Nginx 轻量 WAF 规则片段并重载 Nginx",
             ),
             "firewall_block_public_port" => (
                 "可逆加固",

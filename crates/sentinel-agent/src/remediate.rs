@@ -3199,12 +3199,12 @@ const NGINX_LITE_WAF_MAPS_CONF: &str = r#"# Managed by LiteGuard v0.14+ (Safe Li
 # Blocks known offensive scanner/WebShell UAs and exploit payloads at Nginx before reaching apps.
 map $http_user_agent $lg_waf_bad_ua {
     default 0;
-    ~*(sqlmap|nikto|nuclei|acunetix|nessus|gobuster|dirsearch|ffuf|zgrab|masscan|wfuzz|feroxbuster|wpscan|hydra|havij|w3af|appscan|antsword|behinder|godzilla) 1;
+    "~*(sqlmap|nikto|nuclei|acunetix|nessus|gobuster|dirsearch|ffuf|zgrab|masscan|wfuzz|feroxbuster|wpscan|hydra|havij|w3af|appscan|antsword|behinder|godzilla)" 1;
 }
 
 map $request_uri $lg_waf_bad_uri {
     default 0;
-    ~*(\.\./|\.\.\\|%2e%2e|%252e%252e|/\.env|/\.git/|/\.svn/|/wp-config\.php|/adminer\.php|eval-stdin\.php|pearcmd|php://filter|php://input|\$\{jndi:|union(\+|%20|/\*\*/)+select|into(\+|%20)+outfile|load_file\(|169\.254\.169\.254|100\.100\.100\.200) 1;
+    "~*(\.\./|\.\.%5c|%2e%2e|%252e%252e|/\.env|/\.git/|/\.svn/|/wp-config\.php|eval-stdin\.php|pearcmd|php://filter|php://input|\$\{jndi:|union(\+|%20|/\*\*/)+select|into(\+|%20)+outfile|load_file\(|169\.254\.169\.254|100\.100\.100\.200)" 1;
 }
 "#;
 
@@ -3216,6 +3216,8 @@ if ($lg_waf_bad_uri) {
     return 403;
 }
 "#;
+
+const NGINX_LITE_WAF_DISABLED_STUB: &str = "# Managed by LiteGuard (Nginx Lite WAF disabled; safe no-op stub so existing server{} include directives stay valid)\n";
 
 fn execute_enable_nginx_lite_waf(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
     let nginx_dir = sys_root.join("etc/nginx");
@@ -3268,6 +3270,8 @@ fn execute_enable_nginx_lite_waf(sys_root: &Path) -> SentinelResult<RemediationO
 fn execute_disable_nginx_lite_waf(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
     let maps_path = sys_root.join(NGINX_LITE_WAF_MAPS_REL);
     let snippet_path = sys_root.join(NGINX_LITE_WAF_SNIPPET_REL);
+    let prev_maps = fs::read_to_string(&maps_path).ok();
+    let prev_snippet = fs::read_to_string(&snippet_path).ok();
     let mut removed = Vec::new();
     for (p, rel) in [
         (&maps_path, NGINX_LITE_WAF_MAPS_REL),
@@ -3278,11 +3282,37 @@ fn execute_disable_nginx_lite_waf(sys_root: &Path) -> SentinelResult<Remediation
             removed.push(format!("/{rel}"));
         }
     }
-    if sys_root == Path::new("/")
-        && !removed.is_empty()
-        && command_output("nginx", &["-t"], Duration::from_secs(10))
-            .is_some_and(|o| o.status_success)
-    {
+    let mut kept_noop_stub = false;
+    if sys_root == Path::new("/") && !removed.is_empty() {
+        let initial_ok = command_output("nginx", &["-t"], Duration::from_secs(10))
+            .is_some_and(|o| o.status_success);
+        if !initial_ok {
+            // If an existing server{} block still has `include /etc/nginx/snippets/liteguard-waf-guard.conf;`,
+            // write a harmless empty stub so Nginx stays 100% valid while WAF rules remain disabled.
+            if let Some(parent) = snippet_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&snippet_path, NGINX_LITE_WAF_DISABLED_STUB);
+            let stub_out = command_output("nginx", &["-t"], Duration::from_secs(10));
+            if stub_out.as_ref().is_some_and(|o| o.status_success) {
+                kept_noop_stub = true;
+            } else {
+                // Roll back cleanly so Nginx configuration is never left broken.
+                if let Some(orig) = prev_maps {
+                    let _ = fs::write(&maps_path, orig);
+                }
+                if let Some(orig) = prev_snippet {
+                    let _ = fs::write(&snippet_path, orig);
+                }
+                let detail = stub_out
+                    .map(|o| o.stdout.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "nginx -t failed".to_string());
+                return Err(SentinelError::Command(format!(
+                    "关闭 Nginx 轻量 WAF 后 nginx -t 校验失败，已自动回滚原配置保障业务零中断：{detail}"
+                )));
+            }
+        }
         let _ = command_output("nginx", &["-s", "reload"], Duration::from_secs(10));
     }
     Ok(RemediationOutcome {
@@ -3290,6 +3320,8 @@ fn execute_disable_nginx_lite_waf(sys_root: &Path) -> SentinelResult<Remediation
         status: "applied".to_string(),
         detail: if removed.is_empty() {
             "主机未部署 LiteGuard Nginx 轻量 WAF 片段，无需移除。".to_string()
+        } else if kept_noop_stub {
+            "已关闭 Nginx 轻量 WAF 并重载 Nginx；检测到站点配置仍引用了 snippet，已自动保留空占位文件以确保业务零中断。".to_string()
         } else {
             format!("已移除 Nginx 轻量 WAF 规则片段并重载 Nginx：{}", removed.join(", "))
         },
@@ -3716,5 +3748,28 @@ containerd.io:
         .collect();
         let (ok_partial, _) = reconcile_post_upgrade_versions(&pkgs, &before, &after_partial);
         assert!(!ok_partial);
+    }
+
+    #[test]
+    fn enable_and_disable_nginx_lite_waf_writes_quoted_maps_and_cleans_up() {
+        let dir = TempDir::new().unwrap();
+        let cfg = SentinelConfig::default();
+        // Fails cleanly if /etc/nginx does not exist
+        let err = execute_remediation_action(&cfg, dir.path(), "enable_nginx_lite_waf").unwrap_err();
+        assert!(err.to_string().contains("/etc/nginx"));
+
+        fs::create_dir_all(dir.path().join("etc/nginx")).unwrap();
+        let enabled = execute_remediation_action(&cfg, dir.path(), "enable_nginx_lite_waf").unwrap();
+        assert_eq!(enabled.status, "applied");
+        let maps = fs::read_to_string(dir.path().join(NGINX_LITE_WAF_MAPS_REL)).unwrap();
+        // Regexes containing `{` must be double-quoted for Nginx config parser validity
+        assert!(maps.contains("\"~*(sqlmap|"));
+        assert!(maps.contains("\"~*(\\.\\./|"));
+        assert!(dir.path().join(NGINX_LITE_WAF_SNIPPET_REL).is_file());
+
+        let disabled = execute_remediation_action(&cfg, dir.path(), "disable_nginx_lite_waf").unwrap();
+        assert_eq!(disabled.status, "applied");
+        assert!(!dir.path().join(NGINX_LITE_WAF_MAPS_REL).exists());
+        assert!(!dir.path().join(NGINX_LITE_WAF_SNIPPET_REL).exists());
     }
 }

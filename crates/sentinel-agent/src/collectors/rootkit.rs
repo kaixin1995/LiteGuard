@@ -161,7 +161,7 @@ pub fn find_hidden_lkms(proc_modules_path: &Path, sys_module_dir: &Path) -> BTre
         for line in content.lines() {
             if let Some(name) = line.split_whitespace().next() {
                 if !name.is_empty() {
-                    visible.insert(name.to_string());
+                    visible.insert(name.replace('-', "_"));
                 }
             }
         }
@@ -181,7 +181,7 @@ pub fn find_hidden_lkms(proc_modules_path: &Path, sys_module_dir: &Path) -> BTre
                 continue;
             }
             let initstate = entry.path().join("initstate");
-            if initstate.exists() && !visible.contains(&name) {
+            if initstate.exists() && !visible.contains(&name.replace('-', "_")) {
                 // Only flag modules whose initstate is "live" (ignore transient "coming"/"going")
                 if let Ok(state) = fs::read_to_string(&initstate) {
                     if state.trim() == "live" {
@@ -329,9 +329,11 @@ mod tests {
         fs::write(&proc_mods, "ext4 1024 1 - Live 0x0\nnf_tables 2048 2 - Live 0x0\n").unwrap();
 
         let sys_mod = dir.path().join("sys_module");
-        // Visible LKM
+        // Visible LKM (exact match + hyphen/underscore normalized match)
         fs::create_dir_all(sys_mod.join("ext4")).unwrap();
         fs::write(sys_mod.join("ext4/initstate"), "live\n").unwrap();
+        fs::create_dir_all(sys_mod.join("nf-tables")).unwrap();
+        fs::write(sys_mod.join("nf-tables/initstate"), "live\n").unwrap();
         // Built-in kernel module (NO initstate -> must NOT alert!)
         fs::create_dir_all(sys_mod.join("tcp_cubic")).unwrap();
         // Hidden LKM rootkit (initstate == live, NOT in /proc/modules -> MUST alert!)

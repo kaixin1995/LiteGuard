@@ -300,8 +300,14 @@ pub(super) fn humanize_crowdsec_scenario(scenario: &str) -> &'static str {
         "全端口横向扫描探测源"
     } else if lower.contains("sbl") || lower.contains("spamhaus") {
         "Spamhaus DROP 恶意僵尸网络/黑产网段"
+    } else if lower.contains("firehol_webserver") {
+        "FireHOL Web/WAF 实时攻击源 IP"
+    } else if lower.contains("firehol_abusers") {
+        "FireHOL 24h 活跃恶意入侵源"
     } else if lower.contains("firehol") {
         "FireHOL Level 1 综合高危威胁网段"
+    } else if lower.contains("cins") {
+        "CINS Army 实时高危威胁 IP"
     } else if lower.contains("feodo") {
         "Abuse.ch Feodo 僵尸网络 C2 控制服务器"
     } else if lower.contains("ipsum") {

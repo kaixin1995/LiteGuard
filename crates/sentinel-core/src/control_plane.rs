@@ -35,6 +35,8 @@ pub const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
     "fix_all_improper_permissions",
     "harden_mysql_secure_file_priv",
     "enable_nginx_access_log",
+    "enable_nginx_lite_waf",
+    "disable_nginx_lite_waf",
     "allowlist_add_port",
     "allowlist_remove_port",
     "harden_sshd_log_level",

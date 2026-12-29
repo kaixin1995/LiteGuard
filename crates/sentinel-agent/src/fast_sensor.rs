@@ -7,7 +7,7 @@
 //!    local firewall active response + urgent scan wakeup (while normal Panel upload stays 60s).
 
 use crate::active_response::apply_active_response;
-use crate::collectors::web_logs::parse_web_log_line;
+use crate::collectors::web_logs::parse_web_log_line_with_config;
 use crate::collectors::{CollectContext, Collector};
 use crate::detectors::web_rules::WebDetector;
 use crate::detectors::{DetectContext, Detector};
@@ -262,7 +262,8 @@ fn collect_incremental_web_events(config: &SentinelConfig) -> Vec<RawEvent> {
             continue;
         }
         let available = len.saturating_sub(*entry);
-        let read_start = if available > FAST_WEB_TAIL_MAX_BYTES {
+        let capped = available > FAST_WEB_TAIL_MAX_BYTES;
+        let read_start = if capped {
             len.saturating_sub(FAST_WEB_TAIL_MAX_BYTES)
         } else {
             *entry
@@ -277,9 +278,14 @@ fn collect_incremental_web_events(config: &SentinelConfig) -> Vec<RawEvent> {
         *entry = len;
 
         let source = path.to_string_lossy().to_string();
-        let text = String::from_utf8_lossy(&buf);
+        let raw_text = String::from_utf8_lossy(&buf);
+        let text = if capped {
+            raw_text.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
+        } else {
+            raw_text.as_ref()
+        };
         for line in text.lines() {
-            if let Some(ev) = parse_web_log_line(line, &source) {
+            if let Some(ev) = parse_web_log_line_with_config(line, &source, &config.web) {
                 events.push(ev);
                 if events.len() >= 256 {
                     return events;

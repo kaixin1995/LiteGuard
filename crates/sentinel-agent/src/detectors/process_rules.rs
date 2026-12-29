@@ -706,6 +706,18 @@ fn deleted_executable_assessment(event: &RawEvent, ctx: &DetectContext) -> Optio
     if !is_deleted_executable_path(&exe_path) {
         return None;
     }
+    // Exempt benign container runtime memfd self-clones (`runc`/`crun` CVE-2019-5736 protection)
+    let exe_l = exe_path.trim().to_ascii_lowercase();
+    if exe_l.starts_with("memfd:") || exe_l.starts_with("/memfd:") {
+        let name_l = string_field(event, "name").trim().to_ascii_lowercase();
+        let cmd_l = string_field(event, "cmdline").trim().to_ascii_lowercase();
+        if ["runc", "crun", "containerd-shim", "docker-runc"]
+            .iter()
+            .any(|rt| exe_l.contains(rt) || name_l.contains(rt) || cmd_l.contains(rt))
+        {
+            return None;
+        }
+    }
 
     let normalized_path = normalize_deleted_executable_path(&exe_path);
     let mut assessment = RiskAssessment::default();
@@ -862,8 +874,14 @@ fn web_service_child_assessment(
         return None;
     }
 
-    // Never flag legitimate web/db worker children or standard log rotation / mail helpers.
-    if is_web_or_db_service_name(&name)
+    // Never flag legitimate web/db worker children, log rotation, mail helpers, or local Unix-socket probes.
+    let cmd_l = cmdline.to_ascii_lowercase();
+    let is_local_unix_socket_probe = matches!(name.as_str(), "nc" | "ncat" | "netcat")
+        && (cmd_l.contains(" -u /var/run/") || cmd_l.contains(" -u /run/"))
+        && !cmd_l.contains(" -e ")
+        && !cmd_l.contains(" -c ");
+    if is_local_unix_socket_probe
+        || is_web_or_db_service_name(&name)
         || is_web_or_db_service_name(&exe_base)
         || matches!(
             name.as_str(),
@@ -921,7 +939,7 @@ fn web_service_child_assessment(
 
 fn is_web_or_db_service_name(name: &str) -> bool {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.ends_with(".sh") {
         return false;
     }
     matches!(
@@ -3254,7 +3272,7 @@ mod tests {
     fn v014_zero_day_heuristics_detect_memfd_spoofed_kthread_and_ld_preload_without_fp() {
         let ctx = DetectContext::new(Arc::new(SentinelConfig::default()));
 
-        // PROC-008: fileless memfd execution triggers Critical; runc memfd self-clone is exempted!
+        // PROC-008 + PROC-002: fileless memfd execution triggers Critical; runc memfd self-clone is exempted from BOTH!
         let evil_memfd = RawEvent::new("process", "process_snapshot")
             .with_field("pid", "9001")
             .with_field("name", "worker")
@@ -3272,6 +3290,23 @@ mod tests {
             f_memfd.iter().filter(|f| f.rule_id == "PROC-008").count(),
             1
         );
+        assert!(
+            !f_memfd
+                .iter()
+                .any(|f| f.rule_id == "PROC-002" && f.subject.contains("runc_cloned")),
+            "runc memfd self-clone must not trigger PROC-002"
+        );
+
+        // PROC-007: php-fpm.sh healthcheck calling nc -U /var/run/php-fpm.sock must NOT trigger PROC-007
+        let phpfpm_probe = RawEvent::new("process", "process_snapshot")
+            .with_field("pid", "9006")
+            .with_field("name", "nc")
+            .with_field("parent_name", "php-fpm.sh")
+            .with_field("exe_path", "/usr/bin/nc.openbsd")
+            .with_field("cmdline", "nc -U /var/run/php-fpm.sock")
+            .with_field("uid", "0");
+        let f_probe = ProcessDetector.detect(&[phpfpm_probe], &ctx);
+        assert!(!f_probe.iter().any(|f| f.rule_id == "PROC-007"));
 
         // PROC-009: userland process with real exe pretending to be [kworker/0:1] triggers Critical;
         // real kernel thread with empty exe_path does NOT trigger!
