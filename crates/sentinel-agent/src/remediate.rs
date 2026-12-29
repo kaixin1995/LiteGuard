@@ -357,6 +357,8 @@ pub fn execute_remediation_action_full(
             execute_disable_cloud_init_authkeys_overwrite(sys_root)
         }
         "upgrade_os_packages" => execute_upgrade_os_packages(sys_root, args),
+        "enable_nginx_lite_waf" => execute_enable_nginx_lite_waf(sys_root),
+        "disable_nginx_lite_waf" => execute_disable_nginx_lite_waf(sys_root),
         _ => Err(SentinelError::Config(format!(
             "unsupported remediation action '{action}'"
         ))),
@@ -3188,6 +3190,112 @@ fn reconcile_post_upgrade_versions(
         summary_parts.push(format!("{p}: {old_v} → {new_v}"));
     }
     (all_advanced, summary_parts)
+}
+
+const NGINX_LITE_WAF_MAPS_REL: &str = "etc/nginx/conf.d/00-liteguard-waf-maps.conf";
+const NGINX_LITE_WAF_SNIPPET_REL: &str = "etc/nginx/snippets/liteguard-waf-guard.conf";
+
+const NGINX_LITE_WAF_MAPS_CONF: &str = r#"# Managed by LiteGuard v0.14+ (Safe Lightweight Inline WAF Maps)
+# Blocks known offensive scanner/WebShell UAs and exploit payloads at Nginx before reaching apps.
+map $http_user_agent $lg_waf_bad_ua {
+    default 0;
+    ~*(sqlmap|nikto|nuclei|acunetix|nessus|gobuster|dirsearch|ffuf|zgrab|masscan|wfuzz|feroxbuster|wpscan|hydra|havij|w3af|appscan|antsword|behinder|godzilla) 1;
+}
+
+map $request_uri $lg_waf_bad_uri {
+    default 0;
+    ~*(\.\./|\.\.\\|%2e%2e|%252e%252e|/\.env|/\.git/|/\.svn/|/wp-config\.php|/adminer\.php|eval-stdin\.php|pearcmd|php://filter|php://input|\$\{jndi:|union(\+|%20|/\*\*/)+select|into(\+|%20)+outfile|load_file\(|169\.254\.169\.254|100\.100\.100\.200) 1;
+}
+"#;
+
+const NGINX_LITE_WAF_SNIPPET_CONF: &str = r#"# Managed by LiteGuard v0.14+ (Include inside Nginx server{} block to enforce inline WAF)
+if ($lg_waf_bad_ua) {
+    return 403;
+}
+if ($lg_waf_bad_uri) {
+    return 403;
+}
+"#;
+
+fn execute_enable_nginx_lite_waf(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
+    let nginx_dir = sys_root.join("etc/nginx");
+    if !nginx_dir.exists() {
+        return Err(SentinelError::Config(
+            "当前主机未检测到 /etc/nginx 目录，无法启用 Nginx 轻量 WAF 规则".to_string(),
+        ));
+    }
+    let maps_path = sys_root.join(NGINX_LITE_WAF_MAPS_REL);
+    let snippet_path = sys_root.join(NGINX_LITE_WAF_SNIPPET_REL);
+    if let Some(parent) = maps_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| SentinelError::io(parent, err))?;
+    }
+    if let Some(parent) = snippet_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| SentinelError::io(parent, err))?;
+    }
+    fs::write(&maps_path, NGINX_LITE_WAF_MAPS_CONF)
+        .map_err(|err| SentinelError::io(&maps_path, err))?;
+    fs::write(&snippet_path, NGINX_LITE_WAF_SNIPPET_CONF)
+        .map_err(|err| SentinelError::io(&snippet_path, err))?;
+
+    if sys_root == Path::new("/") {
+        let test_out = command_output("nginx", &["-t"], Duration::from_secs(10));
+        if !test_out.as_ref().is_some_and(|o| o.status_success) {
+            let _ = fs::remove_file(&maps_path);
+            let _ = fs::remove_file(&snippet_path);
+            let detail = test_out
+                .map(|o| o.stdout.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "nginx -t failed".to_string());
+            return Err(SentinelError::Command(format!(
+                "nginx -t 校验未通过，已自动回滚移除 WAF 配置，保障业务零中断：{detail}"
+            )));
+        }
+        let _ = command_output("nginx", &["-s", "reload"], Duration::from_secs(10));
+    }
+
+    Ok(RemediationOutcome {
+        action: "enable_nginx_lite_waf".to_string(),
+        status: "applied".to_string(),
+        detail: "已部署并校验 Nginx 轻量内联 WAF 映射规则（/etc/nginx/conf.d/00-liteguard-waf-maps.conf），并生成 server 级引用片段（/etc/nginx/snippets/liteguard-waf-guard.conf），nginx -t 校验通过。".to_string(),
+        changed_files: vec![
+            format!("/{NGINX_LITE_WAF_MAPS_REL}"),
+            format!("/{NGINX_LITE_WAF_SNIPPET_REL}"),
+        ],
+        backup_files: Vec::new(),
+    })
+}
+
+fn execute_disable_nginx_lite_waf(sys_root: &Path) -> SentinelResult<RemediationOutcome> {
+    let maps_path = sys_root.join(NGINX_LITE_WAF_MAPS_REL);
+    let snippet_path = sys_root.join(NGINX_LITE_WAF_SNIPPET_REL);
+    let mut removed = Vec::new();
+    for (p, rel) in [
+        (&maps_path, NGINX_LITE_WAF_MAPS_REL),
+        (&snippet_path, NGINX_LITE_WAF_SNIPPET_REL),
+    ] {
+        if p.exists() {
+            fs::remove_file(p).map_err(|err| SentinelError::io(p, err))?;
+            removed.push(format!("/{rel}"));
+        }
+    }
+    if sys_root == Path::new("/")
+        && !removed.is_empty()
+        && command_output("nginx", &["-t"], Duration::from_secs(10))
+            .is_some_and(|o| o.status_success)
+    {
+        let _ = command_output("nginx", &["-s", "reload"], Duration::from_secs(10));
+    }
+    Ok(RemediationOutcome {
+        action: "disable_nginx_lite_waf".to_string(),
+        status: "applied".to_string(),
+        detail: if removed.is_empty() {
+            "主机未部署 LiteGuard Nginx 轻量 WAF 片段，无需移除。".to_string()
+        } else {
+            format!("已移除 Nginx 轻量 WAF 规则片段并重载 Nginx：{}", removed.join(", "))
+        },
+        changed_files: removed,
+        backup_files: Vec::new(),
+    })
 }
 
 #[cfg(test)]

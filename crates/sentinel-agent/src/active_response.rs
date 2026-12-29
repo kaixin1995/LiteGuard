@@ -1063,7 +1063,9 @@ fn block_candidate(finding: &Finding, config: &SentinelConfig) -> Option<BlockCa
     let candidate = match finding.rule_id.as_str() {
         "WEB-001" if config.active_response.web_enabled => web_probe_candidate(finding, config),
         "WEB-002" if config.active_response.web_enabled => web_error_candidate(finding, config),
-        "WEB-003" if config.active_response.web_enabled => waf_block_candidate(finding),
+        "WEB-003" | "WEB-004" | "WEB-005" if config.active_response.web_enabled => {
+            waf_block_candidate(finding)
+        }
         "SSH-001" if config.active_response.ssh_enabled && untrusted_root_armed => {
             untrusted_root_login_candidate(finding, config)
         }
@@ -1615,8 +1617,8 @@ fn response_layer(
             permanent_after: Some(layered_permanent_after(config, 3)),
             action: None,
         }),
-        "WEB-003" => Some(ResponseLayer {
-            name: "external_waf_block",
+        "WEB-003" | "WEB-004" | "WEB-005" => Some(ResponseLayer {
+            name: "waf_application_block",
             ttl_multiplier: 2,
             permanent_after: Some(layered_permanent_after(config, 2)),
             action: None,

@@ -72,6 +72,27 @@ impl Detector for ProcessDetector {
                 Severity::Critical,
                 "A web server, PHP worker, or database process spawned a shell, script interpreter, tunneling tool, or temporary binary.",
             ),
+            RuleMetadata::new(
+                "PROC-008",
+                "Fileless in-memory execution via memfd_create",
+                Category::Process,
+                Severity::Critical,
+                "A process is executing directly from an anonymous kernel memfd descriptor, a common fileless malware and 0-day evasion technique.",
+            ),
+            RuleMetadata::new(
+                "PROC-009",
+                "Userland process spoofing Linux kernel thread name",
+                Category::Process,
+                Severity::Critical,
+                "A userland executable is masquerading as a bracketed kernel thread such as [kworker/...] or [ksoftirqd/...].",
+            ),
+            RuleMetadata::new(
+                "PROC-010",
+                "Process launched with suspicious LD_PRELOAD injection",
+                Category::Process,
+                Severity::High,
+                "A running process carries an LD_PRELOAD environment variable pointing outside standard system libraries.",
+            ),
         ]
     }
 
@@ -185,6 +206,15 @@ fn detect_process_events(
                 &mut package_owner_cache,
             ));
         }
+        if is_suspicious_memfd_execution(event) {
+            findings.push(memfd_fileless_execution_finding(event, ctx));
+        }
+        if is_spoofed_kernel_thread_process(event) {
+            findings.push(spoofed_kernel_thread_finding(event, ctx));
+        }
+        if let Some(suspicious_preload) = suspicious_process_ld_preload(event) {
+            findings.push(process_ld_preload_finding(event, ctx, &suspicious_preload));
+        }
         if let Some(tool_match) = known_tool_match(event, &ctx.config.process.known_bad_tool_names)
         {
             findings.push(miner_or_scanner(
@@ -291,6 +321,193 @@ fn cmdline_contains_rust_build_command(cmdline: &str) -> bool {
 
 fn normalize_path(value: &str) -> String {
     value.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// Detect fileless `memfd_create` execution while exempting known benign runtimes (`runc` CVE-2019-5736 self-clone, browsers/JIT).
+fn is_suspicious_memfd_execution(event: &RawEvent) -> bool {
+    let exe_l = string_field(event, "exe_path").trim().to_ascii_lowercase();
+    if !(exe_l.starts_with("memfd:") || exe_l.starts_with("/memfd:")) {
+        return false;
+    }
+    let name_l = string_field(event, "name").trim().to_ascii_lowercase();
+    let cmd_l = string_field(event, "cmdline").trim().to_ascii_lowercase();
+    // Exempt legitimate container runtimes (`runc`/`crun` self-clone to memfd for security) and desktop JIT/audio
+    for benign in [
+        "runc",
+        "crun",
+        "containerd-shim",
+        "docker-runc",
+        "chromium",
+        "chrome",
+        "firefox",
+        "electron",
+        "pulseaudio",
+        "pipewire",
+        "qemu",
+    ] {
+        if exe_l.contains(benign) || name_l.contains(benign) || cmd_l.contains(benign) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True Linux kernel threads have no `/proc/<pid>/exe` target. A non-empty `exe_path` paired with
+/// a bracketed kernel thread name (`[kworker/...]`) is a high-confidence malware masquerade signal.
+fn is_spoofed_kernel_thread_process(event: &RawEvent) -> bool {
+    let exe = string_field(event, "exe_path");
+    if exe.trim().is_empty() {
+        return false;
+    }
+    let name_l = string_field(event, "name").to_ascii_lowercase();
+    let cmd_l = string_field(event, "cmdline").to_ascii_lowercase();
+    crate::fast_sensor::looks_like_spoofed_kernel_thread(&name_l, &cmd_l)
+}
+
+/// Flag per-process `LD_PRELOAD=` pointing to staging/user/relative paths or unknown libraries outside system dirs.
+fn suspicious_process_ld_preload(event: &RawEvent) -> Option<String> {
+    let raw = event.field("ld_preload_env")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut bad_entries = Vec::new();
+    for entry in raw.split(|c: char| c == ':' || c.is_whitespace()) {
+        let p = entry.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let lower = p.to_ascii_lowercase();
+        let known_benign_allocator = [
+            "libjemalloc",
+            "libtcmalloc",
+            "libmimalloc",
+            "libeatmydata",
+            "libfakeroot",
+            "libasan",
+            "libtsan",
+            "libubsan",
+            "libvips",
+            "libgtk",
+            "libnss_",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        let in_system_lib_dir = lower.starts_with("/usr/lib/")
+            || lower.starts_with("/usr/lib64/")
+            || lower.starts_with("/lib/")
+            || lower.starts_with("/lib64/");
+        if !in_system_lib_dir || (!known_benign_allocator && lower.contains("/.")) {
+            bad_entries.push(p.to_string());
+        }
+    }
+    (!bad_entries.is_empty()).then(|| bad_entries.join(", "))
+}
+
+fn memfd_fileless_execution_finding(event: &RawEvent, ctx: &DetectContext) -> Finding {
+    let pid = string_field(event, "pid");
+    let name = string_field(event, "name");
+    let exe = string_field(event, "exe_path");
+    let cmdline = string_field(event, "cmdline");
+    let uid = string_field(event, "uid");
+    let parent = string_field(event, "parent_name");
+    Finding::new(
+        &ctx.host_id,
+        "Fileless in-memory execution via memfd_create",
+        "A process is executing directly from an anonymous in-memory memfd descriptor without an on-disk binary.",
+        Severity::Critical,
+        Category::Process,
+        "PROC-008",
+        format!("{name} (pid={pid})"),
+    )
+    .with_confidence(sentinel_core::Confidence::High)
+    .with_evidence_deduped_by(
+        vec![
+            evidence("pid", pid),
+            evidence("name", name),
+            evidence("exe_path", exe),
+            evidence("cmdline", cmdline),
+            evidence("uid", uid),
+            evidence("parent_name", parent),
+        ],
+        &["exe_path", "name"],
+    )
+    .with_impact(vec![
+        "Fileless memfd execution is a primary technique used by 0-day exploits and evasive Linux implants to bypass file-based antivirus.".to_string(),
+    ])
+    .with_recommendations(vec![
+        "Inspect the parent process and active sockets immediately, dump /proc/<pid>/exe for forensics if needed, and terminate the process if unauthorized.".to_string(),
+    ])
+}
+
+fn spoofed_kernel_thread_finding(event: &RawEvent, ctx: &DetectContext) -> Finding {
+    let pid = string_field(event, "pid");
+    let name = string_field(event, "name");
+    let exe = string_field(event, "exe_path");
+    let cmdline = string_field(event, "cmdline");
+    let uid = string_field(event, "uid");
+    Finding::new(
+        &ctx.host_id,
+        "Userland process spoofing Linux kernel thread name",
+        "A userland binary with a real /proc/<pid>/exe target is masquerading as a Linux kernel thread.",
+        Severity::Critical,
+        Category::Process,
+        "PROC-009",
+        format!("{name} -> {exe}"),
+    )
+    .with_confidence(sentinel_core::Confidence::High)
+    .with_evidence_deduped_by(
+        vec![
+            evidence("pid", pid),
+            evidence("name", name),
+            evidence("exe_path", exe),
+            evidence("cmdline", cmdline),
+            evidence("uid", uid),
+        ],
+        &["exe_path", "name"],
+    )
+    .with_impact(vec![
+        "Real kernel threads never have a userland executable symlink; this is a high-confidence indicator of malware or rootkit masquerading.".to_string(),
+    ])
+    .with_recommendations(vec![
+        "Quarantine the backing executable, terminate the process, and audit persistence mechanisms immediately.".to_string(),
+    ])
+}
+
+fn process_ld_preload_finding(
+    event: &RawEvent,
+    ctx: &DetectContext,
+    suspicious_preload: &str,
+) -> Finding {
+    let pid = string_field(event, "pid");
+    let name = string_field(event, "name");
+    let exe = string_field(event, "exe_path");
+    let uid = string_field(event, "uid");
+    Finding::new(
+        &ctx.host_id,
+        "Process launched with suspicious LD_PRELOAD injection",
+        "A running process carries an LD_PRELOAD library path outside standard system library directories.",
+        Severity::High,
+        Category::Process,
+        "PROC-010",
+        format!("{name} ({suspicious_preload})"),
+    )
+    .with_confidence(sentinel_core::Confidence::High)
+    .with_evidence_deduped_by(
+        vec![
+            evidence("pid", pid),
+            evidence("name", name),
+            evidence("exe_path", exe),
+            evidence("uid", uid),
+            evidence("ld_preload", suspicious_preload),
+        ],
+        &["name", "ld_preload"],
+    )
+    .with_impact(vec![
+        "Per-process LD_PRELOAD injection can stealthily hook libc functions, steal credentials, or hide activity without modifying /etc/ld.so.preload.".to_string(),
+    ])
+    .with_recommendations(vec![
+        "Verify the injected shared object path and check how the process was launched (shell profile, systemd unit, or parent process).".to_string(),
+    ])
 }
 
 fn temp_process(
@@ -3030,6 +3247,69 @@ mod tests {
                 &dirs
             ),
             Some("/tmp/evil.sh".to_string())
+        );
+    }
+
+    #[test]
+    fn v014_zero_day_heuristics_detect_memfd_spoofed_kthread_and_ld_preload_without_fp() {
+        let ctx = DetectContext::new(Arc::new(SentinelConfig::default()));
+
+        // PROC-008: fileless memfd execution triggers Critical; runc memfd self-clone is exempted!
+        let evil_memfd = RawEvent::new("process", "process_snapshot")
+            .with_field("pid", "9001")
+            .with_field("name", "worker")
+            .with_field("exe_path", "/memfd:payload (deleted)")
+            .with_field("cmdline", "./worker")
+            .with_field("uid", "0");
+        let runc_memfd = RawEvent::new("process", "process_snapshot")
+            .with_field("pid", "9002")
+            .with_field("name", "runc")
+            .with_field("exe_path", "/memfd:runc_cloned:/proc/self/exe (deleted)")
+            .with_field("cmdline", "runc init")
+            .with_field("uid", "0");
+        let f_memfd = ProcessDetector.detect(&[evil_memfd, runc_memfd], &ctx);
+        assert_eq!(
+            f_memfd.iter().filter(|f| f.rule_id == "PROC-008").count(),
+            1
+        );
+
+        // PROC-009: userland process with real exe pretending to be [kworker/0:1] triggers Critical;
+        // real kernel thread with empty exe_path does NOT trigger!
+        let fake_kworker = RawEvent::new("process", "process_snapshot")
+            .with_field("pid", "9003")
+            .with_field("name", "[kworker/0:1]")
+            .with_field("exe_path", "/usr/local/bin/implant")
+            .with_field("cmdline", "[kworker/0:1]")
+            .with_field("uid", "0");
+        let real_kworker = RawEvent::new("process", "process_snapshot")
+            .with_field("pid", "12")
+            .with_field("name", "[kworker/0:1]")
+            .with_field("exe_path", "")
+            .with_field("cmdline", "")
+            .with_field("uid", "0");
+        let f_kth = ProcessDetector.detect(&[fake_kworker, real_kworker], &ctx);
+        assert_eq!(
+            f_kth.iter().filter(|f| f.rule_id == "PROC-009").count(),
+            1
+        );
+
+        // PROC-010: suspicious LD_PRELOAD under /tmp triggers High; system libjemalloc does NOT!
+        let evil_preload = RawEvent::new("process", "process_snapshot")
+            .with_field("pid", "9004")
+            .with_field("name", "sshd")
+            .with_field("exe_path", "/usr/sbin/sshd")
+            .with_field("ld_preload_env", "/tmp/.libhook.so")
+            .with_field("uid", "0");
+        let benign_preload = RawEvent::new("process", "process_snapshot")
+            .with_field("pid", "9005")
+            .with_field("name", "redis-server")
+            .with_field("exe_path", "/usr/bin/redis-server")
+            .with_field("ld_preload_env", "/usr/lib/x86_64-linux-gnu/libjemalloc.so.2")
+            .with_field("uid", "112");
+        let f_pre = ProcessDetector.detect(&[evil_preload, benign_preload], &ctx);
+        assert_eq!(
+            f_pre.iter().filter(|f| f.rule_id == "PROC-010").count(),
+            1
         );
     }
 }

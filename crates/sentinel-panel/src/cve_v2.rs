@@ -33,6 +33,7 @@ const MAX_OSV_BODY_BYTES: usize = 6 * 1024 * 1024;
 const SETTING_CVE_KEV_LAST_SYNC: &str = "cve_kev_last_sync_at";
 const SETTING_CVE_KEV_COUNT: &str = "cve_kev_count";
 const SETTING_CVE_KEV_CATALOG_VERSION: &str = "cve_kev_catalog_version";
+const SETTING_CVE_KEV_ETAG: &str = "cve_kev_etag";
 const SETTING_CVE_LAST_SCAN_AT: &str = "cve_fleet_last_scan_at";
 const SETTING_CVE_LAST_ERROR: &str = "cve_last_sync_error";
 const SETTING_CVE_LAST_AUTO_PATCH_AT: &str = "cve_last_auto_patch_at";
@@ -216,17 +217,61 @@ pub(super) async fn sync_cisa_kev_catalog(state: &AppState) -> Result<Value, Str
     .await
     .map_err(|e| format!("CISA KEV 地址校验失败: {}", e.code))?;
 
+    let cached_etag = state
+        .repo
+        .connection
+        .lock()
+        .ok()
+        .map(|conn| read_setting(&conn, SETTING_CVE_KEV_ETAG))
+        .unwrap_or_default();
+
     let client = build_pinned_http_client(&parsed_url, &addrs, 25)
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e.code))?;
-    let resp = client
+    let mut req = client
         .get(parsed_url)
-        .header(reqwest::header::USER_AGENT, "LiteGuard-Panel/0.11")
+        .header(reqwest::header::USER_AGENT, "LiteGuard-Panel/0.14");
+    if !cached_etag.is_empty() {
+        req = req.header(reqwest::header::IF_NONE_MATCH, &cached_etag);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("拉取 CISA KEV 失败: {e}"))?;
+    if resp.status() == StatusCode::NOT_MODIFIED {
+        let now = Utc::now().to_rfc3339();
+        let (count, version) = state
+            .repo
+            .connection
+            .lock()
+            .ok()
+            .map(|conn| {
+                write_setting(&conn, SETTING_CVE_KEV_LAST_SYNC, &now);
+                write_setting(&conn, SETTING_CVE_LAST_ERROR, "");
+                let cnt: usize = read_setting(&conn, SETTING_CVE_KEV_COUNT)
+                    .parse()
+                    .unwrap_or(0);
+                let ver = read_setting(&conn, SETTING_CVE_KEV_CATALOG_VERSION);
+                (cnt, ver)
+            })
+            .unwrap_or_default();
+        return Ok(json!({
+            "ok": true,
+            "not_modified": true,
+            "kev_count": count,
+            "catalog_version": version,
+            "synced_at": now,
+        }));
+    }
     if !resp.status().is_success() {
         return Err(format!("CISA KEV 返回 HTTP {}", resp.status().as_u16()));
     }
+    let new_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
     let bytes = read_bounded_bytes(resp, MAX_KEV_BODY_BYTES).await?;
     let catalog: CisaKevCatalog =
         serde_json::from_slice(&bytes).map_err(|e| format!("解析 CISA KEV JSON 失败: {e}"))?;
@@ -283,6 +328,9 @@ pub(super) async fn sync_cisa_kev_catalog(state: &AppState) -> Result<Value, Str
             SETTING_CVE_KEV_CATALOG_VERSION,
             catalog.catalog_version.trim(),
         );
+        if !new_etag.is_empty() {
+            write_setting(&conn, SETTING_CVE_KEV_ETAG, &new_etag);
+        }
         write_setting(&conn, SETTING_CVE_LAST_ERROR, "");
     }
 
@@ -2122,12 +2170,12 @@ pub(super) async fn cve_auto_patch_l1_trigger(
 
 /// Unified background auto-sync scheduler for:
 /// 1) Upstream Threat Intel & Malware Signature feeds (respecting per-feed `sync_interval_seconds`).
-/// 2) CISA KEV + OSV.dev fleet vulnerability scanning (every 12 hours, plus initial sync 75s after boot).
+/// 2) CISA KEV + OSV.dev fleet vulnerability scanning (every 2 hours with ETag conditional caching).
 pub(super) fn spawn_upstream_intel_and_cve_scheduler(state: AppState) {
     tokio::spawn(async move {
         // Wait 45s after Panel startup so ZeroGate KMS unseal and initial heartbeats settle
         tokio::time::sleep(std::time::Duration::from_secs(45)).await;
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(900)); // check every 15 min
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(600)); // check every 10 min
         loop {
             ticker.tick().await;
             // Skip while ZeroGate KMS is sealed (Wait: threat intel feeds without api_key still work,
@@ -2147,7 +2195,7 @@ pub(super) fn spawn_upstream_intel_and_cve_scheduler(state: AppState) {
                 );
             }
 
-            // 2. Check if CISA KEV + OSV vulnerability scan is due (every 12 hours)
+            // 2. Check if CISA KEV + OSV vulnerability scan is due (every 2 hours for timely 0-day/KEV tracking)
             let cve_due = state
                 .repo
                 .connection
@@ -2159,7 +2207,7 @@ pub(super) fn spawn_upstream_intel_and_cve_scheduler(state: AppState) {
                         return true;
                     }
                     chrono::DateTime::parse_from_rfc3339(&last)
-                        .map(|dt| Utc::now() - dt.with_timezone(&Utc) >= Duration::hours(12))
+                        .map(|dt| Utc::now() - dt.with_timezone(&Utc) >= Duration::hours(2))
                         .unwrap_or(true)
                 })
                 .unwrap_or(false);

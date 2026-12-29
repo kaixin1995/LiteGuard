@@ -41,6 +41,7 @@ impl CollectorRegistry {
         registry.register(Box::new(rootkit::RootkitSignalCollector));
         registry.register(Box::new(audit::AuditLogCollector));
         registry.register(Box::new(ebpf_bridge::EbpfBridgeCollector));
+        registry.register(Box::new(crate::fast_sensor::FastSensorCollector));
         registry
     }
 

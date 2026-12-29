@@ -61,6 +61,8 @@ pub async fn run_daemon(
     );
     let mut runtime_probe = None;
     reconcile_runtime_probe(&mut runtime_probe, &config);
+    let mut fast_sensor = crate::fast_sensor::FastSensorHandle::start();
+    let mut last_urgent_scan_at = tokio::time::Instant::now() - Duration::from_secs(60);
     let mut pending_upgrade_active = crate::upgrade::has_pending_upgrade(&config);
     let mut healthy_upgrade_ticks: u8 = 0;
     let mut next_storage_maintenance =
@@ -172,7 +174,8 @@ pub async fn run_daemon(
 
         let interval = Duration::from_secs(config.agent.effective_scan_interval_seconds());
         let deadline = tokio::time::Instant::now() + interval;
-        let fast_poll_step = Duration::from_secs(4);
+        let fast_poll_step = Duration::from_secs(3);
+        let urgent_debounce = Duration::from_secs(15);
         let mut should_exit = false;
         loop {
             let now = tokio::time::Instant::now();
@@ -183,13 +186,29 @@ pub async fn run_daemon(
             tokio::select! {
                 _ = sleep(wait) => {
                     if tokio::time::Instant::now() < deadline {
-                        if let Ok(store) = SqliteStore::open(config.storage.path.clone()) {
+                        let store_opt = SqliteStore::open(config.storage.path.clone()).ok();
+                        let fast_outcome = crate::fast_sensor::run_fast_local_tick(
+                            &config,
+                            store_opt.as_ref(),
+                        );
+                        if let Some(store) = store_opt.as_ref() {
                             let _ = crate::control::poll_control_commands_fast(
                                 &mut config,
                                 reload_path.as_deref(),
-                                &store,
+                                store,
                             )
                             .await;
+                        }
+                        if fast_outcome.urgent_scan_needed
+                            && last_urgent_scan_at.elapsed() >= urgent_debounce
+                        {
+                            info!(
+                                immediate_blocks = fast_outcome.immediate_blocks_applied,
+                                buffered_events = fast_outcome.buffered_fast_events,
+                                "fast local sensor triggered urgent scan & upload"
+                            );
+                            last_urgent_scan_at = tokio::time::Instant::now();
+                            break;
                         }
                     }
                 }
@@ -216,6 +235,7 @@ pub async fn run_daemon(
             break;
         }
     }
+    fast_sensor.stop();
     let _ = shutdown_tx.send(true);
     keepalive_handle.abort();
     Ok(())

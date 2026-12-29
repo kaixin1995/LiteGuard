@@ -10,6 +10,7 @@ pub mod control;
 pub mod daemon;
 pub mod detectors;
 pub mod evidence_score;
+pub mod fast_sensor;
 pub(crate) mod findings;
 pub mod fleet;
 pub mod forensics;

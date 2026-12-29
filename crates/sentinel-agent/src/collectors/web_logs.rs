@@ -303,7 +303,7 @@ fn extract_ip_without_port(raw: &str) -> Option<String> {
     None
 }
 
-/// Parse a common Nginx/Apache access log line.
+/// Parse a common/combined Nginx/Apache access log line (extracting status, bytes_sent, and user_agent).
 pub fn parse_access_log_line(line: &str, source: &str) -> Option<RawEvent> {
     let ip = line.split_whitespace().next()?;
     let request_start = line.find('"')?;
@@ -314,21 +314,42 @@ pub fn parse_access_log_line(line: &str, source: &str) -> Option<RawEvent> {
     let method = request_parts.next().unwrap_or("");
     let path = request_parts.next().unwrap_or("");
     let after_request = request_rest[request_end + 1..].trim_start();
-    let status = after_request.split_whitespace().next().unwrap_or("");
+    let mut after_parts = after_request.split_whitespace();
+    let status = after_parts.next().unwrap_or("");
+    let bytes_sent = after_parts.next().unwrap_or("");
 
     if method.is_empty() || path.is_empty() || status.is_empty() {
         return None;
     }
 
-    Some(
-        RawEvent::new("web", "web_access")
-            .with_field("ip", ip)
-            .with_field("method", method)
-            .with_field("path", path)
-            .with_field("status", status)
-            .with_field("log_source", source)
-            .with_field("raw", line),
-    )
+    let mut event = RawEvent::new("web", "web_access")
+        .with_field("ip", ip)
+        .with_field("method", method)
+        .with_field("path", path)
+        .with_field("status", status)
+        .with_field("log_source", source)
+        .with_field("raw", line);
+    if bytes_sent.chars().all(|c| c.is_ascii_digit()) && !bytes_sent.is_empty() {
+        event = event.with_field("bytes_sent", bytes_sent);
+    }
+    if let Some(ua) = extract_combined_log_user_agent(after_request) {
+        event = event.with_field("user_agent", ua);
+    }
+    Some(event)
+}
+
+/// Extract the User-Agent string from Combined Log Format tail: `200 1234 "referer" "User-Agent"`
+fn extract_combined_log_user_agent(after_request: &str) -> Option<String> {
+    // Find referer quoted string first, then the following quoted User-Agent string
+    let q1 = after_request.find('"')?;
+    let rest1 = &after_request[q1 + 1..];
+    let q2 = rest1.find('"')?;
+    let rest2 = &rest1[q2 + 1..];
+    let q3 = rest2.find('"')?;
+    let rest3 = &rest2[q3 + 1..];
+    let q4 = rest3.find('"')?;
+    let ua = rest3[..q4].trim();
+    (!ua.is_empty() && ua != "-").then(|| ua.chars().take(240).collect())
 }
 
 pub fn parse_json_access_log_line(line: &str, source: &str) -> Option<RawEvent> {
@@ -368,6 +389,25 @@ fn parse_json_access_log_line_with_fields(
         .with_field("status", status)
         .with_field("log_source", source)
         .with_field("raw", line);
+    if let Some(bytes) = json_string(&value, &["bytes_sent"])
+        .or_else(|| json_string(&value, &["body_bytes_sent"]))
+        .or_else(|| json_string(&value, &["size"]))
+        .or_else(|| json_string(&value, &["response_size"]))
+    {
+        if bytes.chars().all(|c| c.is_ascii_digit()) {
+            event = event.with_field("bytes_sent", bytes);
+        }
+    }
+    if let Some(ua) = json_string(&value, &["user_agent"])
+        .or_else(|| json_string(&value, &["http_user_agent"]))
+        .or_else(|| json_string(&value, &["request", "headers", "User-Agent"]))
+        .or_else(|| json_string(&value, &["request", "headers", "user-agent"]))
+    {
+        let clean = ua.trim();
+        if !clean.is_empty() && clean != "-" {
+            event = event.with_field("user_agent", clean.chars().take(240).collect::<String>());
+        }
+    }
     if let Some(real_client_ip) = real_client_ip_from_json(&value, real_client_fields) {
         event = event.with_field("real_client_ip", real_client_ip);
     }
@@ -397,6 +437,10 @@ fn json_string(value: &Value, path: &[&str]) -> Option<String> {
     match cursor {
         Value::String(value) if !value.trim().is_empty() => Some(value.to_string()),
         Value::Number(value) => Some(value.to_string()),
+        Value::Array(arr) => arr.first().and_then(|v| match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.to_string()),
+            _ => None,
+        }),
         _ => None,
     }
 }

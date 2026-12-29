@@ -730,8 +730,14 @@ const RULE_TITLES_ZH: Record<string, string> = {
   "PROC-005": "进程出现多项复合可疑行为特征",
   "PROC-006": "发现高耗能或疑似挖矿的 GPU 计算进程",
   "PROC-007": "Web 或数据库服务异常派生 Shell / 解释器 / 网络工具子进程",
+  "PROC-008": "检测到 memfd_create 无文件内存执行（高危 0-Day / 免杀木马特征）",
+  "PROC-009": "用户态程序伪装 Linux 内核线程名称（高危木马伪装特征）",
+  "PROC-010": "进程携带异常 LD_PRELOAD 环境变量（隐蔽库注入风险）",
   "REPORT-001": "节点定时安全巡检汇总报告",
+  "ROOTKIT-001": "交叉探测发现被隐藏的存活进程（疑似 Rootkit 劫持 /proc）",
+  "ROOTKIT-002": "发现隐藏内核模块或运行期新增未签名内核污染（Rootkit 风险）",
   "ROOTKIT-003": "ld.so.preload 存在活跃预加载库（Rootkit 风险信号）",
+  "ROOTKIT-004": "发现无对应进程的隐藏监听端口（疑似 Rootkit 隐蔽后门）",
   "SERVICE-001": "发现新的监听服务端口画像",
   "SERVICE-002": "已知监听服务的可执行程序发生漂移",
   "TAMPER-001": "关键安全日志被软链重定向至异常路径",
@@ -744,6 +750,9 @@ const RULE_TITLES_ZH: Record<string, string> = {
   "WEB-001": "检测到对网站的自动化漏洞路径探测",
   "WEB-002": "同一来源 IP 在短时间内触发大量 Web 403/404 错误",
   "WEB-003": "外部 WAF（Coraza / ModSecurity / Cloudflare）拦截到高危 Web 攻击",
+  "WEB-004": "检测到针对 Web 登录 / API 认证接口的高频凭据暴力破解",
+  "WEB-005": "检测到已知渗透扫描器或 WebShell 控制端 User-Agent（WAF 拦截）",
+  "WEB-006": "公网 IP 在 API / 导出接口产生异常大流量响应（疑似批量拖库）",
 };
 
 export function localizeRuleTitle(

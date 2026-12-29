@@ -476,11 +476,77 @@ fn positive_cases() -> Vec<PositiveCase> {
                 .with_field("exposure_kind", "webroot_sensitive_credential")],
         ),
         positive(
+            "ROOTKIT-001",
+            "hidden live pid mismatch",
+            vec![RawEvent::new("rootkit", "hidden_pid_detected")
+                .with_field("pids", "31337")
+                .with_field("count", "1")],
+        ),
+        positive(
+            "ROOTKIT-002",
+            "hidden lkm module in sysfs",
+            vec![RawEvent::new("rootkit", "hidden_lkm_module")
+                .with_field("modules", "diamorphine")
+                .with_field("count", "1")],
+        ),
+        positive(
             "ROOTKIT-003",
             "ld preload active entry",
             vec![RawEvent::new("rootkit", "ld_preload_present")
                 .with_field("path", "/etc/ld.so.preload")
                 .with_field("entries", "/tmp/libhide.so")],
+        ),
+        positive(
+            "ROOTKIT-004",
+            "orphan hidden listening tcp socket",
+            vec![RawEvent::new("rootkit", "orphan_listening_socket")
+                .with_field("sockets", "0.0.0.0:4444(inode=991122)")
+                .with_field("count", "1")],
+        ),
+        positive(
+            "PROC-008",
+            "fileless memfd execution",
+            vec![process_event("81", "implant", "/memfd:evil (deleted)", "./implant")],
+        ),
+        positive(
+            "PROC-009",
+            "userland process spoofing kworker",
+            vec![process_event("82", "[kworker/0:1]", "/usr/local/bin/evil", "[kworker/0:1]")],
+        ),
+        positive(
+            "PROC-010",
+            "suspicious per-process ld_preload env",
+            vec![process_event("83", "sshd", "/usr/sbin/sshd", "/usr/sbin/sshd")
+                .with_field("ld_preload_env", "/tmp/.hook.so")],
+        ),
+        positive(
+            "WEB-004",
+            "web login api brute force",
+            (0..12)
+                .map(|_| {
+                    RawEvent::new("web", "web_access")
+                        .with_field("ip", "45.33.12.71")
+                        .with_field("method", "POST")
+                        .with_field("path", "/api/v2/auth/login")
+                        .with_field("status", "401")
+                        .with_field("log_source", "/var/log/nginx/access.log")
+                })
+                .collect(),
+        ),
+        positive(
+            "WEB-005",
+            "offensive scanner user agent",
+            vec![web_access("45.33.12.72", "/", "200").with_field("user_agent", "sqlmap/1.8")],
+        ),
+        positive(
+            "WEB-006",
+            "bulk api export response volume",
+            (0..32)
+                .map(|i| {
+                    web_access("45.33.12.73", &format!("/api/v1/export?p={i}"), "200")
+                        .with_field("bytes_sent", (2 * 1024 * 1024).to_string())
+                })
+                .collect(),
         ),
         positive(
             "TAMPER-001",
@@ -784,6 +850,29 @@ fn negative_cases() -> Vec<NegativeCase> {
             .with_field("parent_name", "nginx")],
         ),
         negative(
+            "PROC-008",
+            "runc memfd self-clone is benign",
+            vec![process_event(
+                "49",
+                "runc",
+                "/memfd:runc_cloned:/proc/self/exe (deleted)",
+                "runc init",
+            )],
+        ),
+        negative(
+            "PROC-009",
+            "real kernel thread has empty exe path",
+            vec![process_event("12", "[kworker/0:1]", "", "")],
+        ),
+        negative(
+            "PROC-010",
+            "system jemalloc preload is benign",
+            vec![
+                process_event("50", "redis-server", "/usr/bin/redis-server", "redis-server")
+                    .with_field("ld_preload_env", "/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"),
+            ],
+        ),
+        negative(
             "NET-001",
             "current unbaselined port is context only",
             vec![listener(
@@ -862,6 +951,28 @@ fn negative_cases() -> Vec<NegativeCase> {
                 .with_field("waf_action", "allow")],
         ),
         negative(
+            "WEB-004",
+            "normal single login request",
+            vec![RawEvent::new("web", "web_access")
+                .with_field("ip", "45.33.12.81")
+                .with_field("method", "POST")
+                .with_field("path", "/api/v2/auth/login")
+                .with_field("status", "200")
+                .with_field("log_source", "/var/log/nginx/access.log")],
+        ),
+        negative(
+            "WEB-005",
+            "ordinary browser user agent",
+            vec![web_access("45.33.12.82", "/", "200")
+                .with_field("user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")],
+        ),
+        negative(
+            "WEB-006",
+            "normal small api responses below threshold",
+            vec![web_access("45.33.12.83", "/api/v1/items", "200")
+                .with_field("bytes_sent", "4096")],
+        ),
+        negative(
             "CONFIG-001",
             "password auth disabled",
             vec![ssh_config("PasswordAuthentication", "no")],
@@ -904,11 +1015,26 @@ fn negative_cases() -> Vec<NegativeCase> {
                 .with_field("mode_octal", "0600")],
         ),
         negative(
+            "ROOTKIT-001",
+            "empty hidden pid list",
+            vec![RawEvent::new("rootkit", "hidden_pid_detected").with_field("pids", "")],
+        ),
+        negative(
+            "ROOTKIT-002",
+            "empty hidden lkm list",
+            vec![RawEvent::new("rootkit", "hidden_lkm_module").with_field("modules", "")],
+        ),
+        negative(
             "ROOTKIT-003",
             "empty ld preload",
             vec![RawEvent::new("rootkit", "ld_preload_present")
                 .with_field("path", "/etc/ld.so.preload")
                 .with_field("entries", "")],
+        ),
+        negative(
+            "ROOTKIT-004",
+            "empty orphan sockets list",
+            vec![RawEvent::new("rootkit", "orphan_listening_socket").with_field("sockets", "")],
         ),
         negative(
             "TAMPER-001",

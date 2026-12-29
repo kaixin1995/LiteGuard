@@ -28,6 +28,7 @@ const MAX_INDICATORS_PER_FEED: usize = 25_000;
 const SETTING_INTEL_BUNDLE_VERSION: &str = "threat_intel_bundle_version";
 const SETTING_INTEL_LAST_AUTO_SYNC: &str = "threat_intel_last_auto_sync_at";
 const SETTING_UPSTREAM_FEEDS_SEEDED: &str = "upstream_feeds_seeded_v1";
+const SETTING_UPSTREAM_FEEDS_SEEDED_V2: &str = "upstream_feeds_seeded_v2";
 
 #[derive(Debug, Clone)]
 pub(super) struct ParsedIndicator {
@@ -658,6 +659,30 @@ fn preset_feed_catalog() -> Vec<Value> {
             "description": "追踪恶意远控服务器 IP 与 C2 域名，用于识别服务器异常外联回连。"
         }),
         json!({
+            "key": "firehol_webserver",
+            "name": "FireHOL Web/WAF 实时攻击源",
+            "provider_kind": "firehol_webserver",
+            "url": "https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_webserver.netset",
+            "allow_private_network": false,
+            "description": "实时汇总针对 Web 站点、PHP/API 漏洞与扫描器的高置信度攻击 IP，强化应用层 WAF 防护。"
+        }),
+        json!({
+            "key": "firehol_abusers_1d",
+            "name": "FireHOL 24h 活跃恶意源",
+            "provider_kind": "firehol_abusers",
+            "url": "https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_abusers_1d.netset",
+            "allow_private_network": false,
+            "description": "过去 24 小时全球活跃的暴力破解、扫描与入侵源（高频 2 小时同步，及时捕获新型团伙 IP）。"
+        }),
+        json!({
+            "key": "cins_army",
+            "name": "CINS Army 实时高危威胁 IP",
+            "provider_kind": "cins_army",
+            "url": "https://cinsscore.com/list/ci-badguys.txt",
+            "allow_private_network": false,
+            "description": "CINS Active Threat Intelligence 持续更新的高危扫描与恶意攻击节点列表。"
+        }),
+        json!({
             "key": "crowdsec_lapi",
             "name": "CrowdSec 本地决策引擎 (LAPI)",
             "provider_kind": "crowdsec_lapi",
@@ -684,6 +709,9 @@ fn normalize_provider_kind(raw: &str, request_id: &str) -> Result<String, V2ApiE
             | "crowdsec_blocklist"
             | "spamhaus_drop"
             | "firehol_level1"
+            | "firehol_webserver"
+            | "firehol_abusers"
+            | "cins_army"
             | "emerging_threats"
             | "feodo_tracker"
             | "ipsum_l3"
@@ -728,10 +756,13 @@ pub(super) fn bump_intel_bundle_version(conn: &Connection) -> u64 {
     next
 }
 
-/// Idempotently pre-seed verified, zero-API-key authoritative upstream Threat Intel & Virus Hash feeds once.
-/// Respects subsequent user edits/deletions (tracked via `upstream_feeds_seeded_v1`).
+/// Idempotently pre-seed verified, zero-API-key authoritative upstream Threat Intel & Virus Hash feeds.
+/// v1 seeds the 7 base feeds; v2 adds FireHOL Web/24h Abusers + CINS Army and tightens sync intervals to 2h/4h.
 pub(super) fn ensure_default_upstream_feeds_seeded(conn: &Connection) -> Result<usize, rusqlite::Error> {
-    let already_seeded: bool = conn
+    let now = Utc::now().to_rfc3339();
+    let mut inserted = 0usize;
+
+    let already_seeded_v1: bool = conn
         .query_row(
             "SELECT COUNT(1) FROM panel_settings WHERE key = ?1",
             params![SETTING_UPSTREAM_FEEDS_SEEDED],
@@ -739,79 +770,143 @@ pub(super) fn ensure_default_upstream_feeds_seeded(conn: &Connection) -> Result<
         )
         .unwrap_or(0)
         > 0;
-    if already_seeded {
-        return Ok(0);
-    }
 
-    let now = Utc::now().to_rfc3339();
-    let defaults: &[(&str, &str, &str, &str, i64)] = &[
-        (
-            "builtin-spamhaus-drop",
-            "Spamhaus DROP 高危黑产网段",
-            "spamhaus_drop",
-            "https://www.spamhaus.org/drop/drop.txt",
-            21_600,
-        ),
-        (
-            "builtin-firehol-level1",
-            "FireHOL Level 1 综合威胁网段",
-            "firehol_level1",
-            "https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_level1.netset",
-            21_600,
-        ),
-        (
-            "builtin-emerging-threats",
-            "EmergingThreats 已失陷攻击源 IP",
-            "emerging_threats",
-            "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
-            21_600,
-        ),
-        (
-            "builtin-feodo-tracker",
-            "Abuse.ch Feodo 僵尸网络 C2",
-            "feodo_tracker",
-            "https://feodotracker.abuse.ch/downloads/ipblocklist.txt",
-            21_600,
-        ),
-        (
-            "builtin-ipsum-l3",
-            "IPsum L3 多引擎确认攻击 IP",
-            "ipsum_l3",
-            "https://cdn.jsdelivr.net/gh/stamparm/ipsum@master/levels/3.txt",
-            43_200,
-        ),
-        (
-            "builtin-signature-base-hashes",
-            "Signature-Base 恶意软件/木马病毒库 (SHA256)",
-            "malware_hash_feed",
-            "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/iocs/hash-iocs.txt",
-            43_200,
-        ),
-        (
-            "builtin-signature-base-c2",
-            "Signature-Base 远控 C2 指标库",
-            "c2_ioc_feed",
-            "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/iocs/c2-iocs.txt",
-            43_200,
-        ),
-    ];
+    if !already_seeded_v1 {
+        let defaults: &[(&str, &str, &str, &str, i64)] = &[
+            (
+                "builtin-spamhaus-drop",
+                "Spamhaus DROP 高危黑产网段",
+                "spamhaus_drop",
+                "https://www.spamhaus.org/drop/drop.txt",
+                14_400,
+            ),
+            (
+                "builtin-firehol-level1",
+                "FireHOL Level 1 综合威胁网段",
+                "firehol_level1",
+                "https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_level1.netset",
+                14_400,
+            ),
+            (
+                "builtin-emerging-threats",
+                "EmergingThreats 已失陷攻击源 IP",
+                "emerging_threats",
+                "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
+                7_200,
+            ),
+            (
+                "builtin-feodo-tracker",
+                "Abuse.ch Feodo 僵尸网络 C2",
+                "feodo_tracker",
+                "https://feodotracker.abuse.ch/downloads/ipblocklist.txt",
+                7_200,
+            ),
+            (
+                "builtin-ipsum-l3",
+                "IPsum L3 多引擎确认攻击 IP",
+                "ipsum_l3",
+                "https://cdn.jsdelivr.net/gh/stamparm/ipsum@master/levels/3.txt",
+                14_400,
+            ),
+            (
+                "builtin-signature-base-hashes",
+                "Signature-Base 恶意软件/木马病毒库 (SHA256)",
+                "malware_hash_feed",
+                "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/iocs/hash-iocs.txt",
+                7_200,
+            ),
+            (
+                "builtin-signature-base-c2",
+                "Signature-Base 远控 C2 指标库",
+                "c2_ioc_feed",
+                "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/iocs/c2-iocs.txt",
+                7_200,
+            ),
+        ];
 
-    let mut inserted = 0usize;
-    for (id, name, kind, url, interval) in defaults {
-        let rows = conn.execute(
-            "INSERT OR IGNORE INTO threat_intel_feeds
-             (id, name, provider_kind, url, api_key_cipher, allow_private_network, enabled, sync_interval_seconds,
-              last_sync_at, last_status, last_error, indicator_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, '', 0, 1, ?5, NULL, 'pending', '', 0, ?6, ?6)",
-            params![id, name, kind, url, interval, now],
+        for (id, name, kind, url, interval) in defaults {
+            let rows = conn.execute(
+                "INSERT OR IGNORE INTO threat_intel_feeds
+                 (id, name, provider_kind, url, api_key_cipher, allow_private_network, enabled, sync_interval_seconds,
+                  last_sync_at, last_status, last_error, indicator_count, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '', 0, 1, ?5, NULL, 'pending', '', 0, ?6, ?6)",
+                params![id, name, kind, url, interval, now],
+            )?;
+            inserted += rows;
+        }
+
+        conn.execute(
+            "INSERT OR REPLACE INTO panel_settings (key, value, updated_at) VALUES (?1, 'true', ?2)",
+            params![SETTING_UPSTREAM_FEEDS_SEEDED, now],
         )?;
-        inserted += rows;
     }
 
-    conn.execute(
-        "INSERT OR REPLACE INTO panel_settings (key, value, updated_at) VALUES (?1, 'true', ?2)",
-        params![SETTING_UPSTREAM_FEEDS_SEEDED, now],
-    )?;
+    let already_seeded_v2: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM panel_settings WHERE key = ?1",
+            params![SETTING_UPSTREAM_FEEDS_SEEDED_V2],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+
+    if !already_seeded_v2 {
+        let v2_feeds: &[(&str, &str, &str, &str, i64)] = &[
+            (
+                "builtin-firehol-webserver",
+                "FireHOL Web/WAF 实时攻击源",
+                "firehol_webserver",
+                "https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_webserver.netset",
+                7_200,
+            ),
+            (
+                "builtin-firehol-abusers-1d",
+                "FireHOL 24h 活跃恶意源",
+                "firehol_abusers",
+                "https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_abusers_1d.netset",
+                7_200,
+            ),
+            (
+                "builtin-cins-badguys",
+                "CINS Army 实时高危威胁 IP",
+                "cins_army",
+                "https://cinsscore.com/list/ci-badguys.txt",
+                14_400,
+            ),
+        ];
+        for (id, name, kind, url, interval) in v2_feeds {
+            let rows = conn.execute(
+                "INSERT OR IGNORE INTO threat_intel_feeds
+                 (id, name, provider_kind, url, api_key_cipher, allow_private_network, enabled, sync_interval_seconds,
+                  last_sync_at, last_status, last_error, indicator_count, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '', 0, 1, ?5, NULL, 'pending', '', 0, ?6, ?6)",
+                params![id, name, kind, url, interval, now],
+            )?;
+            inserted += rows;
+        }
+        // Tighten existing builtin feed intervals from 6h/12h down to 2h/4h for faster threat tracking
+        for (id, new_interval) in [
+            ("builtin-feodo-tracker", 7_200i64),
+            ("builtin-emerging-threats", 7_200i64),
+            ("builtin-signature-base-hashes", 7_200i64),
+            ("builtin-signature-base-c2", 7_200i64),
+            ("builtin-spamhaus-drop", 14_400i64),
+            ("builtin-firehol-level1", 14_400i64),
+            ("builtin-ipsum-l3", 14_400i64),
+        ] {
+            let _ = conn.execute(
+                "UPDATE threat_intel_feeds
+                 SET sync_interval_seconds = ?1, updated_at = ?2
+                 WHERE id = ?3 AND sync_interval_seconds > ?1",
+                params![new_interval, now, id],
+            );
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO panel_settings (key, value, updated_at) VALUES (?1, 'true', ?2)",
+            params![SETTING_UPSTREAM_FEEDS_SEEDED_V2, now],
+        )?;
+    }
+
     Ok(inserted)
 }
 

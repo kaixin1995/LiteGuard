@@ -83,6 +83,7 @@ pub fn collect_processes(root: &ProcfsRoot) -> SentinelResult<Vec<RawEvent>> {
         let cpu = fs::read_to_string(process_dir.join("stat"))
             .ok()
             .and_then(|stat| parse_process_cpu(&stat, uptime_seconds, clock_ticks));
+        let ld_preload_env = read_ld_preload_from_environ(&process_dir);
 
         let mut event = RawEvent::new("process", "process_snapshot")
             .with_field("pid", pid.to_string())
@@ -123,6 +124,9 @@ pub fn collect_processes(root: &ProcfsRoot) -> SentinelResult<Vec<RawEvent>> {
                 event = event.with_field("exe_hash_blake3", hash);
             }
         }
+        if let Some(ld_preload) = ld_preload_env {
+            event = event.with_field("ld_preload_env", ld_preload);
+        }
         if let Some(cpu) = cpu {
             event = event
                 .with_field("cpu_percent", format!("{:.1}", cpu.percent))
@@ -139,6 +143,25 @@ fn read_trimmed(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path)
         .map(|value| value.trim().to_string())
         .unwrap_or_default()
+}
+
+/// Safely inspect `/proc/<pid>/environ` (bounded to 16 KiB) for a non-empty `LD_PRELOAD=` entry.
+fn read_ld_preload_from_environ(process_dir: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = fs::File::open(process_dir.join("environ")).ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    file.take(16 * 1024).read_to_end(&mut buf).ok()?;
+    for entry in buf.split(|b| *b == 0) {
+        if let Ok(text) = std::str::from_utf8(entry) {
+            if let Some(val) = text.strip_prefix("LD_PRELOAD=") {
+                let clean = val.trim();
+                if !clean.is_empty() {
+                    return Some(clean.chars().take(256).collect());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn read_argv(process_dir: &Path) -> Vec<String> {

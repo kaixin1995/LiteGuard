@@ -3140,9 +3140,18 @@ fn is_suspicious_pre_offline_event(
 ) -> bool {
     let high_signal_rule = rule_id == "CHAIN-001"
         || rule_id.starts_with("TAMPER-")
+        || rule_id.starts_with("ROOTKIT-")
         || matches!(
             rule_id,
-            "SSH-001" | "SSH-005" | "PROC-003" | "PROC-007" | "MESH-001" | "PERSIST-004"
+            "SSH-001"
+                | "SSH-005"
+                | "PROC-003"
+                | "PROC-007"
+                | "PROC-008"
+                | "PROC-009"
+                | "PROC-010"
+                | "MESH-001"
+                | "PERSIST-004"
         );
     if sev_rank >= 4 || high_signal_rule {
         if let (Ok(ev), Ok(last)) = (
@@ -3380,7 +3389,18 @@ fn is_high_confidence_intrusion_rule(rule_id: &str) -> bool {
     let r = rule_id.trim().to_ascii_uppercase();
     matches!(
         r.as_str(),
-        "WEB-001" | "WEB-003" | "PROC-003" | "PROC-006" | "NET-003" | "SSH-003"
+        "WEB-001"
+            | "WEB-003"
+            | "WEB-004"
+            | "WEB-005"
+            | "WEB-006"
+            | "PROC-003"
+            | "PROC-006"
+            | "PROC-008"
+            | "PROC-009"
+            | "PROC-010"
+            | "NET-003"
+            | "SSH-003"
     ) || r.starts_with("ROOTKIT-")
         || r.starts_with("TAMPER-")
 }

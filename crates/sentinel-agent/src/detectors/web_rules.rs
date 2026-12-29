@@ -35,6 +35,27 @@ impl Detector for WebDetector {
                 Severity::High,
                 "An external WAF (Coraza, ModSecurity, or Cloudflare WAF) blocked or flagged attack requests from one source IP.",
             ),
+            RuleMetadata::new(
+                "WEB-004",
+                "Web authentication or API credential brute-force",
+                Category::Web,
+                Severity::High,
+                "One source IP sent repeated login/auth POST or 401/403/429 requests against authentication endpoints.",
+            ),
+            RuleMetadata::new(
+                "WEB-005",
+                "Known exploit scanner or WebShell client User-Agent",
+                Category::Web,
+                Severity::High,
+                "One source IP sent web requests identifying itself as an offensive scanner or WebShell controller.",
+            ),
+            RuleMetadata::new(
+                "WEB-006",
+                "Suspected web API bulk data exfiltration",
+                Category::Web,
+                Severity::High,
+                "One public IP downloaded an unusually large volume of data across repeated 200 responses on API/export endpoints.",
+            ),
         ]
     }
 
@@ -70,10 +91,13 @@ fn detect_web_events<'a>(
     let mut errors_by_ip: BTreeMap<String, usize> = BTreeMap::new();
     let mut probes = BTreeMap::<ProbeGroupKey, ProbeGroup>::new();
     let mut probe_ips = BTreeSet::<String>::new();
+    let mut auth_bruteforce = BTreeMap::<String, AuthBruteforceGroup>::new();
+    let mut bad_ua_groups = BTreeMap::<String, BadUaGroup>::new();
+    let mut exfil_groups = BTreeMap::<String, BulkExfilGroup>::new();
 
     for event in events {
         let ip = string_field(event, "ip");
-        if field_is_allowlisted(&ip, &ctx.config.allowlist.ips) {
+        if ip.is_empty() || field_is_allowlisted(&ip, &ctx.config.allowlist.ips) {
             continue;
         }
         if event.field("proxy_source_unresolved") == Some("true")
@@ -82,13 +106,61 @@ fn detect_web_events<'a>(
             continue;
         }
         let path = string_field(event, "path");
+        let method = string_field(event, "method");
+        let status = string_field(event, "status");
+        let ua = string_field(event, "user_agent");
+        let bytes_sent = event
+            .field("bytes_sent")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+
         if let Some(signature) = classify_probe_path(&path) {
             probe_ips.insert(ip.clone());
-            let key = ProbeGroupKey { ip };
+            let key = ProbeGroupKey { ip: ip.clone() };
             probes.entry(key).or_default().push(event, signature);
         }
+        if let Some(tool) = match_malicious_user_agent(&ua) {
+            let group = bad_ua_groups.entry(ip.clone()).or_default();
+            group.count = group.count.saturating_add(1);
+            group.tools.insert(tool.to_string());
+            if group.sample_uas.len() < 3 {
+                group.sample_uas.insert(ua.clone());
+            }
+            if group.sample_paths.len() < 5 && !path.is_empty() {
+                group.sample_paths.insert(path.clone());
+            }
+            insert_nonempty(&mut group.log_sources, event.field("log_source"));
+        }
+        if is_auth_bruteforce_request(&method, &path, &status) {
+            let group = auth_bruteforce.entry(ip.clone()).or_default();
+            group.count = group.count.saturating_add(1);
+            if matches!(status.as_str(), "401" | "403" | "429") {
+                group.failed_count = group.failed_count.saturating_add(1);
+            }
+            if group.sample_paths.len() < 5 {
+                group.sample_paths.insert(path.clone());
+            }
+            insert_nonempty(&mut group.statuses, Some(status.as_str()));
+            insert_nonempty(&mut group.log_sources, event.field("log_source"));
+        }
+        if status == "200"
+            && bytes_sent > 0
+            && is_sensitive_data_api_path(&path)
+            && ip
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .is_some_and(crate::utils::ip::is_public_remote_ip)
+        {
+            let group = exfil_groups.entry(ip.clone()).or_default();
+            group.count = group.count.saturating_add(1);
+            group.total_bytes = group.total_bytes.saturating_add(bytes_sent);
+            if group.sample_paths.len() < 5 {
+                group.sample_paths.insert(path.clone());
+            }
+            insert_nonempty(&mut group.log_sources, event.field("log_source"));
+        }
         if matches!(event.field("status"), Some("403") | Some("404")) {
-            *errors_by_ip.entry(string_field(event, "ip")).or_insert(0) += 1;
+            *errors_by_ip.entry(ip).or_insert(0) += 1;
         }
     }
 
@@ -97,12 +169,243 @@ fn detect_web_events<'a>(
             .into_iter()
             .map(|(key, group)| web_probe_group(key, group, ctx)),
     );
+    for (ip, group) in auth_bruteforce {
+        if group.count >= WEB_AUTH_BRUTEFORCE_THRESHOLD
+            && (group.failed_count >= 6 || group.count >= WEB_AUTH_BRUTEFORCE_THRESHOLD * 2)
+        {
+            findings.push(web_auth_bruteforce_finding(&ip, group, ctx));
+        }
+    }
+    for (ip, group) in bad_ua_groups {
+        findings.push(web_bad_ua_finding(&ip, group, ctx));
+    }
+    for (ip, group) in exfil_groups {
+        if group.count >= WEB_BULK_EXFIL_MIN_REQUESTS
+            && group.total_bytes >= WEB_BULK_EXFIL_MIN_BYTES
+        {
+            findings.push(web_bulk_exfil_finding(&ip, group, ctx));
+        }
+    }
     for (ip, count) in errors_by_ip {
         if !probe_ips.contains(&ip) && count >= ctx.config.web.error_burst_threshold {
             findings.push(web_error_burst(&ip, count, ctx));
         }
     }
     findings
+}
+
+const WEB_AUTH_BRUTEFORCE_THRESHOLD: usize = 12;
+const WEB_BULK_EXFIL_MIN_REQUESTS: usize = 30;
+const WEB_BULK_EXFIL_MIN_BYTES: u64 = 50 * 1024 * 1024;
+
+#[derive(Default)]
+struct AuthBruteforceGroup {
+    count: usize,
+    failed_count: usize,
+    sample_paths: BTreeSet<String>,
+    statuses: BTreeSet<String>,
+    log_sources: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct BadUaGroup {
+    count: usize,
+    tools: BTreeSet<String>,
+    sample_uas: BTreeSet<String>,
+    sample_paths: BTreeSet<String>,
+    log_sources: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct BulkExfilGroup {
+    count: usize,
+    total_bytes: u64,
+    sample_paths: BTreeSet<String>,
+    log_sources: BTreeSet<String>,
+}
+
+fn is_auth_bruteforce_request(method: &str, path: &str, status: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let path_only = lower.split('?').next().unwrap_or(&lower);
+    let is_auth_endpoint = [
+        "/login",
+        "/signin",
+        "/sign-in",
+        "/wp-login.php",
+        "/xmlrpc.php",
+        "/oauth/token",
+        "/api/auth/",
+        "/api/v2/auth/login",
+        "/api/login",
+        "/admin/login",
+        "/user/login",
+        "/auth/login",
+        "/auth/token",
+    ]
+    .iter()
+    .any(|p| path_only.ends_with(p) || path_only.contains(p));
+    if !is_auth_endpoint {
+        return false;
+    }
+    method.eq_ignore_ascii_case("POST") || matches!(status, "401" | "403" | "429")
+}
+
+fn match_malicious_user_agent(ua: &str) -> Option<&'static str> {
+    let lower = ua.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    for (needle, label) in [
+        ("sqlmap", "sqlmap"),
+        ("nikto", "nikto"),
+        ("nuclei", "nuclei"),
+        ("acunetix", "acunetix"),
+        ("nessus", "nessus"),
+        ("gobuster", "gobuster"),
+        ("dirsearch", "dirsearch"),
+        ("ffuf", "ffuf"),
+        ("zgrab", "zgrab"),
+        ("masscan", "masscan"),
+        ("wfuzz", "wfuzz"),
+        ("feroxbuster", "feroxbuster"),
+        ("wpscan", "wpscan"),
+        ("hydra", "hydra"),
+        ("havij", "havij"),
+        ("w3af", "w3af"),
+        ("appscan", "appscan"),
+        ("antsword", "antsword"),
+        ("behinder", "behinder"),
+        ("godzilla", "godzilla"),
+    ] {
+        if lower.contains(needle) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn is_sensitive_data_api_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let path_only = lower.split('?').next().unwrap_or(&lower);
+    // Exclude normal media, static assets, and software download archives
+    for ext in [
+        ".mp4", ".mkv", ".avi", ".webm", ".mov", ".mp3", ".flac", ".iso", ".img", ".deb", ".rpm",
+        ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zip", ".7z", ".rar", ".png", ".jpg", ".jpeg",
+        ".gif", ".webp", ".ico", ".svg", ".woff", ".woff2", ".ttf", ".js", ".css", ".map",
+        ".wasm", ".pdf",
+    ] {
+        if path_only.ends_with(ext) {
+            return false;
+        }
+    }
+    [
+        "/api/",
+        "/graphql",
+        "/export",
+        "/backup",
+        "/dump",
+        "/download",
+        "/v1/",
+        "/v2/",
+    ]
+    .iter()
+    .any(|prefix| path_only.contains(prefix))
+}
+
+fn web_auth_bruteforce_finding(
+    ip: &str,
+    group: AuthBruteforceGroup,
+    ctx: &DetectContext,
+) -> Finding {
+    Finding::new(
+        &ctx.host_id,
+        "Web authentication or API credential brute-force",
+        "One source IP generated repeated login/auth attempts against web authentication endpoints.",
+        Severity::High,
+        Category::Web,
+        "WEB-004",
+        ip,
+    )
+    .with_confidence(sentinel_core::Confidence::High)
+    .with_evidence_deduped_by(
+        vec![
+            evidence("ip", ip),
+            evidence("request_count", group.count.to_string()),
+            evidence("failed_count", group.failed_count.to_string()),
+            evidence("statuses", join_set(&group.statuses)),
+            evidence("sample_paths", join_set(&group.sample_paths)),
+            evidence("log_sources", join_set(&group.log_sources)),
+        ],
+        &["ip"],
+    )
+    .with_impact(vec![
+        "Automated credential stuffing or password guessing against web/API login endpoints may compromise accounts.".to_string(),
+    ])
+    .with_recommendations(vec![
+        "Block the attacking IP and enforce MFA/rate-limiting on the targeted login route.".to_string(),
+    ])
+}
+
+fn web_bad_ua_finding(ip: &str, group: BadUaGroup, ctx: &DetectContext) -> Finding {
+    let tools = join_set(&group.tools);
+    Finding::new(
+        &ctx.host_id,
+        "Known exploit scanner or WebShell client User-Agent",
+        "Web access logs recorded an offensive vulnerability scanner or WebShell controller User-Agent.",
+        Severity::High,
+        Category::Web,
+        "WEB-005",
+        ip,
+    )
+    .with_confidence(sentinel_core::Confidence::High)
+    .with_evidence_deduped_by(
+        vec![
+            evidence("ip", ip),
+            evidence("scanner_tools", tools),
+            evidence("request_count", group.count.to_string()),
+            evidence("sample_user_agents", join_set(&group.sample_uas)),
+            evidence("sample_paths", join_set(&group.sample_paths)),
+            evidence("log_sources", join_set(&group.log_sources)),
+        ],
+        &["ip"],
+    )
+    .with_impact(vec![
+        "Confirmed automated offensive tooling is actively probing or attempting to control web applications on this host.".to_string(),
+    ])
+    .with_recommendations(vec![
+        "Allow LiteGuard active response to block the attacking IP and inspect targeted routes for any 200 responses.".to_string(),
+    ])
+}
+
+fn web_bulk_exfil_finding(ip: &str, group: BulkExfilGroup, ctx: &DetectContext) -> Finding {
+    let mb = group.total_bytes as f64 / (1024.0 * 1024.0);
+    Finding::new(
+        &ctx.host_id,
+        "Suspected web API bulk data exfiltration",
+        "One public IP pulled an unusually large response volume across repeated 200 requests on API/export routes.",
+        Severity::High,
+        Category::Web,
+        "WEB-006",
+        ip,
+    )
+    .with_confidence(sentinel_core::Confidence::Medium)
+    .with_evidence_deduped_by(
+        vec![
+            evidence("ip", ip),
+            evidence("request_count", group.count.to_string()),
+            evidence("total_bytes", group.total_bytes.to_string()),
+            evidence("total_mb", format!("{mb:.1}")),
+            evidence("sample_paths", join_set(&group.sample_paths)),
+            evidence("log_sources", join_set(&group.log_sources)),
+        ],
+        &["ip"],
+    )
+    .with_impact(vec![
+        "Large sustained 200 responses to a single public IP on API/export routes may indicate IDOR enumeration, SQLi dumping, or unauthorized bulk scraping.".to_string(),
+    ])
+    .with_recommendations(vec![
+        "Verify whether this IP belongs to an authorized client; if not, revoke exposed API keys/tokens and add pagination or rate limits.".to_string(),
+    ])
 }
 
 #[derive(Default)]
@@ -240,6 +543,10 @@ enum ProbeFamily {
     TemplateInjection,
     DeserializationProbe,
     SqlInjection,
+    XssInjection,
+    XxeInjection,
+    CrlfInjection,
+    RceFrameworkProbe,
     PathTraversal,
     PhpMyAdmin,
     WordpressAdmin,
@@ -266,6 +573,10 @@ impl ProbeFamily {
             "template_injection" => Some(Self::TemplateInjection),
             "deserialization_probe" => Some(Self::DeserializationProbe),
             "sql_injection" => Some(Self::SqlInjection),
+            "xss_injection" => Some(Self::XssInjection),
+            "xxe_injection" => Some(Self::XxeInjection),
+            "crlf_injection" => Some(Self::CrlfInjection),
+            "rce_framework_probe" => Some(Self::RceFrameworkProbe),
             "path_traversal" => Some(Self::PathTraversal),
             "phpmyadmin" => Some(Self::PhpMyAdmin),
             "wordpress_admin" => Some(Self::WordpressAdmin),
@@ -293,6 +604,10 @@ impl ProbeFamily {
             Self::TemplateInjection => "template_injection",
             Self::DeserializationProbe => "deserialization_probe",
             Self::SqlInjection => "sql_injection",
+            Self::XssInjection => "xss_injection",
+            Self::XxeInjection => "xxe_injection",
+            Self::CrlfInjection => "crlf_injection",
+            Self::RceFrameworkProbe => "rce_framework_probe",
             Self::PathTraversal => "path_traversal",
             Self::PhpMyAdmin => "phpmyadmin",
             Self::WordpressAdmin => "wordpress_admin",
@@ -314,7 +629,11 @@ impl ProbeFamily {
             | Self::SsrfMetadata
             | Self::TemplateInjection
             | Self::DeserializationProbe
-            | Self::SqlInjection => Severity::Medium,
+            | Self::SqlInjection
+            | Self::XssInjection
+            | Self::XxeInjection
+            | Self::CrlfInjection
+            | Self::RceFrameworkProbe => Severity::Medium,
             _ => Severity::Low,
         }
     }
@@ -335,6 +654,10 @@ impl ProbeFamily {
             | Self::TemplateInjection
             | Self::DeserializationProbe
             | Self::SqlInjection
+            | Self::XssInjection
+            | Self::XxeInjection
+            | Self::CrlfInjection
+            | Self::RceFrameworkProbe
             | Self::PathTraversal => Severity::High,
             _ => Severity::Medium,
         }
@@ -356,6 +679,10 @@ impl ProbeFamily {
             | Self::TemplateInjection
             | Self::DeserializationProbe
             | Self::SqlInjection
+            | Self::XssInjection
+            | Self::XxeInjection
+            | Self::CrlfInjection
+            | Self::RceFrameworkProbe
             | Self::PathTraversal => Severity::Medium,
             _ => Severity::Low,
         }
@@ -374,6 +701,10 @@ impl ProbeFamily {
                 | Self::TemplateInjection
                 | Self::DeserializationProbe
                 | Self::SqlInjection
+                | Self::XssInjection
+                | Self::XxeInjection
+                | Self::CrlfInjection
+                | Self::RceFrameworkProbe
                 | Self::PhpUnitEvalStdin
         )
     }
@@ -388,6 +719,8 @@ impl ProbeFamily {
                 | Self::PhpStreamWrapper
                 | Self::JavaJndiInjection
                 | Self::SsrfMetadata
+                | Self::XxeInjection
+                | Self::RceFrameworkProbe
                 | Self::PhpUnitEvalStdin
         )
     }
@@ -406,6 +739,14 @@ pub(crate) fn storage_relevant_web_event(event: &RawEvent) -> bool {
         || event
             .field("path")
             .is_some_and(|path| classify_probe_path(path).is_some())
+        || event
+            .field("user_agent")
+            .is_some_and(|ua| match_malicious_user_agent(ua).is_some())
+        || is_auth_bruteforce_request(
+            event.field("method").unwrap_or(""),
+            event.field("path").unwrap_or(""),
+            event.field("status").unwrap_or(""),
+        )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -691,6 +1032,26 @@ fn classify_probe_path(path: &str) -> Option<ProbeSignature> {
             family: ProbeFamily::SqlInjection,
         });
     }
+    if normalized.contains_xxe_payload() {
+        return Some(ProbeSignature {
+            family: ProbeFamily::XxeInjection,
+        });
+    }
+    if normalized.contains_rce_framework_payload() {
+        return Some(ProbeSignature {
+            family: ProbeFamily::RceFrameworkProbe,
+        });
+    }
+    if normalized.contains_crlf_payload() {
+        return Some(ProbeSignature {
+            family: ProbeFamily::CrlfInjection,
+        });
+    }
+    if normalized.contains_xss_payload() {
+        return Some(ProbeSignature {
+            family: ProbeFamily::XssInjection,
+        });
+    }
     if normalized.contains("vendor/phpunit") && normalized.contains("eval-stdin.php") {
         return Some(ProbeSignature {
             family: ProbeFamily::PhpUnitEvalStdin,
@@ -727,8 +1088,10 @@ struct NormalizedPath {
 impl NormalizedPath {
     fn new(path: &str) -> Self {
         let raw = path.to_ascii_lowercase();
-        let decoded = percent_decode_lossy(path).to_ascii_lowercase();
-        let spaced = decoded.replace('+', " ");
+        // Perform 2-pass percent decoding to defeat double-encoded evasion (%252e%252e%252f, %2527, etc.)
+        let pass1 = percent_decode_lossy(path);
+        let decoded = percent_decode_lossy(&pass1).to_ascii_lowercase();
+        let spaced = decoded.replace('+', " ").replace("/**/", " ");
         Self {
             raw,
             decoded,
@@ -815,10 +1178,56 @@ impl NormalizedPath {
 
     fn contains_sql_payload(&self) -> bool {
         self.spaced.contains(" or 1=1")
+            || self.spaced.contains("' or '1'='1")
             || self.spaced.contains("union select")
+            || self.spaced.contains("union all select")
             || self.spaced.contains("into outfile")
             || self.spaced.contains("into dumpfile")
             || self.spaced.contains("load_file(")
+            || self.spaced.contains("sleep(")
+            || self.spaced.contains("pg_sleep(")
+            || self.spaced.contains("waitfor delay")
+            || self.spaced.contains("benchmark(")
+            || self.spaced.contains("extractvalue(")
+            || self.spaced.contains("updatexml(")
+    }
+
+    fn contains_xss_payload(&self) -> bool {
+        self.spaced.contains("<script")
+            || self.spaced.contains("javascript:alert(")
+            || self.spaced.contains("onerror=alert(")
+            || self.spaced.contains("<svg/onload=")
+            || self.spaced.contains("<img src=x onerror=")
+    }
+
+    fn contains_xxe_payload(&self) -> bool {
+        self.spaced.contains("<!entity")
+            || (self.spaced.contains("<!doctype") && self.spaced.contains("system"))
+    }
+
+    fn contains_crlf_payload(&self) -> bool {
+        self.raw.contains("%0d%0aset-cookie:")
+            || self.raw.contains("%0d%0alocation:")
+            || self.decoded.contains("\r\nset-cookie:")
+            || self.decoded.contains("\r\nlocation:")
+    }
+
+    fn contains_rce_framework_payload(&self) -> bool {
+        [
+            "invokefunction&function=call_user_func",
+            "s=index/\\think\\",
+            "s=index/think/",
+            "allow_url_include=on",
+            "auto_prepend_file=php://",
+            "/console/login/loginform.jsp",
+            "/solr/admin/cores",
+            "/wp-config.php",
+            "/adminer.php",
+            "/phpinfo.php",
+            "__schema",
+        ]
+        .iter()
+        .any(|marker| self.spaced.contains(marker))
     }
 }
 
@@ -1192,5 +1601,68 @@ mod tests {
             .with_field("path", path)
             .with_field("status", status)
             .with_field("log_source", "/var/log/nginx/access.log")
+    }
+
+    #[test]
+    fn waf_v014_detects_double_encoded_evasion_auth_bruteforce_bad_ua_and_bulk_exfil() {
+        let ctx = DetectContext::new(Arc::new(SentinelConfig::default()));
+
+        // 1. Double-encoded path traversal (%252e%252e%252f) + SQL comment bypass (union/**/select)
+        let ev_evade = access_event(
+            "198.51.100.41",
+            "GET",
+            "/files/%252e%252e%252f%252e%252e%252fetc/passwd",
+            "403",
+        );
+        let ev_sqli = access_event(
+            "198.51.100.42",
+            "GET",
+            "/search?q=1+union/**/select+password+from+users",
+            "200",
+        );
+        let f_evade = WebDetector.detect(&[ev_evade], &ctx);
+        assert!(f_evade.iter().any(|f| f.rule_id == "WEB-001"));
+        let f_sqli = WebDetector.detect(&[ev_sqli], &ctx);
+        assert!(f_sqli
+            .iter()
+            .any(|f| f.rule_id == "WEB-001" && f.severity == Severity::High));
+
+        // 2. WEB-004: Web/API auth brute-force (12 POST /login returning 401)
+        let auth_events: Vec<RawEvent> = (0..12)
+            .map(|_| access_event("198.51.100.43", "POST", "/api/v2/auth/login", "401"))
+            .collect();
+        let f_auth = WebDetector.detect(&auth_events, &ctx);
+        assert!(f_auth
+            .iter()
+            .any(|f| f.rule_id == "WEB-004" && f.severity == Severity::High));
+
+        // 3. WEB-005: Offensive scanner / WebShell UA
+        let ua_event = access_event("198.51.100.44", "GET", "/", "200")
+            .with_field("user_agent", "sqlmap/1.8.4#stable (https://sqlmap.org)");
+        let f_ua = WebDetector.detect(&[ua_event], &ctx);
+        assert!(f_ua
+            .iter()
+            .any(|f| f.rule_id == "WEB-005" && f.severity == Severity::High));
+
+        // 4. WEB-006: Bulk API data exfiltration (>=30 requests, >=50MiB) while ignoring static media
+        let exfil_events: Vec<RawEvent> = (0..32)
+            .map(|i| {
+                access_event("45.33.12.45", "GET", &format!("/api/v1/users/export?page={i}"), "200")
+                    .with_field("bytes_sent", (2 * 1024 * 1024).to_string())
+            })
+            .collect();
+        let f_exfil = WebDetector.detect(&exfil_events, &ctx);
+        assert!(f_exfil
+            .iter()
+            .any(|f| f.rule_id == "WEB-006" && f.severity == Severity::High));
+
+        let media_events: Vec<RawEvent> = (0..35)
+            .map(|i| {
+                access_event("45.33.12.46", "GET", &format!("/api/media/video_{i}.mp4"), "200")
+                    .with_field("bytes_sent", (5 * 1024 * 1024).to_string())
+            })
+            .collect();
+        let f_media = WebDetector.detect(&media_events, &ctx);
+        assert!(!f_media.iter().any(|f| f.rule_id == "WEB-006"));
     }
 }
