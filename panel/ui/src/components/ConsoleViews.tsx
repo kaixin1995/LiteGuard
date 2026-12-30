@@ -54,7 +54,7 @@ import {
   text,
 } from "@/components/ConsoleCommon";
 import { NodeDetailPanel } from "@/components/ConsoleDetails";
-import { ShieldOrbit } from "@/components/ConsoleIdentity";
+import { AlertTrend } from "@/components/AlertTrend";
 import {
   EventSuppressionsPanel,
   EventsGroupedTriageSection,
@@ -107,7 +107,7 @@ import {
   type NodeLivenessPolicyV2,
   type SystemLivenessStatusV2,
 } from "@/lib/api";
-import { bytes, formatClockNow, formatTime, formatTrendBucket, number } from "@/lib/format";
+import { bytes, formatClockNow, formatTime, number } from "@/lib/format";
 import { localizeEventSubject, localizeRuleTitle, translate } from "@/lib/i18n";
 import type {
   AuditLogEntryRecord,
@@ -273,6 +273,7 @@ export function OverviewConsoleView({
   currentUser,
   selectedNodeId,
   range,
+  onRangeChange,
   refreshTick,
   onNavigate,
   onSelectEvent,
@@ -284,6 +285,7 @@ export function OverviewConsoleView({
   currentUser?: AuthUser | null;
   selectedNodeId: string;
   range: string;
+  onRangeChange: (range: string) => void;
   refreshTick: number;
   onNavigate: (
     menu: V2MenuId,
@@ -325,9 +327,6 @@ export function OverviewConsoleView({
     void load();
   }, [load, refreshTick]);
 
-  const maxTrend = data?.trends?.length
-    ? Math.max(1, ...data.trends.map((t) => t.total || 0))
-    : 1;
   const guideExpanded = showGuide ?? (data ? data.cards.total_nodes === 0 : false);
 
   const hasCritical = Boolean(
@@ -345,39 +344,39 @@ export function OverviewConsoleView({
   const noNodes = data?.cards.total_nodes === 0;
   const heroTone = noNodes || error ? "neutral" : hasCritical ? "danger" : hasAttention ? "warn" : "ok";
   const heroLabel = error
-    ? text(language, "同步失败 · 显示上次数据", "SYNC FAILED · LAST KNOWN DATA")
+    ? text(language, "同步失败 · 显示上次数据", "Sync failed · Last known data")
     : noNodes
-      ? text(language, "等待接入", "AWAITING ENROLLMENT")
+      ? text(language, "等待接入", "Awaiting enrollment")
       : hasCritical
-        ? text(language, "紧急风险", "CRITICAL RISK")
+        ? text(language, "紧急风险", "Critical risk")
         : hasAttention
-          ? text(language, "需要关注", "ATTENTION NEEDED")
-          : text(language, "态势平稳", "NO URGENT RISKS");
+          ? text(language, "需要关注", "Attention needed")
+          : text(language, "态势平稳", "No urgent risks");
 
   return (
     <div className="lg-overview-workspace">
       <StatePanel loading={!data && loading} error={error} language={language} />
       {data && (
         <>
-          <section className={`lg-hero-banner lg-posture-hero ${heroTone}`} aria-labelledby="lg-posture-title">
-            <ShieldOrbit className="lg-posture-orbit" />
+          <section className={`lg-posture-hero ${heroTone}`} aria-labelledby="lg-posture-title">
+            <div className="lg-status-icon" aria-hidden="true">
+              {heroTone === "ok" ? <ShieldCheck /> : heroTone === "neutral" ? <Shield /> : <ShieldAlert />}
+            </div>
             <div className="lg-posture-copy">
-              <div className="lg-eyebrow"><span />{heroLabel}</div>
-              <h2 id="lg-posture-title" className="lg-hero-title">
-                {noNodes
-                  ? text(language, "接入第一台服务器", "Connect your first server")
-                  : hasCritical
-                    ? text(language, "有紧急风险需要处理", "Critical risks need a response")
-                    : hasAttention
-                      ? text(language, "有异常需要关注", "Your fleet needs attention")
-                      : text(language, "当前未发现紧急风险", "No urgent risks detected")}
-              </h2>
-              <p className="lg-hero-sub">
-                {noNodes
-                  ? text(language, "接入后即可查看节点状态、告警与防护记录。", "Enroll a server to see node health, alerts, and defense activity.")
-                  : text(language, "查看优先事项、节点状态与近期告警，掌握当前安全态势。", "Review priorities, server health, and recent alerts across the selected scope.")}
+              <h2 id="lg-posture-title">{heroLabel}</h2>
+              <p>{noNodes
+                ? text(language, "接入第一台服务器，开始监控。", "Connect your first server to start monitoring.")
+                : text(language,
+                    `${data.cards.online_nodes} / ${data.cards.total_nodes} 台在线 · ${data.cards.pending_high} 项高危待处理 · ${data.cards.offline_nodes} 台离线`,
+                    `${data.cards.online_nodes} / ${data.cards.total_nodes} online · ${data.cards.pending_high} high risk pending · ${data.cards.offline_nodes} offline`)}
               </p>
-              <div className="lg-hero-actions">
+            </div>
+            <svg className="lg-contours" viewBox="0 0 560 100" preserveAspectRatio="none" aria-hidden="true">
+              {Array.from({ length: 24 }, (_, i) => (
+                <path key={i} d={`M0 ${45 + i * 4} C140 ${-50 + i * 6} 160 ${140 - i * 3} 275 ${66 - i * 2} S410 ${-35 + i * 5} 560 ${40 + i * 3}`} />
+              ))}
+            </svg>
+            <div className="lg-hero-actions">
                 {noNodes ? (
                   <button className="lg-btn primary" type="button" onClick={() => onNavigate("nodes")}>
                     <Plus size={15} /> {text(language, "接入服务器", "Enroll a server")}
@@ -387,13 +386,9 @@ export function OverviewConsoleView({
                     <FileText size={15} /> {text(language, "安全报告", "Security report")}
                   </button>
                 )}
-                <button className="lg-btn" type="button" onClick={() => (onOpenButler ? onOpenButler() : onNavigate("ai"))}>
-                  <Bot size={15} /> {text(language, "AI 巡检", "AI patrol")}
-                </button>
                 <button className="lg-btn lg-hero-guide" type="button" aria-expanded={guideExpanded} aria-controls={guideExpanded ? "lg-quick-start" : undefined} onClick={() => setShowGuide((prev) => !(prev ?? data.cards.total_nodes === 0))}>
                   <HelpCircle size={15} /> {guideExpanded ? text(language, "收起引导", "Hide guide") : text(language, "使用指南", "Quick guide")}
                 </button>
-              </div>
             </div>
           </section>
 
@@ -494,7 +489,7 @@ export function OverviewConsoleView({
                 </span>
               </span>
               <strong className="lg-kpi-value">{number(data.cards.pending_high)}</strong>
-              <span className="lg-kpi-sub">{text(language, "点击前往事件归类处置", "Click to triage events")}</span>
+              <span className="lg-kpi-sub">{text(language, "查看待处理事件 →", "Review events →")}</span>
             </button>
             <button
               className="lg-kpi-card clickable"
@@ -529,7 +524,7 @@ export function OverviewConsoleView({
               onClick={() => onNavigate("events")}
             >
               <span className="lg-kpi-label">
-                <span>{text(language, `窗口告警 (${range})`, `Alerts (${range})`)}</span>
+                <span>{text(language, `安全告警 · ${range}`, `Alerts (${range})`)}</span>
                 <span className="lg-kpi-icon accent">
                   <Activity size={14} />
                 </span>
@@ -549,8 +544,42 @@ export function OverviewConsoleView({
                 </span>
               </span>
               <strong className="lg-kpi-value">{number(data.cards.active_bans)}</strong>
-              <span className="lg-kpi-sub">{text(language, "管理防火墙封禁与白名单", "Manage bans & whitelist")}</span>
+              <span className="lg-kpi-sub">{text(language, "查看封禁列表 →", "View bans →")}</span>
             </button>
+          </section>
+
+          <section className="lg-overview-grid">
+            <AlertTrend points={data.trends} language={language} range={range} onRangeChange={onRangeChange} />
+            <section className="lg-card lg-priorities">
+              <div className="lg-card-head">
+                <h2>{text(language, "优先处理", "Priorities")} <span className="lg-count">{data.urgent_items.length}</span></h2>
+                <button className="lg-table-link" type="button" onClick={() => onNavigate("events")}>
+                  {text(language, "全部事件", "All events")} <ChevronRight size={14} />
+                </button>
+              </div>
+              <div className="lg-priority-list">
+                {data.urgent_items.map((item, idx) => (
+                  <button type="button" className="lg-priority-row" key={`${item.target_id}-${idx}`}
+                    onClick={() => item.target_type === "node"
+                      ? onSelectNode(item.node_id)
+                      : onSelectEvent({ id: item.target_id, target_type: item.target_type })}>
+                    <SeverityBadge severity={item.severity} language={language} />
+                    <span className="lg-priority-copy">
+                      <strong>
+                        {item.kind === "suspicious_offline" && text(language, "高危失联 · ", "Suspicious offline · ")}
+                        {item.rule_id === "CHAIN-001" && text(language, "攻击链 · ", "Kill chain · ")}
+                        {localizeRuleTitle(item.rule_id, item.title, language)}
+                      </strong>
+                      <small>{item.node_name} · {formatTime(item.timestamp, language)}</small>
+                    </span>
+                    <ChevronRight size={15} />
+                  </button>
+                ))}
+                {!data.urgent_items.length && (
+                  <div className="lg-empty"><ShieldCheck size={24} />{text(language, "暂无优先处理事项", "No priority items")}</div>
+                )}
+              </div>
+            </section>
           </section>
 
           {/* Single AI Security Butler Approval Card */}
@@ -566,207 +595,90 @@ export function OverviewConsoleView({
             onDataChanged={() => void load()}
           />
 
-          {/* Primary 2-Column Workspace */}
-          <section className="lg-grid-2 lg-overview-grid">
-            <div className="lg-overview-column">
-              {/* Immediate Attention */}
-              <div className="lg-card">
-                <div className="lg-card-head">
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <h2>{text(language, "需要立即关注", "Priority Attention")}</h2>
-                    {data.urgent_items.length > 0 && (
-                      <span className="lg-badge high">{data.urgent_items.length}</span>
-                    )}
-                  </div>
-                  <button className="lg-btn sm" type="button" onClick={() => onNavigate("events")}>
-                    {text(language, "去处理", "Triage")}
-                  </button>
-                </div>
-                <div className="lg-card-body">
-                  {data.urgent_items.length ? (
-                    <div className="lg-table-scroll">
-                      <table className="lg-table">
-                        <thead>
-                          <tr>
-                            <th className="lg-nowrap">{translate(language, "severity")}</th>
-                            <th className="lg-nowrap">{text(language, "服务器", "Server")}</th>
-                            <th>{text(language, "风险说明", "Summary")}</th>
-                            <th className="lg-nowrap">{translate(language, "timestamp")}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {data.urgent_items.map((item, idx) => (
-                            <tr
-                              className="clickable"
-                              key={`${item.target_id}-${idx}`}
-                              onClick={() => {
-                                if (item.target_type === "node") {
-                                  onSelectNode(item.node_id);
-                                } else {
-                                  onSelectEvent({ id: item.target_id, target_type: item.target_type });
-                                }
-                              }}
-                            >
-                              <td className="lg-nowrap"><SeverityBadge severity={item.severity} language={language} /></td>
-                              <td className="mono lg-nowrap">{item.node_name}</td>
-                              <td className="lg-col-title">
-                                {item.kind === "suspicious_offline" && (
-                                  <span className="lg-badge critical" style={{ marginRight: 6 }}>
-                                    {text(language, "高危失联", "Suspicious")}
-                                  </span>
-                                )}
-                                {item.rule_id === "CHAIN-001" && (
-                                  <span className="lg-badge critical" style={{ marginRight: 6 }}>
-                                    {text(language, "攻击链", "Kill-Chain")}
-                                  </span>
-                                )}
-                                {localizeRuleTitle(item.rule_id, item.title, language)}
-                              </td>
-                              <td className="mono lg-nowrap">{formatTime(item.timestamp, language)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  ) : (
-                    <div className="lg-empty-calm">
-                      <ShieldCheck size={18} style={{ color: "var(--lg-ok)" }} />
-                      <span>{text(language, "当前无待处理紧急风险或离线服务器。", "No urgent high-risk events or offline servers.")}</span>
-                    </div>
-                  )}
-                </div>
+          <section className="lg-overview-grid">
+            {/* Server Health Summary */}
+            <div className="lg-card">
+              <div className="lg-card-head">
+                <h3>{text(language, "服务器状态一览", "Servers Overview")}</h3>
+                <button className="lg-btn sm" type="button" onClick={() => onNavigate("nodes")}>
+                  {text(language, "全部服务器", "All Servers")}
+                </button>
               </div>
-
-              {/* Event Trend */}
-              <div className="lg-card">
-                <div className="lg-card-head">
-                  <h3>{text(language, `告警趋势 (${range})`, `Alert Trend (${range})`)}</h3>
-                  <div className="lg-trend-legend">
-                    <span><i style={{ background: "var(--lg-danger)" }} />{text(language, "严重", "Critical")}</span>
-                    <span><i style={{ background: "var(--lg-high)" }} />{text(language, "高危", "High")}</span>
-                    <span><i style={{ background: "var(--lg-warn)" }} />{text(language, "中危", "Medium")}</span>
-                    <span><i style={{ background: "var(--lg-accent)" }} />{text(language, "低危", "Low")}</span>
+              <div className="lg-card-body">
+                {data.node_rankings.length ? (
+                  <div className="lg-table-wrap">
+                    <table className="lg-table">
+                      <thead>
+                        <tr>
+                          <th>{text(language, "服务器", "Server")}</th>
+                          <th>{translate(language, "status")}</th>
+                          <th>{text(language, "待处理 / 高危", "Pending / High")}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {data.node_rankings.map((n) => (
+                          <tr className="clickable" key={n.node_id} onClick={() => onSelectNode(n.node_id)}>
+                            <td><button type="button" className="lg-table-link" onClick={(e) => { e.stopPropagation(); onSelectNode(n.node_id); }}>{n.node_name}</button></td>
+                            <td><NodeStatusBadge status={n.status} language={language} /></td>
+                            <td className="mono">
+                              {n.pending_count} /{" "}
+                              <span style={{ color: n.high_count > 0 ? "var(--lg-danger)" : "var(--lg-muted)", fontWeight: n.high_count > 0 ? 700 : 400 }}>
+                                {n.high_count}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
-                </div>
-                <div className="lg-card-body">
-                  {data.trends.length ? (
-                    <div className="lg-trend-bars">
-                      {data.trends.map((point) => {
-                        const heightPct = Math.round((point.total / maxTrend) * 100);
-                        const byHour = range === "24h" || point.bucket.includes("T");
-                        const shortLabel = formatTrendBucket(point.bucket, language, byHour);
-                        return (
-                          <div className="lg-trend-col" key={point.bucket} title={`${byHour ? formatTime(point.bucket, language) : point.bucket}: ${point.total}`}>
-                            <small className="mono" style={{ fontSize: 10.5, color: "var(--lg-muted)" }}>
-                              {point.total}
-                            </small>
-                            <div className="lg-trend-bar-track">
-                              <div className="lg-trend-stack" style={{ height: `${heightPct}%` }}>
-                                {point.critical > 0 && <div style={{ flex: point.critical, background: "var(--lg-danger)" }} />}
-                                {point.high > 0 && <div style={{ flex: point.high, background: "var(--lg-high)" }} />}
-                                {point.medium > 0 && <div style={{ flex: point.medium, background: "var(--lg-warn)" }} />}
-                                {point.low > 0 && <div style={{ flex: point.low, background: "var(--lg-accent)" }} />}
-                              </div>
-                            </div>
-                            <small className="mono" style={{ fontSize: 10.5, color: "var(--lg-muted)", whiteSpace: "nowrap" }}>
-                              {shortLabel}
-                            </small>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="lg-empty">{translate(language, "noTrendData")}</div>
-                  )}
-                </div>
+                ) : (
+                  <div className="lg-empty">{translate(language, "noData")}</div>
+                )}
               </div>
             </div>
 
-            <div className="lg-overview-column">
-              {/* Server Health Summary */}
-              <div className="lg-card">
-                <div className="lg-card-head">
-                  <h3>{text(language, "服务器状态一览", "Servers Overview")}</h3>
-                  <button className="lg-btn sm" type="button" onClick={() => onNavigate("nodes")}>
-                    {text(language, "全部服务器", "All Servers")}
-                  </button>
-                </div>
-                <div className="lg-card-body">
-                  {data.node_rankings.length ? (
-                    <div className="lg-table-wrap">
-                      <table className="lg-table">
-                        <thead>
-                          <tr>
-                            <th>{text(language, "服务器", "Server")}</th>
-                            <th>{translate(language, "status")}</th>
-                            <th>{text(language, "待处理 / 高危", "Pending / High")}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {data.node_rankings.map((n) => (
-                            <tr className="clickable" key={n.node_id} onClick={() => onSelectNode(n.node_id)}>
-                              <td className="mono"><strong>{n.node_name}</strong></td>
-                              <td><NodeStatusBadge status={n.status} language={language} /></td>
-                              <td className="mono">
-                                {n.pending_count} /{" "}
-                                <span style={{ color: n.high_count > 0 ? "var(--lg-danger)" : "var(--lg-muted)", fontWeight: n.high_count > 0 ? 700 : 400 }}>
-                                  {n.high_count}
-                                </span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  ) : (
-                    <div className="lg-empty">{translate(language, "noData")}</div>
-                  )}
-                </div>
+            {/* Recent Events (Compact) */}
+            <div className="lg-card">
+              <div className="lg-card-head">
+                <h3>{translate(language, "recentFindings")}</h3>
+                <button className="lg-btn sm" type="button" onClick={() => onNavigate("events")}>
+                  {text(language, "查看全部", "View All")}
+                </button>
               </div>
-
-              {/* Recent Events (Compact) */}
-              <div className="lg-card">
-                <div className="lg-card-head">
-                  <h3>{translate(language, "recentFindings")}</h3>
-                  <button className="lg-btn sm" type="button" onClick={() => onNavigate("events")}>
-                    {text(language, "查看全部", "View All")}
-                  </button>
-                </div>
-                <div className="lg-card-body">
-                  {data.recent_events.length ? (
-                    <div className="lg-compact-list">
-                      {data.recent_events.slice(0, 6).map((ev) => (
-                        <button
-                          key={ev.id}
-                          type="button"
-                          className="lg-compact-row"
-                          onClick={() => onSelectEvent({ id: ev.id, target_type: ev.target_type })}
-                        >
-                          <div className="lg-compact-row-top">
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                              <SeverityBadge severity={ev.severity} language={language} />
-                              <strong className="mono" style={{ fontSize: 12 }}>{ev.node_name}</strong>
-                            </span>
-                            <span className="mono" style={{ fontSize: 11.5, color: "var(--lg-muted)", flexShrink: 0 }}>
-                              {formatTime(ev.timestamp, language)}
-                            </span>
-                          </div>
-                          <div className="lg-compact-row-title">
-                            {localizeRuleTitle(ev.rule_id, ev.title, language)}
-                          </div>
-                          <div className="lg-compact-row-foot">
-                            <span className="mono" style={{ fontSize: 11.5, color: "var(--lg-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {ev.subject}
-                            </span>
-                            <EventStatusBadge status={ev.status} language={language} />
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="lg-empty">{translate(language, "noData")}</div>
-                  )}
-                </div>
+              <div className="lg-card-body">
+                {data.recent_events.length ? (
+                  <div className="lg-compact-list">
+                    {data.recent_events.slice(0, 6).map((ev) => (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        className="lg-compact-row"
+                        onClick={() => onSelectEvent({ id: ev.id, target_type: ev.target_type })}
+                      >
+                        <div className="lg-compact-row-top">
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <SeverityBadge severity={ev.severity} language={language} />
+                            <strong className="mono" style={{ fontSize: 12 }}>{ev.node_name}</strong>
+                          </span>
+                          <span className="mono" style={{ fontSize: 11.5, color: "var(--lg-muted)", flexShrink: 0 }}>
+                            {formatTime(ev.timestamp, language)}
+                          </span>
+                        </div>
+                        <div className="lg-compact-row-title">
+                          {localizeRuleTitle(ev.rule_id, ev.title, language)}
+                        </div>
+                        <div className="lg-compact-row-foot">
+                          <span className="mono" style={{ fontSize: 11.5, color: "var(--lg-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {ev.subject}
+                          </span>
+                          <EventStatusBadge status={ev.status} language={language} />
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="lg-empty">{translate(language, "noData")}</div>
+                )}
               </div>
             </div>
           </section>

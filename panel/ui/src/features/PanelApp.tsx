@@ -657,6 +657,7 @@ export function PanelApp() {
 
   const displayName = authUser ? authUser.username : text(language, "令牌会话", "Token");
   const displayRole = authUser ? authUser.role : role;
+  const serverVersion = settings.version;
 
   return (
     <main className="lg-shell">
@@ -721,10 +722,21 @@ export function PanelApp() {
           })}
         </nav>
         <div className="lg-sidebar-foot">
-          <div className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span>{text(language, "服务端版本", "Server")}</span>
-            <strong>v{String((settings as unknown as { version?: string })?.version || "0.10.1")}</strong>
-          </div>
+            <span className={`lg-connection lg-badge ${streamState === "live" ? "pass" : "unknown"}`} role="status">
+              <Activity size={12} />
+              {streamState === "live"
+                ? translate(language, "live")
+                : streamState === "reconnecting"
+                  ? translate(language, "reconnecting")
+                  : translate(language, "waiting")}
+            </span>
+
+          {serverVersion && (
+            <div className="lg-version">
+              <span>{text(language, "服务端版本", "Server")}</span>
+              <strong className="mono">v{serverVersion}</strong>
+            </div>
+          )}
         </div>
       </aside>
 
@@ -743,8 +755,8 @@ export function PanelApp() {
             </button>
             <div className="lg-page-heading">
               {activeGroup && <div className="lg-page-kicker">{language === "zh" ? activeGroup.zh : activeGroup.en}</div>}
-              <h1>{language === "zh" ? activeMenuObj.zh : activeMenuObj.en}</h1>
-              <div className="lg-topbar-desc">{language === "zh" ? activeMenuObj.descZh : activeMenuObj.descEn}</div>
+              <h1 title={language === "zh" ? activeMenuObj.descZh : activeMenuObj.descEn}>{language === "zh" ? activeMenuObj.zh : activeMenuObj.en}</h1>
+
             </div>
           </div>
 
@@ -765,28 +777,6 @@ export function PanelApp() {
                 ))}
               </select>
             )}
-
-            {menu === "overview" && (
-              <select
-                className="lg-select"
-                aria-label={text(language, "时间范围", "Time Window")}
-                value={range}
-                onChange={(e) => setRange(e.target.value)}
-              >
-                <option value="24h">{text(language, "最近 24 小时", "Last 24h")}</option>
-                <option value="7d">{text(language, "最近 7 天", "Last 7d")}</option>
-                <option value="30d">{text(language, "最近 30 天", "Last 30d")}</option>
-              </select>
-            )}
-
-            <span className={`lg-connection lg-badge ${streamState === "live" ? "pass" : "unknown"}`} role="status">
-              <Activity size={12} />
-              {streamState === "live"
-                ? translate(language, "live")
-                : streamState === "reconnecting"
-                  ? translate(language, "reconnecting")
-                  : translate(language, "waiting")}
-            </span>
 
             {canReview && (
               <button
@@ -1014,6 +1004,7 @@ export function PanelApp() {
                 currentUser={authUser}
                 selectedNodeId={globalNodeId}
                 range={range}
+                onRangeChange={setRange}
                 refreshTick={refreshTick}
                 onNavigate={(m, opts) => navigate(m, opts)}
                 onSelectEvent={setSelectedEvent}
@@ -1155,7 +1146,7 @@ export function PanelApp() {
         />
       )}
 
-      {!botDrawerOpen && menu !== "ai" && (
+      {!botDrawerOpen && menu !== "ai" && menu !== "overview" && (
         <AiButlerFloatingLauncher
           language={language}
           pendingCount={botPendingCount}

@@ -148,6 +148,7 @@ export interface PanelDictionaryItem {
 export type PanelDictionaries = Record<string, PanelDictionaryItem[]>;
 
 export interface PanelSettings {
+  version?: string;
   admin_path?: string | null;
   theme?: string;
   themes?: ThemeOption[];

@@ -2439,11 +2439,11 @@ export function AiButlerInboxCard({
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Bot size={17} style={{ color: "var(--lg-accent)" }} />
           <h3 style={{ margin: 0 }}>
-            {text(language, "灵盾管家 · 待您拍板", "Aegis · Approvals")}
+            {text(language, "灵盾管家 · 审批", "Aegis · Approvals")}
           </h3>
           <span className={`lg-badge ${proposals.length > 0 ? "warn" : "pass"}`}>
             {proposals.length > 0
-              ? text(language, `${proposals.length} 项待决断`, `${proposals.length} pending`)
+              ? text(language, `${proposals.length} 项待审批`, `${proposals.length} pending`)
               : text(language, "暂无待批项", "All clear")}
           </span>
         </div>
@@ -2511,6 +2511,7 @@ export function AiButlerInboxCard({
           </button>
         </div>
       </div>
+      {(cleanSummary || proposals.length > 0) && (
       <div className="lg-card-body" style={{ display: "grid", gap: 10 }}>
         {cleanSummary && (
           <div
@@ -2531,15 +2532,7 @@ export function AiButlerInboxCard({
             )}
           </div>
         )}
-        {proposals.length === 0 ? (
-          <div style={{ fontSize: 12.5, color: "var(--lg-muted)" }}>
-            {text(
-              language,
-              "目前没有待您拍板的运维提案。点击「立即全盘巡检」或「打开管家对话」，随时让 AI 帮您检查和执行加固。",
-              "No pending approvals. Click Run Patrol or Open Bot anytime.",
-            )}
-          </div>
-        ) : (
+        {proposals.length > 0 && (
           <div style={{ display: "grid", gap: 8 }}>
             {visibleProposals.map((p) => (
               <AiButlerProposalCard
@@ -2569,6 +2562,7 @@ export function AiButlerInboxCard({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }
