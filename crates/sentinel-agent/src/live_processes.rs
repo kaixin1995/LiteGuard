@@ -3,12 +3,11 @@ use sentinel_core::control_plane::is_protected_system_process;
 use sentinel_core::{SentinelConfig, SentinelError, SentinelResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
 const LIVE_PROCESSES_RULE_ID: &str = "live_processes_latest";
-const LIVE_PROCESSES_SAMPLES_RULE_ID: &str = "live_processes_cpu_samples";
 pub const MAX_HEARTBEAT_PROCESSES: usize = 120;
 const MAX_CMDLINE_CHARS: usize = 240;
 
@@ -73,11 +72,16 @@ struct ParsedProcStat {
 }
 
 pub fn save_latest_live_processes(store: &crate::storage::SqliteStore) -> SentinelResult<()> {
+    use std::sync::{Mutex, OnceLock};
+    static CPU_SAMPLES_MEM: OnceLock<Mutex<HashMap<std::path::PathBuf, CpuSampleCache>>> =
+        OnceLock::new();
     let now = Utc::now();
-    let prev = store
-        .load_rule_state::<CpuSampleCache>(LIVE_PROCESSES_SAMPLES_RULE_ID)
+    let key = store.path().to_path_buf();
+    let prev = CPU_SAMPLES_MEM
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
         .ok()
-        .flatten();
+        .and_then(|map| map.get(&key).cloned());
     let elapsed_secs = prev
         .as_ref()
         .map(|p| {
@@ -99,19 +103,40 @@ pub fn save_latest_live_processes(store: &crate::storage::SqliteStore) -> Sentin
         "cpu",
         MAX_HEARTBEAT_PROCESSES,
     );
-    let _ = store.save_rule_state(
-        LIVE_PROCESSES_SAMPLES_RULE_ID,
-        &CpuSampleCache {
-            sampled_at: now,
-            samples: next_samples,
-        },
-    );
-    store.save_rule_state(LIVE_PROCESSES_RULE_ID, &snapshot)
+    if let Ok(mut map) = CPU_SAMPLES_MEM
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        map.insert(
+            key.clone(),
+            CpuSampleCache {
+                sampled_at: now,
+                samples: next_samples,
+            },
+        );
+    }
+    if let Ok(mut map) = live_processes_mem_cache().lock() {
+        map.insert(key, snapshot);
+    }
+    Ok(())
+}
+
+fn live_processes_mem_cache()
+-> &'static std::sync::Mutex<HashMap<std::path::PathBuf, LiveProcessSnapshot>> {
+    use std::sync::{Mutex, OnceLock};
+    static LIVE_PROCESSES_MEM: OnceLock<Mutex<HashMap<std::path::PathBuf, LiveProcessSnapshot>>> =
+        OnceLock::new();
+    LIVE_PROCESSES_MEM.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn load_latest_live_processes(
     store: &crate::storage::SqliteStore,
 ) -> SentinelResult<Option<LiveProcessSnapshot>> {
+    if let Ok(map) = live_processes_mem_cache().lock() {
+        if let Some(snap) = map.get(store.path()) {
+            return Ok(Some(snap.clone()));
+        }
+    }
     store.load_rule_state::<LiveProcessSnapshot>(LIVE_PROCESSES_RULE_ID)
 }
 

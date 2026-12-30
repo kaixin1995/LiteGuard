@@ -111,11 +111,26 @@ struct NetworkStats {
 }
 
 pub fn collect_node_metrics(store: &SqliteStore) -> SentinelResult<NodeMetrics> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static NODE_METRICS_MEM: OnceLock<Mutex<HashMap<std::path::PathBuf, NodeMetricsState>>> =
+        OnceLock::new();
     let now = Utc::now();
-    let previous = store.load_rule_state::<NodeMetricsState>(STATE_RULE_ID)?;
+    let key = store.path().to_path_buf();
+    let previous = NODE_METRICS_MEM
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+        .or_else(|| store.load_rule_state::<NodeMetricsState>(STATE_RULE_ID).ok().flatten());
     let raw = collect_raw_metrics(Path::new(PROC_ROOT));
     let metrics = build_node_metrics(now, &raw, previous.as_ref());
-    store.save_rule_state(STATE_RULE_ID, &state_from_raw(now, &raw))?;
+    if let Ok(mut map) = NODE_METRICS_MEM
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        map.insert(key, state_from_raw(now, &raw));
+    }
     Ok(metrics)
 }
 

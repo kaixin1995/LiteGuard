@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "sentinel-agent"
-version = "0.14.1"
+version = "0.14.4"
 dependencies = [
  "async-trait",
  "base64",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "sentinel-cli"
-version = "0.14.1"
+version = "0.14.4"
 dependencies = [
  "anyhow",
  "chrono",

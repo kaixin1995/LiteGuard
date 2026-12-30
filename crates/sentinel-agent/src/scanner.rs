@@ -42,6 +42,24 @@ mod event_budget;
 
 const PROCESS_START_STATE_RULE_ID: &str = "process_start_times";
 const LOG_INTEGRITY_STATE_RULE_ID: &str = "log_integrity_state";
+const SCAN_MAINTENANCE_PRUNE_INTERVAL_SECS: i64 = 3600;
+
+fn scan_prune_due(db_path: &std::path::Path, now_unix: i64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LAST_SCAN_PRUNE: OnceLock<Mutex<HashMap<PathBuf, i64>>> = OnceLock::new();
+    let map = LAST_SCAN_PRUNE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let key = db_path.to_path_buf();
+    let due = guard
+        .get(&key)
+        .map(|last| now_unix.saturating_sub(*last) >= SCAN_MAINTENANCE_PRUNE_INTERVAL_SECS)
+        .unwrap_or(true);
+    if due {
+        guard.insert(key, now_unix);
+    }
+    due
+}
 
 /// Controls side effects performed by one scan.
 #[derive(Debug, Clone)]
@@ -411,7 +429,11 @@ pub async fn run_scan(config: SentinelConfig, options: ScanOptions) -> SentinelR
     let stage_started = Instant::now();
     if options.persist {
         if let Some(store) = &store {
-            let storage_events = prepare_raw_events_for_storage(&detection_events, &config);
+            let storage_events: Vec<RawEvent> =
+                prepare_raw_events_for_storage(&detection_events, &config)
+                    .into_iter()
+                    .filter(|ev| !findings.is_empty() || ev.kind != "process_snapshot")
+                    .collect();
             if privacy_redaction_enabled(&config) {
                 let redacted_events = redact_raw_events(&storage_events, &config);
                 store.save_raw_events(&redacted_events)?;
@@ -552,34 +574,33 @@ pub async fn run_scan(config: SentinelConfig, options: ScanOptions) -> SentinelR
     let stage_started = Instant::now();
     if options.persist {
         if let Some(store) = &store {
-            let pruned = store.prune_older_than(config.storage.retention_days)?;
-            if pruned > 0 {
-                debug!(deleted_rows = pruned, "old storage rows pruned");
+            let now_unix = Utc::now().timestamp();
+            if scan_prune_due(store.path(), now_unix) {
+                let pruned = store.prune_older_than(config.storage.retention_days)?;
+                if pruned > 0 {
+                    debug!(deleted_rows = pruned, "old storage rows pruned");
+                }
+                let pruned_incidents = prune_incidents(store, config.storage.retention_days)?;
+                if pruned_incidents > 0 {
+                    debug!(deleted_incidents = pruned_incidents, "old incidents pruned");
+                }
+                let pruned_fingerprints =
+                    store.prune_attack_fingerprints(config.attack_fingerprints.retention_days)?;
+                if pruned_fingerprints > 0 {
+                    debug!(
+                        deleted_rows = pruned_fingerprints,
+                        "old attack fingerprint rows pruned"
+                    );
+                }
             }
-            let pruned_incidents = prune_incidents(store, config.storage.retention_days)?;
-            if pruned_incidents > 0 {
-                debug!(deleted_incidents = pruned_incidents, "old incidents pruned");
-            }
-            let pruned_fingerprints =
-                store.prune_attack_fingerprints(config.attack_fingerprints.retention_days)?;
-            if pruned_fingerprints > 0 {
-                debug!(
-                    deleted_rows = pruned_fingerprints,
-                    "old attack fingerprint rows pruned"
-                );
-            }
-            if let Some(report) = store.enforce_size_limit(config.storage.max_database_size_mb)? {
-                if report.size_after_bytes
-                    > config
-                        .storage
-                        .max_database_size_mb
-                        .saturating_mul(1024 * 1024)
-                {
+            let effective_limit_mb = crate::storage::sqlite::effective_db_limit_mb(&config);
+            if let Some(report) = store.enforce_size_limit(effective_limit_mb)? {
+                if report.size_after_bytes > effective_limit_mb.saturating_mul(1024 * 1024) {
                     warn!(
                         size_before_bytes = report.size_before_bytes,
                         size_after_bytes = report.size_after_bytes,
                         deleted_rows = report.deleted_rows,
-                        max_database_size_mb = config.storage.max_database_size_mb,
+                        max_database_size_mb = effective_limit_mb,
                         "storage size limit cleanup ran but database remains above configured limit"
                     );
                 } else {
@@ -588,7 +609,7 @@ pub async fn run_scan(config: SentinelConfig, options: ScanOptions) -> SentinelR
                         size_after_bytes = report.size_after_bytes,
                         deleted_rows = report.deleted_rows,
                         vacuumed = report.vacuumed,
-                        max_database_size_mb = config.storage.max_database_size_mb,
+                        max_database_size_mb = effective_limit_mb,
                         "storage size limit cleanup completed"
                     );
                 }
@@ -816,6 +837,21 @@ fn prepare_raw_events_for_storage(events: &[RawEvent], config: &SentinelConfig) 
 }
 
 fn raw_event_storage_enabled(event: &RawEvent, config: &SentinelConfig) -> bool {
+    // Routine high-churn inventory snapshots are already persisted in dedicated compact tables
+    // (baseline_snapshots, service_profile, live_network_latest, sca_latest_results).
+    if matches!(
+        event.kind.as_str(),
+        "outbound_connection"
+            | "listening_socket"
+            | "docker_container"
+            | "user_account"
+            | "ssh_config_option"
+            | "firewall_state"
+            | "log_file_snapshot"
+            | "file_snapshot"
+    ) {
+        return false;
+    }
     event.kind != "web_access"
         || config.performance.store_all_web_access_events
         || crate::detectors::web_rules::storage_relevant_web_event(event)
@@ -1354,9 +1390,52 @@ struct ProcessStartRecord {
     systemd_unit: String,
 }
 
+const PROCESS_START_FLUSH_SECS: u64 = 30 * 60;
+
+struct CachedProcessStartEntry {
+    state: ProcessStartState,
+    last_flushed_at: Instant,
+    dirty: bool,
+}
+
+fn process_start_mem_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CachedProcessStartEntry>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedProcessStartEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn flush_cached_process_start_state(store: &SqliteStore) {
+    let key = store.path().to_path_buf();
+    let pending = {
+        let mut cache = process_start_mem_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache.get_mut(&key) {
+            Some(entry) if entry.dirty => {
+                entry.dirty = false;
+                entry.last_flushed_at = Instant::now();
+                Some(entry.state.clone())
+            }
+            _ => None,
+        }
+    };
+    if let Some(state) = pending {
+        let _ = store.save_rule_state(PROCESS_START_STATE_RULE_ID, &state);
+    }
+}
+
 fn enrich_process_start_drift(events: &mut [RawEvent], store: &SqliteStore) -> SentinelResult<()> {
-    let Some(previous) = store.load_rule_state::<ProcessStartState>(PROCESS_START_STATE_RULE_ID)?
-    else {
+    let cached = process_start_mem_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(store.path()).map(|e| e.state.clone()));
+    let previous = match cached {
+        Some(state) => Some(state),
+        None => store.load_rule_state::<ProcessStartState>(PROCESS_START_STATE_RULE_ID)?,
+    };
+    let Some(previous) = previous else {
         return Ok(());
     };
 
@@ -1405,10 +1484,34 @@ fn save_process_start_state(events: &[RawEvent], store: &SqliteStore) -> Sentine
     if processes.is_empty() {
         return Ok(());
     }
-    store.save_rule_state(
-        PROCESS_START_STATE_RULE_ID,
-        &ProcessStartState { processes },
-    )
+    let next = ProcessStartState { processes };
+    let key = store.path().to_path_buf();
+    let prev_flush = process_start_mem_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).map(|e| e.last_flushed_at));
+    let should_flush = prev_flush
+        .map(|ts| ts.elapsed().as_secs() >= PROCESS_START_FLUSH_SECS)
+        .unwrap_or(true);
+    if should_flush {
+        store.save_rule_state(PROCESS_START_STATE_RULE_ID, &next)?;
+    }
+    if let Ok(mut cache) = process_start_mem_cache().lock() {
+        let now_inst = Instant::now();
+        cache.insert(
+            key,
+            CachedProcessStartEntry {
+                state: next,
+                last_flushed_at: if should_flush {
+                    now_inst
+                } else {
+                    prev_flush.unwrap_or(now_inst)
+                },
+                dirty: !should_flush,
+            },
+        );
+    }
+    Ok(())
 }
 
 fn process_start_identity_from_record(record: &ProcessStartRecord) -> Option<String> {

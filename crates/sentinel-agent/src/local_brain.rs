@@ -218,13 +218,24 @@ pub fn touch_knowledge_pack_sync(
     last_error: Option<&str>,
 ) {
     let mut state = load_lkg_knowledge_pack(store).unwrap_or_default();
-    if let Some(err) = last_error {
-        state.last_error = err.to_string();
-    } else {
-        state.synced_at = Some(Utc::now());
-        state.last_error.clear();
+    let error_changed = match last_error {
+        Some(err) => {
+            let changed = state.last_error != err;
+            state.last_error = err.to_string();
+            changed
+        }
+        None => {
+            let changed = !state.last_error.is_empty();
+            state.synced_at = Some(Utc::now());
+            state.last_error.clear();
+            changed
+        }
+    };
+    // Avoid rewriting the full signed knowledge pack in SQLite on every unchanged 60s poll;
+    // persist to SQLite only when error state transitions, while keeping the small status file fresh.
+    if error_changed {
+        let _ = store.save_rule_state(KNOWLEDGE_PACK_LKG_RULE_ID, &state);
     }
-    let _ = store.save_rule_state(KNOWLEDGE_PACK_LKG_RULE_ID, &state);
     let stats = load_local_brain_stats(store).unwrap_or_default();
     write_status_snapshot(config, &state, &stats);
 }

@@ -126,10 +126,23 @@ pub fn save_synced_threat_intel_bundle(
 }
 
 pub fn touch_synced_threat_intel_timestamp(config: &SentinelConfig, store: &SqliteStore) {
+    // Avoid reloading & rewriting the multi-MB threat intel bundle in SQLite on every 60s
+    // unchanged poll; only refresh the lightweight sibling status JSON snapshot.
+    let path = threat_intel_status_path(config);
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(mut snap) = serde_json::from_str::<ThreatIntelBundleStatusSnapshot>(&raw) {
+            if snap.version > 0 {
+                snap.synced_at = Some(Utc::now());
+                if let Ok(updated) = serde_json::to_string_pretty(&snap) {
+                    let _ = fs::write(&path, updated);
+                }
+                return;
+            }
+        }
+    }
     let mut bundle = load_synced_threat_intel_bundle(store);
     if bundle.version > 0 {
         bundle.synced_at = Some(Utc::now());
-        let _ = store.save_rule_state(PANEL_THREAT_INTEL_RULE_ID, &bundle);
         write_threat_intel_status_snapshot(config, &bundle);
     }
 }

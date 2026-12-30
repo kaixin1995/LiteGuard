@@ -86,7 +86,7 @@ impl Default for StorageConfig {
             r#type: "sqlite".to_string(),
             path: PathBuf::from(SentinelPaths::DB_PATH),
             retention_days: 30,
-            max_database_size_mb: 256,
+            max_database_size_mb: 64,
         }
     }
 }
@@ -851,10 +851,16 @@ impl Default for ServiceProfileConfig {
 }
 
 fn default_ignored_dynamic_udp_process_names() -> Vec<String> {
-    ["systemd-timesyncd", "chronyd", "ntpd"]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+    [
+        "systemd-timesyncd",
+        "chronyd",
+        "ntpd",
+        "easytier-core",
+        "tailscaled",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

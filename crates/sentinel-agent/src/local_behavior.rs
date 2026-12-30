@@ -2,9 +2,44 @@ use crate::storage::SqliteStore;
 use chrono::{DateTime, Duration, Utc};
 use sentinel_core::{RawEvent, SentinelConfig, SentinelResult};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 const STATE_RULE_ID: &str = "local_behavior_profile";
+const PERSIST_FLUSH_INTERVAL_SECS: u64 = 30 * 60;
+
+struct CachedBehaviorEntry {
+    state: LocalBehaviorState,
+    last_flushed_at: Instant,
+    dirty: bool,
+}
+
+fn behavior_mem_cache() -> &'static Mutex<HashMap<PathBuf, CachedBehaviorEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBehaviorEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn flush_cached_behavior_state(store: &SqliteStore) {
+    let key = store.path().to_path_buf();
+    let pending = {
+        let mut cache = behavior_mem_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache.get_mut(&key) {
+            Some(entry) if entry.dirty => {
+                entry.dirty = false;
+                entry.last_flushed_at = Instant::now();
+                Some(entry.state.clone())
+            }
+            _ => None,
+        }
+    };
+    if let Some(state) = pending {
+        let _ = store.save_rule_state(STATE_RULE_ID, &state);
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LocalBehaviorState {
@@ -40,16 +75,50 @@ pub(crate) fn enrich_local_behavior(
     if !config.behavior_profile.enabled {
         return Ok(());
     }
-    let previous = store
-        .load_rule_state::<LocalBehaviorState>(STATE_RULE_ID)?
-        .unwrap_or_default();
+    let key = store.path().to_path_buf();
+    let cached = behavior_mem_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).map(|e| (e.state.clone(), e.last_flushed_at)));
+    let (previous, last_flushed_at, cold_load) = match cached {
+        Some((state, ts)) => (state, Some(ts), false),
+        None => (
+            store
+                .load_rule_state::<LocalBehaviorState>(STATE_RULE_ID)?
+                .unwrap_or_default(),
+            None,
+            true,
+        ),
+    };
     let observations = scan_observations(events);
     if observations.is_empty() {
         return Ok(());
     }
     enrich_events(events, &observations, &previous, config);
-    let next = next_state(previous, observations, config);
-    store.save_rule_state(STATE_RULE_ID, &next)
+    let next = next_state(previous.clone(), observations, config);
+    let should_flush = (cold_load && previous.identities.is_empty())
+        || last_flushed_at
+            .map(|ts| ts.elapsed().as_secs() >= PERSIST_FLUSH_INTERVAL_SECS)
+            .unwrap_or(false);
+    if should_flush {
+        store.save_rule_state(STATE_RULE_ID, &next)?;
+    }
+    if let Ok(mut cache) = behavior_mem_cache().lock() {
+        let now_inst = Instant::now();
+        cache.insert(
+            key,
+            CachedBehaviorEntry {
+                state: next,
+                last_flushed_at: if should_flush {
+                    now_inst
+                } else {
+                    last_flushed_at.unwrap_or(now_inst)
+                },
+                dirty: !should_flush,
+            },
+        );
+    }
+    Ok(())
 }
 
 fn scan_observations(events: &[RawEvent]) -> BTreeMap<String, ScanObservation> {

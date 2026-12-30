@@ -66,17 +66,56 @@ struct ParsedSshConfig {
     options: BTreeMap<String, String>,
 }
 
-/// Persist the latest read-only SCA results into local SQLite state.
+fn sca_checks_mem_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<ScaCheckResult>>> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, Vec<ScaCheckResult>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn sca_results_semantically_equal(left: &[ScaCheckResult], right: &[ScaCheckResult]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right.iter()).all(|(a, b)| {
+            a.check_id == b.check_id
+                && a.status == b.status
+                && a.severity == b.severity
+                && a.evidence_summary == b.evidence_summary
+                && a.rule_version == b.rule_version
+        })
+}
+
+/// Persist the latest read-only SCA results into memory and only flush to SQLite when check outcomes change.
 pub fn save_latest_sca_checks(
     store: &SqliteStore,
     checks: &[ScaCheckResult],
 ) -> SentinelResult<()> {
     let items = checks.to_vec();
+    let key = store.path().to_path_buf();
+    let unchanged = {
+        let mut cache = sca_checks_mem_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let same = cache
+            .get(&key)
+            .map(|prev| sca_results_semantically_equal(prev, &items))
+            .unwrap_or(false);
+        cache.insert(key, items.clone());
+        same
+    };
+    if unchanged {
+        return Ok(());
+    }
     store.save_rule_state(SCA_LATEST_RULE_ID, &items)
 }
 
-/// Load the latest persisted read-only SCA results from local SQLite state.
+/// Load the latest persisted read-only SCA results from memory cache or local SQLite state.
 pub fn load_latest_sca_checks(store: &SqliteStore) -> SentinelResult<Vec<ScaCheckResult>> {
+    if let Ok(cache) = sca_checks_mem_cache().lock() {
+        if let Some(items) = cache.get(store.path()) {
+            return Ok(items.clone());
+        }
+    }
     store
         .load_rule_state::<Vec<ScaCheckResult>>(SCA_LATEST_RULE_ID)
         .map(|opt| opt.unwrap_or_default())

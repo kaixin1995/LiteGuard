@@ -10,9 +10,44 @@ use sentinel_core::{
     Category, Evidence, Finding, RawEvent, SentinelConfig, SentinelResult, Severity,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 const STATE_RULE_ID: &str = "service_profile";
+const SERVICE_PROFILE_FLUSH_SECS: u64 = 30 * 60;
+
+struct CachedServiceProfile {
+    profile: ServiceProfile,
+    last_flushed_at: Instant,
+    dirty: bool,
+}
+
+fn service_profile_mem_cache() -> &'static Mutex<HashMap<PathBuf, CachedServiceProfile>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedServiceProfile>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn flush_cached_service_profile(store: &SqliteStore) {
+    let key = store.path().to_path_buf();
+    let pending = {
+        let mut cache = service_profile_mem_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache.get_mut(&key) {
+            Some(entry) if entry.dirty => {
+                entry.dirty = false;
+                entry.last_flushed_at = Instant::now();
+                Some(entry.profile.clone())
+            }
+            _ => None,
+        }
+    };
+    if let Some(profile) = pending {
+        let _ = store.save_rule_state(STATE_RULE_ID, &profile);
+    }
+}
 const SERVICE_PROFILE_VERSION: u32 = 2;
 const UNKNOWN_OWNER: &str = "unknown-owner";
 const STATIC_SERVICE_DEDUP_KEYS: &[&str] = &["local_addr", "local_port", "protocol"];
@@ -92,17 +127,54 @@ pub fn evaluate_service_profile(
     if current.services.is_empty() {
         return Ok(Vec::new());
     }
-    let previous = store.load_rule_state::<ServiceProfile>(STATE_RULE_ID)?;
+    let key = store.path().to_path_buf();
+    let cached = service_profile_mem_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).map(|e| (e.profile.clone(), e.last_flushed_at)));
+    let (previous, last_flushed_at) = match cached {
+        Some((profile, ts)) => (Some(profile), Some(ts)),
+        None => (store.load_rule_state::<ServiceProfile>(STATE_RULE_ID)?, None),
+    };
     let mut findings = Vec::new();
-    if let Some(previous) = previous {
-        carry_forward_profile_state(&mut current, &previous, config);
-        findings.extend(diff_profiles(&previous, &current, events, config));
+    let should_flush = match &previous {
+        Some(prev) => {
+            carry_forward_profile_state(&mut current, prev, config);
+            findings.extend(diff_profiles(prev, &current, events, config));
+            !findings.is_empty()
+                || last_flushed_at
+                    .map(|ts| ts.elapsed().as_secs() >= SERVICE_PROFILE_FLUSH_SECS)
+                    .unwrap_or(false)
+        }
+        None => true,
+    };
+    if should_flush {
+        store.save_rule_state(STATE_RULE_ID, &current)?;
     }
-    store.save_rule_state(STATE_RULE_ID, &current)?;
+    if let Ok(mut cache) = service_profile_mem_cache().lock() {
+        let now_inst = Instant::now();
+        cache.insert(
+            key,
+            CachedServiceProfile {
+                profile: current,
+                last_flushed_at: if should_flush {
+                    now_inst
+                } else {
+                    last_flushed_at.unwrap_or(now_inst)
+                },
+                dirty: !should_flush,
+            },
+        );
+    }
     Ok(findings)
 }
 
 pub fn load_service_profile(store: &SqliteStore) -> SentinelResult<Option<ServiceProfile>> {
+    if let Ok(cache) = service_profile_mem_cache().lock() {
+        if let Some(entry) = cache.get(store.path()) {
+            return Ok(Some(entry.profile.clone()));
+        }
+    }
     store.load_rule_state(STATE_RULE_ID)
 }
 
@@ -114,6 +186,16 @@ pub fn refresh_service_profile(
     let profile = current_profile_with_config(events, config);
     let count = profile.services.len();
     store.save_rule_state(STATE_RULE_ID, &profile)?;
+    if let Ok(mut cache) = service_profile_mem_cache().lock() {
+        cache.insert(
+            store.path().to_path_buf(),
+            CachedServiceProfile {
+                profile,
+                last_flushed_at: Instant::now(),
+                dirty: false,
+            },
+        );
+    }
     Ok(count)
 }
 
@@ -470,7 +552,6 @@ fn legacy_dynamic_identity_seen(
 
 fn is_dynamic_udp_service(record: &ServiceRecord, config: &SentinelConfig) -> bool {
     config.service_profile.dynamic_udp_enabled
-        && record.public_exposure
         && is_udp_protocol(&record.protocol)
         && record.local_port >= config.service_profile.dynamic_udp_min_port
 }
@@ -1126,6 +1207,32 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule_id, "SERVICE-001");
+        Ok(())
+    }
+
+    #[test]
+    fn private_interface_ephemeral_udp_port_churn_does_not_flood_findings(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = SqliteStore::open(temp.path().join("sentinel.db"))?;
+        let config = SentinelConfig::default();
+        let first = vec![
+            socket("0.0.0.0", 22, "sshd", "/usr/sbin/sshd"),
+            udp_socket("192.168.3.115", 45153, "custom-mesh", "/usr/bin/custom-mesh"),
+        ];
+        let second = vec![
+            socket("0.0.0.0", 22, "sshd", "/usr/sbin/sshd"),
+            udp_socket("192.168.3.115", 50484, "custom-mesh", "/usr/bin/custom-mesh"),
+            udp_socket("192.168.3.115", 52716, "easytier-core", "/usr/bin/easytier-core"),
+            udp_socket("172.23.0.1", 59691, "easytier-core", "/usr/bin/easytier-core"),
+        ];
+
+        assert!(evaluate_service_profile(&first, &config, Some(&store))?.is_empty());
+        let findings = evaluate_service_profile(&second, &config, Some(&store))?;
+        assert!(
+            findings.is_empty(),
+            "private-IP dynamic UDP port churn and ignored mesh VPN daemons must not generate SERVICE-001 flood: {findings:?}"
+        );
         Ok(())
     }
 

@@ -23,7 +23,8 @@ const CONTROL_AUTH_RULE_ID: &str = "control_auth_config";
 const CONTROL_CONSUMED_RULE_ID: &str = "control_consumed_commands";
 const POLICY_LKG_RULE_ID: &str = "policy_last_known_good";
 const CONTROL_AUTH_FILENAME: &str = "control-auth.json";
-const MAX_CONSUMED_COMMANDS: usize = 512;
+const MAX_CONSUMED_COMMANDS: usize = 128;
+const MAX_CACHED_RECEIPT_DETAIL_BYTES: usize = 512;
 const MAX_REMOTE_COMMAND_TTL_DAYS: i64 = 7;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,9 +445,18 @@ fn store_consumed_receipt(
     mut consumed: ConsumedCommandsState,
     receipt: &CommandExecReceipt,
 ) -> SentinelResult<()> {
+    let mut compact_receipt = receipt.clone();
+    if compact_receipt.detail.len() > MAX_CACHED_RECEIPT_DETAIL_BYTES {
+        let mut end = MAX_CACHED_RECEIPT_DETAIL_BYTES;
+        while end > 0 && !compact_receipt.detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        compact_receipt.detail.truncate(end);
+        compact_receipt.detail.push_str("...[truncated]");
+    }
     consumed
         .receipts
-        .insert(receipt.command_id.clone(), receipt.clone());
+        .insert(compact_receipt.command_id.clone(), compact_receipt);
     while consumed.receipts.len() > MAX_CONSUMED_COMMANDS {
         if let Some(oldest_key) = consumed
             .receipts

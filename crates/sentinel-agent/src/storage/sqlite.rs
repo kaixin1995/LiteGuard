@@ -8,17 +8,19 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 const SIZE_LIMIT_TARGET_PERCENT: u64 = 80;
 const SIZE_LIMIT_MAX_PASSES: usize = 12;
 const MIN_SIZE_PRUNE_BATCH: usize = 1_000;
-const KEEP_LATEST_FINDINGS: usize = 5_000;
-const KEEP_LATEST_NOTIFICATION_LOGS: usize = 5_000;
-const KEEP_LATEST_SCAN_RUNS: usize = 1_000;
-const KEEP_LATEST_ATTACK_FINGERPRINTS: usize = 2_000;
-const KEEP_LATEST_ATTACK_OBSERVATIONS: usize = 10_000;
+const KEEP_LATEST_FINDINGS: usize = 2_000;
+const KEEP_LATEST_NOTIFICATION_LOGS: usize = 2_000;
+const KEEP_LATEST_SCAN_RUNS: usize = 500;
+const KEEP_LATEST_ATTACK_FINGERPRINTS: usize = 1_000;
+const KEEP_LATEST_ATTACK_OBSERVATIONS: usize = 3_000;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+const SQLITE_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Clone, Copy)]
 struct SizePrunePolicy {
@@ -81,9 +83,11 @@ const SIZE_PRUNE_POLICIES: &[SizePrunePolicy] = &[
     },
 ];
 
-/// SQLite-backed local event store.
+/// SQLite-backed local event store with a persistent configured connection to avoid
+/// repeated open/close WAL checkpoint & unlink write amplification.
 pub struct SqliteStore {
     path: PathBuf,
+    conn: Mutex<Connection>,
 }
 
 struct NotificationLogSnapshot<'a> {
@@ -143,7 +147,13 @@ impl SqliteStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| SentinelError::io(parent, err))?;
         }
-        let store = Self { path };
+        let conn =
+            Connection::open(&path).map_err(|err| SentinelError::Storage(err.to_string()))?;
+        configure_connection(&conn)?;
+        let store = Self {
+            path,
+            conn: Mutex::new(conn),
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -169,6 +179,9 @@ impl SqliteStore {
     }
 
     pub fn save_raw_events(&self, events: &[RawEvent]) -> SentinelResult<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.connection()?;
         let tx = conn
             .transaction()
@@ -179,7 +192,7 @@ impl SqliteStore {
             let payload = serde_json::to_string(&stored_event)
                 .map_err(|err| SentinelError::Storage(err.to_string()))?;
             tx.execute(
-                "INSERT OR REPLACE INTO raw_events (id, source, kind, timestamp, payload_json)
+                "INSERT OR IGNORE INTO raw_events (id, source, kind, timestamp, payload_json)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     stored_event.id,
@@ -197,6 +210,9 @@ impl SqliteStore {
     }
 
     pub fn save_findings(&self, findings: &[Finding]) -> SentinelResult<()> {
+        if findings.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.connection()?;
         let tx = conn
             .transaction()
@@ -660,6 +676,17 @@ impl SqliteStore {
         let conn = self.connection()?;
         let payload =
             serde_json::to_string(state).map_err(|err| SentinelError::Storage(err.to_string()))?;
+        let unchanged = conn
+            .query_row(
+                "SELECT state_json = ?2 FROM rule_states WHERE rule_id = ?1",
+                params![rule_id, &payload],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            == Some(1);
+        if unchanged {
+            return Ok(());
+        }
         conn.execute(
             "INSERT OR REPLACE INTO rule_states (rule_id, state_json) VALUES (?1, ?2)",
             params![rule_id, payload],
@@ -790,6 +817,25 @@ impl SqliteStore {
             .map_err(|err| SentinelError::Storage(err.to_string()))
     }
 
+    pub fn prune_scan_runs_older_than(&self, retention_days: u32) -> SentinelResult<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::days(retention_days.max(1) as i64))
+            .to_rfc3339();
+        let conn = self.connection()?;
+        conn.execute("DELETE FROM scan_runs WHERE finished_at < ?1", [&cutoff])
+            .map_err(|err| SentinelError::Storage(err.to_string()))
+    }
+
+    pub fn freelist_bytes(&self) -> SentinelResult<u64> {
+        let conn = self.connection()?;
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap_or(4096);
+        let freelist_count: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap_or(0);
+        Ok((page_size.max(0) as u64).saturating_mul(freelist_count.max(0) as u64))
+    }
+
     pub fn prune_older_than(&self, retention_days: u32) -> SentinelResult<usize> {
         let cutoff = Utc::now() - chrono::Duration::days(retention_days as i64);
         let cutoff = cutoff.to_rfc3339();
@@ -829,6 +875,25 @@ impl SqliteStore {
         checkpoint_and_vacuum(&conn)
     }
 
+    /// Incrementally return freed SQLite pages and truncate `-wal` back to the OS filesystem
+    /// without requiring 2x temporary disk space (safe on small/nearly-full VPS disks).
+    pub fn reclaim_free_space(&self) -> SentinelResult<u64> {
+        let before = self.database_footprint_bytes()?;
+        let conn = self.connection()?;
+        run_incremental_vacuum_and_checkpoint(&conn)?;
+        let _ = conn.execute_batch("PRAGMA optimize;");
+        let after = self.database_footprint_bytes()?;
+        Ok(before.saturating_sub(after))
+    }
+
+    pub fn wal_size_bytes(&self) -> u64 {
+        file_len(&sidecar_path(&self.path, "wal")).unwrap_or(0)
+    }
+
+    pub fn footprint_bytes(&self) -> u64 {
+        self.database_footprint_bytes().unwrap_or(0)
+    }
+
     pub fn enforce_size_limit(
         &self,
         max_database_size_mb: u64,
@@ -844,16 +909,33 @@ impl SqliteStore {
         let mut deleted_rows = 0;
         let mut vacuumed = false;
 
+        // First attempt zero-deletion reclamation (incremental vacuum + truncate WAL)
+        let _ = run_incremental_vacuum_and_checkpoint(&conn);
+        if self.database_footprint_bytes()? <= target_bytes {
+            return Ok(Some(StorageLimitReport {
+                size_before_bytes: size_before,
+                size_after_bytes: self.database_footprint_bytes()?,
+                deleted_rows: 0,
+                vacuumed: true,
+            }));
+        }
+
         for pass in 0..SIZE_LIMIT_MAX_PASSES {
             let current_size = self.database_footprint_bytes()?;
             let deleted_this_pass =
                 prune_size_pressure_batch(&conn, pass, current_size, target_bytes)?;
             deleted_rows += deleted_this_pass;
-            checkpoint_and_vacuum(&conn)?;
+            // Reclaim deleted pages incrementally first (no 2x temp disk spike)
+            let _ = run_incremental_vacuum_and_checkpoint(&conn);
             vacuumed = true;
 
-            let current_size = self.database_footprint_bytes()?;
-            if current_size <= target_bytes {
+            let mut after_pass = self.database_footprint_bytes()?;
+            if after_pass > target_bytes && deleted_this_pass > 0 {
+                // Fall back to full VACUUM if incremental vacuum left fragmented B-tree pages
+                let _ = checkpoint_and_vacuum(&conn);
+                after_pass = self.database_footprint_bytes()?;
+            }
+            if after_pass <= target_bytes {
                 break;
             }
             if deleted_this_pass == 0 && !has_future_size_prune_candidates(&conn, pass)? {
@@ -873,15 +955,20 @@ impl SqliteStore {
         database_footprint_bytes(&self.path)
     }
 
-    fn connection(&self) -> SentinelResult<Connection> {
-        let conn =
-            Connection::open(&self.path).map_err(|err| SentinelError::Storage(err.to_string()))?;
-        configure_connection(&conn)?;
-        Ok(conn)
+    fn connection(&self) -> SentinelResult<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|err| SentinelError::Storage(format!("sqlite connection lock poisoned: {err}")))
     }
 
     fn migrate(&self) -> SentinelResult<()> {
         let conn = self.connection()?;
+        let current_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        if current_version >= SQLITE_SCHEMA_VERSION {
+            return Ok(());
+        }
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -921,6 +1008,8 @@ impl SqliteStore {
                 timestamp TEXT NOT NULL,
                 payload_json TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_raw_events_timestamp
+              ON raw_events(timestamp);
             CREATE TABLE IF NOT EXISTS notification_logs (
                 id TEXT PRIMARY KEY,
                 finding_id TEXT NOT NULL,
@@ -1017,13 +1106,28 @@ impl SqliteStore {
             "TEXT NOT NULL DEFAULT ''",
         )?;
         conn.execute(
-            "INSERT OR REPLACE INTO finding_dedup_state (dedup_key, last_seen_at)
+            "INSERT OR IGNORE INTO finding_dedup_state (dedup_key, last_seen_at)
              SELECT dedup_key, MAX(timestamp)
              FROM findings
              GROUP BY dedup_key",
             [],
         )
         .map_err(|err| SentinelError::Storage(err.to_string()))?;
+        // Ensure INCREMENTAL auto_vacuum so deleted rows automatically return disk blocks
+        // to the OS without requiring 2x temp disk space for a full VACUUM.
+        let auto_vacuum_mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap_or(0);
+        if auto_vacuum_mode != 2 {
+            let _ = conn.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE);
+                 PRAGMA auto_vacuum = INCREMENTAL;
+                 VACUUM;
+                 PRAGMA journal_mode = WAL;",
+            );
+        }
+        conn.execute_batch(&format!("PRAGMA user_version = {SQLITE_SCHEMA_VERSION};"))
+            .map_err(|err| SentinelError::Storage(err.to_string()))?;
         Ok(())
     }
 }
@@ -1053,13 +1157,61 @@ fn configure_connection(conn: &Connection) -> SentinelResult<()> {
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
         .map_err(|err| SentinelError::Storage(err.to_string()))?;
     conn.execute_batch(
-        "PRAGMA cache_size = -512;
-         PRAGMA temp_store = FILE;
-         PRAGMA journal_size_limit = 4194304;
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -512;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA journal_size_limit = 2097152;
          PRAGMA mmap_size = 0;",
     )
     .map_err(|err| SentinelError::Storage(err.to_string()))?;
     Ok(())
+}
+
+/// Compute a disk-aware upper ceiling (in MiB) for the agent's local SQLite database so
+/// small-disk VPSes automatically stay bounded even when legacy configs specify 256 MiB.
+pub(crate) fn effective_db_limit_mb(config: &sentinel_core::SentinelConfig) -> u64 {
+    let configured = config.storage.max_database_size_mb.max(16);
+    let cap_mb = match filesystem_space_bytes(&config.storage.path) {
+        Some((total_bytes, avail_bytes)) => {
+            const SMALL_DISK_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB
+            const LOW_AVAIL_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+            if total_bytes <= SMALL_DISK_BYTES || avail_bytes < LOW_AVAIL_BYTES {
+                32
+            } else {
+                64
+            }
+        }
+        None => 64,
+    };
+    configured.min(cap_mb).max(16)
+}
+
+fn filesystem_space_bytes(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let probe = if path.exists() {
+            path
+        } else {
+            path.parent().unwrap_or_else(|| Path::new("/"))
+        };
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return None;
+        }
+        let frsize = (stat.f_frsize as u64).max(1);
+        let total = (stat.f_blocks as u64).saturating_mul(frsize);
+        let avail = (stat.f_bavail as u64).saturating_mul(frsize);
+        Some((total, avail))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 fn prune_size_pressure_batch(
@@ -1270,6 +1422,28 @@ fn delete_oldest_rows_keep_latest(
         return Ok(0);
     }
     delete_oldest_rows(conn, table, order_column, max_delete)
+}
+
+/// Drain `PRAGMA incremental_vacuum` to completion (`rusqlite::execute_batch` only calls
+/// `sqlite3_step` once per statement, which would otherwise free only a single 4 KiB page!)
+/// and then checkpoint/truncate `-wal` so the main `.db` file shrinks on disk immediately.
+fn run_incremental_vacuum_and_checkpoint(conn: &Connection) -> SentinelResult<()> {
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA incremental_vacuum")
+            .map_err(|err| SentinelError::Storage(err.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|err| SentinelError::Storage(err.to_string()))?;
+        while rows
+            .next()
+            .map_err(|err| SentinelError::Storage(err.to_string()))?
+            .is_some()
+        {}
+    }
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|err| SentinelError::Storage(err.to_string()))?;
+    Ok(())
 }
 
 fn checkpoint_and_vacuum(conn: &Connection) -> SentinelResult<()> {
@@ -1788,6 +1962,144 @@ mod tests {
         assert_eq!(
             store.load_rule_state::<TestRuleState>("missing-rule")?,
             None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn open_skips_redundant_writes_once_schema_migrated_and_uses_normal_sync(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let db_path = temp.path().join("sentinel.db");
+        let store = SqliteStore::open(&db_path)?;
+        let finding = test_finding("f1", "SSH-001");
+        store.save_findings(std::slice::from_ref(&finding))?;
+
+        let probe = rusqlite::Connection::open(&db_path)?;
+        let user_version: i64 = probe.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let sync_mode: i64 = store
+            .connection()?
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        assert_eq!(user_version, super::SQLITE_SCHEMA_VERSION);
+        assert_eq!(sync_mode, 1); // NORMAL
+        let dv_before: i64 = probe.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+
+        // Re-opening must NOT perform any write transactions (e.g. rewriting finding_dedup_state)
+        let _reopened = SqliteStore::open(&db_path)?;
+        let dv_after: i64 = probe.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        assert_eq!(dv_before, dv_after, "SqliteStore::open must be read-only once migrated");
+
+        // Saving identical rule_state must also skip unnecessary writes
+        let state = TestRuleState {
+            value: "stable".to_string(),
+            count: 7,
+        };
+        store.save_rule_state("idempotent_rule", &state)?;
+        let dv_state_before: i64 = probe.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        store.save_rule_state("idempotent_rule", &state)?;
+        let dv_state_after: i64 = probe.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        assert_eq!(
+            dv_state_before, dv_state_after,
+            "save_rule_state must not write when payload is unchanged"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn steady_state_profile_and_telemetry_cycles_produce_zero_sqlite_writes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let db_path = temp.path().join("sentinel.db");
+        let store = SqliteStore::open(&db_path)?;
+        let config = sentinel_core::SentinelConfig::default();
+
+        let make_events = || {
+            vec![
+                RawEvent::new("process", "process_snapshot")
+                    .with_field("pid", "1234")
+                    .with_field("name", "nginx")
+                    .with_field("exe_path", "/usr/sbin/nginx"),
+                RawEvent::new("network", "listening_socket")
+                    .with_field("protocol", "tcp")
+                    .with_field("local_addr", "0.0.0.0")
+                    .with_field("local_port", "443")
+                    .with_field("process_name", "nginx")
+                    .with_field("executable", "/usr/sbin/nginx"),
+            ]
+        };
+
+        // Warm-up cycle initializes baselines in memory + SQLite once
+        let mut warm = make_events();
+        crate::local_behavior::enrich_local_behavior(&mut warm, &config, &store)?;
+        let _ = crate::service_profile::evaluate_service_profile(&warm, &config, Some(&store))?;
+        let sca = crate::sca::evaluate_sca(&config, temp.path(), &warm, &[], Some(&store));
+        crate::sca::save_latest_sca_checks(&store, &sca)?;
+        crate::panel::save_latest_live_network(&store, &config, &warm)?;
+        crate::live_processes::save_latest_live_processes(&store)?;
+        let _ = crate::node_metrics::collect_node_metrics(&store)?;
+
+        let probe = rusqlite::Connection::open(&db_path)?;
+        let dv_before: i64 = probe.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+
+        // 15 consecutive steady-state ticks (simulating fast polls + 15 minutes of scans)
+        // must incur ZERO SQLite write transactions!
+        for _ in 0..15 {
+            let _reopened = SqliteStore::open(&db_path)?;
+            let mut ev = make_events();
+            crate::local_behavior::enrich_local_behavior(&mut ev, &config, &store)?;
+            let _ = crate::service_profile::evaluate_service_profile(&ev, &config, Some(&store))?;
+            crate::sca::save_latest_sca_checks(&store, &sca)?;
+            crate::panel::save_latest_live_network(&store, &config, &ev)?;
+            crate::live_processes::save_latest_live_processes(&store)?;
+            let _ = crate::node_metrics::collect_node_metrics(&store)?;
+        }
+
+        let dv_after: i64 = probe.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        assert_eq!(
+            dv_before, dv_after,
+            "steady-state telemetry & profile updates must stay in memory and produce zero SQLite write amplification"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_auto_vacuum_reclaims_disk_space_automatically(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let db_path = temp.path().join("sentinel.db");
+        let store = SqliteStore::open(&db_path)?;
+
+        let auto_vacuum_mode: i64 = store
+            .connection()?
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        assert_eq!(
+            auto_vacuum_mode, 2,
+            "agent SQLite DB must enable PRAGMA auto_vacuum = INCREMENTAL"
+        );
+
+        // Insert ~2 MiB of raw events then delete them all
+        let events = (0..250)
+            .map(|i| {
+                RawEvent::new("web", "web_access")
+                    .with_field("ip", format!("45.33.12.{}", i % 200))
+                    .with_field("method", "GET")
+                    .with_field("path", format!("/bloat-{i}"))
+                    .with_field("status", "404")
+                    .with_field("raw", format!("{i} {}", "a".repeat(8_000)))
+            })
+            .collect::<Vec<_>>();
+        store.save_raw_events(&events)?;
+        let _ = store.reclaim_free_space()?; // checkpoint into main db file
+        let bloated_bytes = store.footprint_bytes();
+        assert!(bloated_bytes > 1_000_000, "expected >1MB bloated db, got {bloated_bytes}");
+
+        store.connection()?.execute("DELETE FROM raw_events", [])?;
+        let reclaimed = store.reclaim_free_space()?;
+        let shrunk_bytes = store.footprint_bytes();
+
+        assert!(
+            reclaimed > 500_000 && shrunk_bytes < bloated_bytes / 2,
+            "incremental auto_vacuum must shrink file on disk automatically (before={bloated_bytes}, after={shrunk_bytes}, reclaimed={reclaimed})"
         );
         Ok(())
     }

@@ -1171,13 +1171,24 @@ pub fn build_live_network_items(
     items
 }
 
+fn live_network_mem_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<LiveNetworkItem>>> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, Vec<LiveNetworkItem>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 pub fn save_latest_live_network(
     store: &SqliteStore,
     config: &SentinelConfig,
     events: &[RawEvent],
 ) -> SentinelResult<()> {
     let items = build_live_network_items(config, events);
-    store.save_rule_state(LIVE_NETWORK_RULE_ID, &items)
+    if let Ok(mut map) = live_network_mem_cache().lock() {
+        map.insert(store.path().to_path_buf(), items);
+    }
+    Ok(())
 }
 
 fn is_generic_bind_addr(addr: &str) -> bool {
@@ -1188,6 +1199,11 @@ fn is_generic_bind_addr(addr: &str) -> bool {
 }
 
 pub fn load_latest_live_network(store: &SqliteStore) -> SentinelResult<Vec<LiveNetworkItem>> {
+    if let Ok(map) = live_network_mem_cache().lock() {
+        if let Some(items) = map.get(store.path()) {
+            return Ok(items.clone());
+        }
+    }
     store
         .load_rule_state::<Vec<LiveNetworkItem>>(LIVE_NETWORK_RULE_ID)
         .map(|opt| opt.unwrap_or_default())
