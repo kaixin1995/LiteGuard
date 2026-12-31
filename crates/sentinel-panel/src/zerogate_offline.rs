@@ -1057,12 +1057,15 @@ pub(super) async fn auth_offline_challenge(
                 &request_id,
             )
         })?;
-        if let Some((first_did, first_wd)) = wds.iter().next() {
-            did_opt = Some(first_did.clone());
-            wd_opt = Some(first_wd.clone());
+        if wds.len() == 1 {
+            if let Some((first_did, first_wd)) = wds.iter().next() {
+                did_opt = Some(first_did.clone());
+                wd_opt = Some(first_wd.clone());
+            }
+        } else {
+            wds_opt = Some(wds);
         }
         rp_opt = Some(URL_SAFE_NO_PAD.encode(ephem_pub.as_ref()));
-        wds_opt = Some(wds);
         ephem_priv_opt = Some(ephem_priv);
     }
 
