@@ -630,8 +630,18 @@ fn replay_stage6_unencrypted_ssh_key_mysql_secure_file_priv_and_auditd_sca() {
         crate::sca::ScaStatus::Fail
     );
 
-    // Harden all three: encrypted key, secure_file_priv=NULL, readable audit.log
+    // Harden all three: encrypted key (with 0700/0600 perms on Unix), secure_file_priv=NULL, readable audit.log
     fs::write(root.join("root/.ssh/id_rsa"), encrypted_pem).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("root/.ssh"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            root.join("root/.ssh/id_rsa"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     fs::write(
         root.join("etc/mysql/mysql.conf.d/mysqld.cnf"),
         "[mysqld]\nsecure_file_priv = NULL\n",
