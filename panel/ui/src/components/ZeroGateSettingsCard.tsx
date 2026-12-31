@@ -778,6 +778,52 @@ export function ZeroGateSettingsCard({
           </div>
         </div>
       </div>
+
+      {/* 4. 30-Day Offline Emergency & Phone KMS Recovery Status */}
+      <div className="lg-card">
+        <div className="lg-card-head">
+          <div>
+            <h3 style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Smartphone size={15} />
+              {text(language, "4. 手机离线应急兜底（30 天失联可用）", "4. Phone Offline Emergency Fallback (30-Day Trust)")}
+            </h3>
+            <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--lg-muted)" }}>
+              {text(
+                language,
+                "ZeroGate 在线时每 15 分钟自动静默刷新 RS256 签名的 30 天可信手机清单，并为 KMS 主密钥同步封装手机离线备份槽。",
+                "Silently refreshes the 30-day RS256-signed trusted phone bundle every 15 minutes and seals Phone KMS backup slots.",
+              )}
+            </p>
+          </div>
+          <span className={`lg-badge ${cfg?.offline_trust?.ready ? "ok" : "medium"}`}>
+            {cfg?.offline_trust?.ready
+              ? text(language, "离线应急就绪", "Offline Ready")
+              : text(language, "等待同步激活", "Pending Sync")}
+          </span>
+        </div>
+        <div className="lg-card-body" style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
+          <span>
+            {text(language, "信任手机：", "Trusted Phones: ")}
+            <strong>{cfg?.offline_trust?.device_count ?? 0}</strong>
+          </span>
+          <span>
+            {text(language, "手机 KMS 备份槽：", "Phone KMS Slots: ")}
+            <strong>{cfg?.offline_trust?.phone_kms_device_count ?? 0}</strong>
+          </span>
+          {cfg?.offline_trust?.expires_at && (
+            <span>
+              {text(language, "信任包有效期至：", "Trust Valid Until: ")}
+              <strong className="mono">{formatTime(cfg.offline_trust.expires_at, language)}</strong>
+            </span>
+          )}
+          {(cfg?.offline_trust?.pending_audits ?? 0) > 0 && (
+            <span>
+              {text(language, "待回传离线审计：", "Pending Audits: ")}
+              <strong>{cfg?.offline_trust?.pending_audits}</strong>
+            </span>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

@@ -1,7 +1,8 @@
 "use client";
 
-import { Lock, RefreshCw, ShieldCheck, Smartphone, X } from "lucide-react";
+import { Lock, QrCode, RefreshCw, ShieldCheck, Smartphone, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { OfflineEmergencyQrBox } from "@/components/AuthModals";
 import { text } from "@/components/ConsoleCommon";
 import {
   cancelZeroGateApprovalV2,
@@ -69,6 +70,7 @@ export function L2ReauthPanel({
   const [mfaCode, setMfaCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [showOfflineQr, setShowOfflineQr] = useState(false);
   const [pendingTicket, setPendingTicket] = useState<{
     ticketId: string;
     code: string;
@@ -267,6 +269,17 @@ export function L2ReauthPanel({
                     ? text(language, "正在推送手机审批…", "Sending Approval…")
                     : text(language, "推送 ZeroGate 手机审批 (Passkey)", "Approve via ZeroGate Mobile")}
                 </button>
+                {zg?.offline_emergency_ready && (
+                  <button
+                    type="button"
+                    className="lg-btn sm"
+                    disabled={busy}
+                    onClick={() => setShowOfflineQr((v) => !v)}
+                  >
+                    <QrCode size={13} />
+                    {text(language, "失联离线扫码", "Offline QR")}
+                  </button>
+                )}
                 {approvalForced && (
                   <span style={{ fontSize: 12, color: "var(--lg-muted)", display: "inline-flex", alignItems: "center", gap: 4 }}>
                     <ShieldCheck size={13} style={{ color: "var(--lg-ok)" }} />
@@ -279,6 +292,18 @@ export function L2ReauthPanel({
                   </button>
                 )}
               </div>
+            )}
+            {showOfflineQr && (
+              <OfflineEmergencyQrBox
+                language={language}
+                action="approve"
+                title={actionTitle}
+                onClose={() => setShowOfflineQr(false)}
+                onCompleted={async () => {
+                  setShowOfflineQr(false);
+                  await onVerified();
+                }}
+              />
             )}
           </div>
         )}

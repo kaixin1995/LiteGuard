@@ -244,6 +244,7 @@ pub(super) async fn auth_status(
         let conn_ref = if vault.sealed { None } else { guard.as_deref() };
         super::repository::db_encryption_status_json(&state.database_url, conn_ref)
     };
+    let offline = state.zerogate.offline.summary(&zg);
     Ok(json_with_request_id(
         &request_id,
         json!({
@@ -266,6 +267,10 @@ pub(super) async fn auth_status(
                     &state.database_url,
                     state.master_key_file.as_deref(),
                 ),
+                "offline_emergency_ready": offline.ready,
+                "offline_emergency_has_kms": offline.has_phone_kms,
+                "offline_emergency_expires_at": offline.expires_at,
+                "offline_emergency_device_count": offline.device_count,
             }
         }),
     ))

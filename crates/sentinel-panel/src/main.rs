@@ -52,6 +52,7 @@ mod stream;
 mod timezone;
 mod v2_api;
 mod v2_repo;
+mod zerogate_offline;
 mod zerogate_v2;
 
 use auth::*;
@@ -1053,6 +1054,7 @@ async fn async_main() -> Result<()> {
     ai_bot::spawn_butler_patrol_scheduler(state.clone());
     spawn_memory_and_retention_housekeeper(state.clone());
     zerogate_v2::spawn_zerogate_kms_heartbeat(state.clone());
+    zerogate_offline::spawn_offline_sync(state.clone());
     liveness_v2::spawn_node_liveness_monitor(state.clone());
     cve_v2::spawn_upstream_intel_and_cve_scheduler(state.clone());
     let app = build_router(state, &web_dir, write_body_limit, args.max_body_bytes);
@@ -1130,6 +1132,25 @@ fn build_router(
     let index_file = web_dir.join("index.html");
     Router::new()
         .route("/api/v2/auth/status", get(auth_status))
+        .route(
+            "/api/v2/auth/offline/challenge",
+            post(zerogate_offline::auth_offline_challenge)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/auth/offline/submit",
+            post(zerogate_offline::auth_offline_submit)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
+        .route(
+            "/api/v2/auth/offline/status",
+            get(zerogate_offline::auth_offline_status),
+        )
+        .route(
+            "/api/v2/auth/offline/verify",
+            post(zerogate_offline::auth_offline_verify)
+                .layer(DefaultBodyLimit::max(write_body_limit)),
+        )
         .route("/api/v2/auth/oidc/login", get(zerogate_v2::auth_oidc_login))
         .route(
             "/api/v2/auth/oidc/callback",
@@ -1793,6 +1814,7 @@ async fn settings(
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let offline = state.zerogate.offline.summary(&zg);
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "admin_path": admin_path,
@@ -1834,6 +1856,10 @@ async fn settings(
                 &state.database_url,
                 state.master_key_file.as_deref(),
             ),
+            "offline_emergency_ready": offline.ready,
+            "offline_emergency_has_kms": offline.has_phone_kms,
+            "offline_emergency_expires_at": offline.expires_at,
+            "offline_emergency_device_count": offline.device_count,
         }
     }))
 }

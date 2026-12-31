@@ -28,6 +28,7 @@ import {
   adminResetUserTotp,
   changePassword,
   createUser,
+  createZeroGateOfflineChallengeV2,
   disableTotp,
   enableTotp,
   fetchAuditLog,
@@ -36,6 +37,7 @@ import {
   fetchUsers,
   initializeAdmin,
   loginWithPassword,
+  pollZeroGateOfflineStatusV2,
   recoverZeroGateKmsV2,
   regenerateRecoveryCodes,
   revokeAuthSession,
@@ -44,6 +46,9 @@ import {
   unsealZeroGateKmsV2,
   updateUser,
   verifyLoginTotp,
+  verifyZeroGateOfflineTokenV2,
+  type ZeroGateOfflineChallengeResponse,
+  type ZeroGateOfflineStatusResponse,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 import { translate } from "@/lib/i18n";
@@ -75,6 +80,194 @@ function HttpsWarningBanner({ settings, language }: { settings: PanelSettings; l
   );
   if (!showWarning) return null;
   return <div className="access-warning-box">{translate(language, "httpsWarningNotice")}</div>;
+}
+
+export function OfflineEmergencyQrBox({
+  language,
+  action,
+  title,
+  onCompleted,
+  onClose,
+}: {
+  language: Language;
+  action: "login" | "kms_unseal" | "approve";
+  title?: string;
+  onCompleted: (res: ZeroGateOfflineStatusResponse) => void | Promise<void>;
+  onClose?: () => void;
+}) {
+  const [challenge, setChallenge] = useState<ZeroGateOfflineChallengeResponse | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState("");
+  const [remaining, setRemaining] = useState(0);
+  const [manualToken, setManualToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const startChallenge = useCallback(async () => {
+    setBusy(true);
+    setError("");
+    setChallenge(null);
+    setQrDataUrl("");
+    setManualToken("");
+    try {
+      const ch = await createZeroGateOfflineChallengeV2({ action, title });
+      setChallenge(ch);
+      setRemaining(ch.expires_in || 120);
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [action, title]);
+
+  useEffect(() => {
+    void startChallenge();
+  }, [startChallenge]);
+
+  useEffect(() => {
+    if (!challenge?.qr_uri) {
+      setQrDataUrl("");
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(challenge.qr_uri, {
+      width: 224,
+      margin: 2,
+      errorCorrectionLevel: "M",
+      color: { dark: "#0f172a", light: "#ffffff" },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [challenge?.qr_uri]);
+
+  useEffect(() => {
+    if (!challenge?.challenge_id || !challenge?.poll_token) return;
+    let cancelled = false;
+    const pollTimer = window.setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await pollZeroGateOfflineStatusV2(challenge.challenge_id, challenge.poll_token);
+        if (cancelled) return;
+        if (
+          res.status === "authenticated" ||
+          res.status === "unsealed" ||
+          res.status === "reauth_elevated"
+        ) {
+          window.clearInterval(pollTimer);
+          await onCompleted(res);
+        } else if (res.status === "expired") {
+          window.clearInterval(pollTimer);
+          setRemaining(0);
+          setError(text(language, "二维码已过期，请点击刷新重新生成", "QR code expired, please refresh."));
+        }
+      } catch {
+        // transient poll error ignored until expiry
+      }
+    }, 1500);
+    const tickTimer = window.setInterval(() => {
+      setRemaining((sec) => (sec > 0 ? sec - 1 : 0));
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(pollTimer);
+      window.clearInterval(tickTimer);
+    };
+  }, [challenge?.challenge_id, challenge?.poll_token, language, onCompleted]);
+
+  async function submitManualToken(e: React.FormEvent) {
+    e.preventDefault();
+    if (!challenge || !manualToken.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await verifyZeroGateOfflineTokenV2({
+        cid: challenge.challenge_id,
+        poll_token: challenge.poll_token,
+        token: manualToken.trim(),
+      });
+      await onCompleted(res);
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="access-hint-box" style={{ display: "grid", gap: 10 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <QrCode size={15} />
+          {action === "kms_unseal"
+            ? text(language, "手机硬件指纹离线解封 KMS", "Phone Offline KMS Unseal")
+            : action === "approve"
+              ? text(language, "手机硬件指纹离线高危确认", "Phone Offline L2 Approval")
+              : text(language, "手机硬件指纹离线应急登录（30 分钟有效）", "Phone Offline Emergency Login (30m)")}
+        </strong>
+        <div style={{ display: "flex", gap: 6 }}>
+          <button
+            type="button"
+            className="ghost-button compact"
+            disabled={busy}
+            onClick={() => void startChallenge()}
+          >
+            <RefreshCw size={12} />
+            {text(language, "刷新", "Refresh")}
+          </button>
+          {onClose && (
+            <button type="button" className="ghost-button compact" onClick={onClose}>
+              <X size={12} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {challenge && (
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
+          {qrDataUrl ? (
+            <div style={{ background: "#fff", padding: 8, borderRadius: 10, border: "1px solid var(--lg-border)" }}>
+              <img src={qrDataUrl} alt="ZeroGate Offline QR" width={200} height={200} style={{ display: "block" }} />
+            </div>
+          ) : (
+            <div style={{ fontSize: 12 }}>{text(language, "正在生成应急二维码…", "Generating QR…")}</div>
+          )}
+          <span style={{ fontSize: 12, color: "var(--lg-muted)", textAlign: "center" }}>
+            {text(
+              language,
+              `请打开 ZeroGate 安卓客户端「扫一扫」按指纹确认（剩余 ${remaining} 秒，信任设备 ${challenge.trusted_device_count} 台）。`,
+              `Scan with ZeroGate Android and verify with fingerprint (${remaining}s left).`,
+            )}
+          </span>
+        </div>
+      )}
+
+      {challenge && (
+        <form onSubmit={submitManualToken} style={{ display: "grid", gap: 6 }}>
+          <TextField
+            label={text(language, "隔离网络兜底：粘贴手机生成的离线回填码 (zgoff1...)", "Air-gapped fallback: Paste zgoff1... token")}
+            value={manualToken}
+            placeholder="zgoff1...."
+            onChange={setManualToken}
+          />
+          <button
+            className="primary-button"
+            type="submit"
+            disabled={busy || !manualToken.trim()}
+          >
+            {busy ? translate(language, "loading") : text(language, "校验离线回填码", "Verify Offline Token")}
+          </button>
+        </form>
+      )}
+
+      {error && <span className="access-error">{error}</span>}
+    </div>
+  );
 }
 
 export function InitWizard({
@@ -271,6 +464,7 @@ export function LoginGate({
   const [showLostHelp, setShowLostHelp] = useState(false);
   const [copiedResetCmd, setCopiedResetCmd] = useState(false);
   const [legacyToken, setLegacyToken] = useState("");
+  const [showOfflineEmergency, setShowOfflineEmergency] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [oidcUrlError] = useState(() => {
@@ -281,6 +475,7 @@ export function LoginGate({
   const zg = settings.zerogate;
   const oidcEnabled = Boolean(zg?.oidc_enabled);
   const oidcOnly = Boolean(zg?.oidc_only);
+  const offlineReady = Boolean(zg?.offline_emergency_ready);
 
   async function submitPassword(event: React.FormEvent) {
     event.preventDefault();
@@ -504,6 +699,30 @@ export function LoginGate({
                 )}
               </div>
             )}
+            {offlineReady && (
+              <button
+                className="access-mode-toggle"
+                type="button"
+                onClick={() => setShowOfflineEmergency((v) => !v)}
+              >
+                {showOfflineEmergency
+                  ? text(language, "收起手机离线应急登录", "Hide Offline Emergency Login")
+                  : text(language, "ZeroGate 失联？手机扫码应急登录（30 天有效）", "ZeroGate unreachable? Phone Offline Emergency Login")}
+              </button>
+            )}
+            {showOfflineEmergency && (
+              <OfflineEmergencyQrBox
+                language={language}
+                action="login"
+                onClose={() => setShowOfflineEmergency(false)}
+                onCompleted={async (res) => {
+                  if (res.user) {
+                    setShowOfflineEmergency(false);
+                    await onAuthenticated(res.user);
+                  }
+                }}
+              />
+            )}
           </div>
         )}
         {!oidcOnly && (
@@ -565,6 +784,7 @@ export function VaultSealedGate({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(zg?.pending_unseal || null);
+  const [showPhoneOfflineUnseal, setShowPhoneOfflineUnseal] = useState(false);
   const [showRecovery, setShowRecovery] = useState(false);
   const [recoveryKey, setRecoveryKey] = useState("");
 
@@ -686,6 +906,31 @@ export function VaultSealedGate({
               ? translate(language, "loading")
               : text(language, "向 ZeroGate 请求远程解封", "Request ZeroGate Remote Unseal")}
           </button>
+        )}
+
+        {zg?.offline_emergency_has_kms && (
+          <div style={{ display: "grid", gap: 8 }}>
+            <button
+              className="access-mode-toggle"
+              type="button"
+              onClick={() => setShowPhoneOfflineUnseal((v) => !v)}
+            >
+              {showPhoneOfflineUnseal
+                ? text(language, "收起手机扫码离线解封", "Hide Phone Offline Unseal")
+                : text(language, "ZeroGate 失联？用绑定手机指纹扫码直接解封 KMS", "ZeroGate unreachable? Unseal KMS with Phone Fingerprint QR")}
+            </button>
+            {showPhoneOfflineUnseal && (
+              <OfflineEmergencyQrBox
+                language={language}
+                action="kms_unseal"
+                onClose={() => setShowPhoneOfflineUnseal(false)}
+                onCompleted={async () => {
+                  setShowPhoneOfflineUnseal(false);
+                  await onUnsealed();
+                }}
+              />
+            )}
+          </div>
         )}
 
         {zg?.has_recovery_wrap && (

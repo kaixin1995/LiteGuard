@@ -203,6 +203,21 @@ impl Repository {
         load_user_by_id_conn(&connection, user_id)
     }
 
+    pub(super) async fn find_primary_admin_user(&self) -> Result<Option<AuthUser>, PanelApiError> {
+        let connection = self.connection.lock().map_err(sqlite_lock_error)?;
+        let admin_id: Option<String> = connection
+            .query_row(
+                "SELECT id FROM users WHERE role = 'admin' AND disabled_at IS NULL ORDER BY created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match admin_id {
+            Some(id) => load_user_by_id_conn(&connection, &id),
+            None => Ok(None),
+        }
+    }
+
     pub(super) async fn create_user(
         &self,
         input: NewUserParams<'_>,
@@ -505,6 +520,29 @@ impl Repository {
     ) -> Result<(String, AuthSession), PanelApiError> {
         let now = Utc::now();
         let expires_at = session_absolute_expiry(now, abs_hours);
+        self.create_session_until(user_id, now, expires_at, user_agent, source_ip)
+    }
+
+    pub(super) async fn create_session_with_ttl_seconds(
+        &self,
+        user_id: &str,
+        ttl_seconds: i64,
+        user_agent: &str,
+        source_ip: &str,
+    ) -> Result<(String, AuthSession), PanelApiError> {
+        let now = Utc::now();
+        let expires_at = now + Duration::seconds(ttl_seconds.max(60));
+        self.create_session_until(user_id, now, expires_at, user_agent, source_ip)
+    }
+
+    fn create_session_until(
+        &self,
+        user_id: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        user_agent: &str,
+        source_ip: &str,
+    ) -> Result<(String, AuthSession), PanelApiError> {
         let raw_token = generate_random_token(32);
         let token_hash = sha256_hex(raw_token.as_bytes());
         let csrf_token = generate_random_token(24);

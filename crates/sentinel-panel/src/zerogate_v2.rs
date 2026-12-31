@@ -182,7 +182,8 @@ pub(crate) struct ZeroGateRuntime {
     oidc_states: Mutex<BTreeMap<String, OidcPendingAuth>>,
     jwks_cache: Mutex<Option<CachedJwks>>,
     pending_unseal: Mutex<Option<PendingUnsealChallenge>>,
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
+    pub(crate) offline: super::zerogate_offline::OfflineEmergencyRuntime,
 }
 
 impl ZeroGateRuntime {
@@ -271,6 +272,7 @@ impl ZeroGateRuntime {
             jwks_cache: Mutex::new(None),
             pending_unseal: Mutex::new(None),
             http,
+            offline: super::zerogate_offline::OfflineEmergencyRuntime::load(db_url),
         }
     }
 
@@ -650,7 +652,7 @@ pub(crate) fn default_zerogate_config_path(db_url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(format!("{path}.zerogate.json")))
 }
 
-fn write_private_file_atomic(path: &FsPath, data: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_private_file_atomic(path: &FsPath, data: &[u8]) -> anyhow::Result<()> {
     let tmp = path.with_extension("json.tmp");
     #[cfg(unix)]
     {
@@ -1082,7 +1084,7 @@ fn url_encode_component(input: &str) -> String {
     out
 }
 
-fn request_public_origin(
+pub(crate) fn request_public_origin(
     remote_ip: std::net::IpAddr,
     trusted_proxies: &[CidrRule],
     headers: &HeaderMap,
@@ -1709,6 +1711,7 @@ pub(super) async fn zerogate_config_get(
         &state.database_url,
         state.master_key_file.as_deref(),
     );
+    let offline_trust = state.zerogate.offline.summary(&cfg);
     Ok(json_with_request_id(
         &request_id,
         json!({
@@ -1730,6 +1733,7 @@ pub(super) async fn zerogate_config_get(
             "has_recovery_wrap": !cfg.kms_recovery_wrapped_dek.is_empty(),
             "plaintext_key_present": plaintext_key_present,
             "db_encryption": db_encryption,
+            "offline_trust": offline_trust,
             "vault": {
                 "sealed": vault.sealed,
                 "kms_managed": vault.kms_managed,
@@ -1861,6 +1865,13 @@ pub(super) async fn zerogate_config_update(
             request_id: &request_id,
         })
         .await;
+
+    if cfg.has_credentials() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            super::zerogate_offline::sync_offline_trust_and_audit_once(&st).await;
+        });
+    }
 
     Ok(json_with_request_id(&request_id, json!({ "ok": true })))
 }
@@ -2083,6 +2094,13 @@ pub(super) async fn zerogate_kms_enable(
         .master_key
         .mark_kms_managed(lease_id.clone(), heartbeat_seconds);
 
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            super::zerogate_offline::sync_offline_trust_and_audit_once(&st).await;
+        });
+    }
+
     let client_ip =
         effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();
     let _ = state
@@ -2291,6 +2309,12 @@ pub(super) async fn zerogate_kms_rotate_dek(
         &state.database_url,
         state.master_key_file.as_deref(),
     );
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            super::zerogate_offline::sync_offline_trust_and_audit_once(&st).await;
+        });
+    }
 
     let client_ip =
         effective_client_ip(remote_addr.ip(), &headers, &state.trusted_proxies).to_string();

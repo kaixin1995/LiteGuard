@@ -2073,6 +2073,58 @@ export async function cancelZeroGateApprovalV2(ticketId: string): Promise<{ canc
   });
 }
 
+export interface ZeroGateOfflineChallengeResponse {
+  challenge_id: string;
+  poll_token: string;
+  action: "login" | "kms_unseal" | "approve" | string;
+  expires_at?: string | null;
+  expires_in: number;
+  qr_uri: string;
+  host: string;
+  app_name: string;
+  kms_included: boolean;
+  trusted_device_count: number;
+}
+
+export interface ZeroGateOfflineStatusResponse {
+  status: "pending" | "expired" | "consumed" | "authenticated" | "unsealed" | "reauth_elevated" | string;
+  offline_emergency?: boolean;
+  device_name?: string;
+  user?: AuthUser;
+  csrf_token?: string;
+  session_id?: string;
+  expires_at?: string;
+}
+
+export async function createZeroGateOfflineChallengeV2(body: {
+  action?: "login" | "kms_unseal" | "approve";
+  title?: string;
+}): Promise<ZeroGateOfflineChallengeResponse> {
+  return fetchV2Json("/auth/offline/challenge", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function pollZeroGateOfflineStatusV2(
+  cid: string,
+  pollToken: string,
+): Promise<ZeroGateOfflineStatusResponse> {
+  const sp = new URLSearchParams({ cid, poll_token: pollToken });
+  return fetchV2Json(`/auth/offline/status?${sp.toString()}`);
+}
+
+export async function verifyZeroGateOfflineTokenV2(body: {
+  cid: string;
+  poll_token: string;
+  token: string;
+}): Promise<ZeroGateOfflineStatusResponse> {
+  return fetchV2Json("/auth/offline/verify", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
 export interface NodeLivenessPolicyV2 {
   suspect_after_seconds: number;
   offline_after_seconds: number;

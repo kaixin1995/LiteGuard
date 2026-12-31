@@ -25,6 +25,16 @@ export interface ZeroGateDbEncryptionStatus {
   algorithm?: string;
 }
 
+export interface ZeroGateOfflineTrustSummary {
+  ready: boolean;
+  has_phone_kms: boolean;
+  device_count: number;
+  phone_kms_device_count: number;
+  expires_at?: string | null;
+  fetched_at?: string | null;
+  pending_audits: number;
+}
+
 export interface ZeroGatePublicStatus {
   oidc_enabled: boolean;
   oidc_only: boolean;
@@ -36,6 +46,10 @@ export interface ZeroGatePublicStatus {
   has_recovery_wrap: boolean;
   plaintext_key_present?: boolean;
   db_encryption?: ZeroGateDbEncryptionStatus;
+  offline_emergency_ready?: boolean;
+  offline_emergency_has_kms?: boolean;
+  offline_emergency_expires_at?: string | null;
+  offline_emergency_device_count?: number;
   pending_unseal?: {
     ticket_id: string;
     challenge_code: string;
@@ -63,6 +77,7 @@ export interface ZeroGateConfigResponse {
   has_recovery_wrap: boolean;
   plaintext_key_present?: boolean;
   db_encryption?: ZeroGateDbEncryptionStatus;
+  offline_trust?: ZeroGateOfflineTrustSummary;
   vault: {
     sealed: boolean;
     kms_managed: boolean;
