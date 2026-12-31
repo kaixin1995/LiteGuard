@@ -650,10 +650,10 @@ impl TryFrom<PanelReviewRequest> for PanelReview {
     }
 }
 
-impl TryFrom<&str> for ReviewTargetType {
-    type Error = PanelApiError;
+impl std::str::FromStr for ReviewTargetType {
+    type Err = PanelApiError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
             "finding" | "findings" => Ok(Self::Finding),
             "incident" | "incidents" => Ok(Self::Incident),
@@ -663,6 +663,14 @@ impl TryFrom<&str> for ReviewTargetType {
                 "invalid_review_target_type",
             )),
         }
+    }
+}
+
+impl TryFrom<&str> for ReviewTargetType {
+    type Error = PanelApiError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
