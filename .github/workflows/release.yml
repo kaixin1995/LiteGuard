@@ -211,19 +211,17 @@ jobs:
         with:
           key: release-musl-${{ matrix.target }}
 
-      - name: Set up Python for zigbuild (musl)
+      - name: Set up Zig (musl)
         if: matrix.kind == 'musl'
-        uses: actions/setup-python@v5
+        uses: mlugg/setup-zig@v2
         with:
-          python-version: "3.12"
+          version: 0.13.0
 
-      - name: Install ziglang and cargo-zigbuild (musl)
+      - name: Install cargo-zigbuild (musl)
         if: matrix.kind == 'musl'
-        run: |
-          python3 -m pip install --upgrade --quiet pip
-          python3 -m pip install --quiet "ziglang>=0.13.0,<0.14.0" cargo-zigbuild
-          python3 -m ziglang version
-          cargo zigbuild --version
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
 
       - name: Build static musl binaries
         if: matrix.kind == 'musl'

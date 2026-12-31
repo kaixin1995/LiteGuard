@@ -24,8 +24,10 @@ cleanup() {
 trap cleanup EXIT
 
 panel_env="${tmp_dir}/panel.env"
+panel_master_key="${tmp_dir}/master.key"
 env \
   PANEL_ENV_FILE="${panel_env}" \
+  PANEL_MASTER_KEY_FILE="${panel_master_key}" \
   PANEL_BIND="100.64.0.10:8860" \
   PANEL_DB_BACKEND="sqlite" \
   PANEL_DATABASE_URL="sqlite:///var/lib/vps-sentinel-panel/sec'ret.db" \
