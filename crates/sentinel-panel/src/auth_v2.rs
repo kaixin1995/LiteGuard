@@ -574,7 +574,7 @@ fn write_private_key_file(path: &Path, content: &str) -> anyhow::Result<()> {
             .open(path)
             .map_err(|err| anyhow::anyhow!("create master key file {}: {err}", path.display()))?;
         file.write_all(content.as_bytes())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(unix))]
     {
