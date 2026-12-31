@@ -1,103 +1,360 @@
 name: release
 
+# Strictly tag-driven CI/CD release pipeline.
+# Normal branch pushes and pull requests NEVER trigger this workflow.
+# Push a tag matching v* (e.g. v0.14.4) to build and publish to GitHub Releases.
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  verify:
+    name: Verify Rust workspace & scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build dependencies (OpenSSL for SQLCipher)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+      - name: Verify panel contract generated files
+        run: node scripts/generate-panel-contract.mjs --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+      - name: Panel SQLCipher tests
+        run: cargo test -p sentinel-panel --features sqlcipher --locked
+      - name: Shell script syntax check
+        run: |
+          bash -n install.sh
+          bash -n update.sh
+          bash -n stop.sh
+          bash -n scripts/create-panel-env.sh
+          bash -n tests/install_script_smoke.sh
+
+  web-ui:
+    name: Build Panel Web UI
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Panel contract generated files
+          cache: npm
+          cache-dependency-path: panel/ui/package-lock.json
+      - name: Verify panel contract generated files
         run: node scripts/generate-panel-contract.mjs --check
-      - name: Format
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --workspace --locked
+      - name: Install dependencies
+        working-directory: panel/ui
+        run: npm ci
+      - name: Typecheck
+        working-directory: panel/ui
+        run: npm run typecheck
+      - name: Build static export & sync panel/web
+        working-directory: panel/ui
+        run: npm run build:web
+      - name: Package standalone panel web bundle
+        run: |
+          set -euo pipefail
+          test -f panel/web/index.html
+          mkdir -p dist-web
+          tar -czf dist-web/liteguard-panel-web.tar.gz -C panel/web .
+          tar -tzf dist-web/liteguard-panel-web.tar.gz | sed 's#^\./##' > dist-web/.manifest
+          grep -qx "index.html" dist-web/.manifest
+          rm -f dist-web/.manifest
+      - name: Upload panel/web directory for bundle packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: panel-web-dir
+          path: panel/web
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload standalone panel web tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-panel-web
+          path: dist-web/liteguard-panel-web.tar.gz
+          if-no-files-found: error
+          retention-days: 1
 
-  tarballs:
-    needs: test
-    runs-on: ubuntu-latest
+  build:
+    name: Build (${{ matrix.target }})
+    needs:
+      - verify
+      - web-ui
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            kind: gnu
+            arch: x86_64
+            standalone_suffix: linux-x86_64
+            panel_sqlcipher: "true"
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            kind: gnu
+            arch: aarch64
+            standalone_suffix: linux-aarch64
+            panel_sqlcipher: "true"
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            kind: musl
+            arch: x86_64
+            standalone_suffix: linux-x86_64-musl
+            panel_sqlcipher: "false"
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04
+            kind: musl
+            arch: aarch64
+            standalone_suffix: linux-aarch64-musl
+            panel_sqlcipher: "false"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install cross
-        run: cargo install cross --locked
-      - name: Build ${{ matrix.target }}
-        run: cross build --release --locked --target ${{ matrix.target }}
-      - name: Package tarball
+
+      - name: Prepare fresh panel/web assets
+        run: |
+          rm -rf panel/web
+          mkdir -p panel/web
+
+      - name: Download freshly built panel/web
+        uses: actions/download-artifact@v4
+        with:
+          name: panel-web-dir
+          path: panel/web
+
+      # --- GNU targets: native compilation inside Debian 12 (bookworm, glibc 2.36 + OpenSSL 3) ---
+      - name: Cache Cargo registry (GNU)
+        if: matrix.kind == 'gnu'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo-docker/registry/index
+            ~/.cargo-docker/registry/cache
+            ~/.cargo-docker/git/db
+          key: release-gnu-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-gnu-cargo-${{ matrix.target }}-
+
+      - name: Build GNU binaries in Debian 12 bookworm (glibc 2.36 + SQLCipher)
+        if: matrix.kind == 'gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.cargo-docker/registry" "${HOME}/.cargo-docker/git" target
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -v "${HOME}/.cargo-docker/registry:/usr/local/cargo/registry" \
+            -v "${HOME}/.cargo-docker/git:/usr/local/cargo/git" \
+            -w /src \
+            -e RUSTUP_AUTO_INSTALL=0 \
+            -e CARGO_TERM_COLOR=always \
+            -e TARGET="${{ matrix.target }}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1-bookworm bash -c '
+              set -euo pipefail
+              export PATH="/usr/local/cargo/bin:$PATH"
+              TC=$(ls /usr/local/rustup/toolchains | head -n 1)
+              export RUSTUP_TOOLCHAIN="$TC"
+              trap "chown -R ${HOST_UID}:${HOST_GID} /src/target /usr/local/cargo/registry /usr/local/cargo/git 2>/dev/null || true" EXIT
+
+              apt-get update
+              apt-get install -y --no-install-recommends pkg-config libssl-dev file
+
+              cargo build --release --locked --target "${TARGET}" -p sentinel-cli --bin vps-sentinel
+              cargo build --release --locked --target "${TARGET}" -p sentinel-panel --bin vps-sentinel-panel --features sqlcipher
+
+              agent_bin="./target/${TARGET}/release/vps-sentinel"
+              panel_bin="./target/${TARGET}/release/vps-sentinel-panel"
+
+              "${agent_bin}" --version
+              "${panel_bin}" --version
+              file "${agent_bin}" "${panel_bin}"
+              ldd "${agent_bin}"
+              ldd "${panel_bin}"
+              if ! grep -aFq "sqlcipher_export" "${panel_bin}"; then
+                echo "ERROR: vps-sentinel-panel was built without SQLCipher support!" >&2
+                exit 1
+              fi
+              echo "Verified: GNU binaries ready (glibc 2.36 + SQLCipher 4)"
+            '
+
+      # --- musl targets: static cross-compilation via cargo-zigbuild on Ubuntu host ---
+      - name: Set up Rust toolchain (musl)
+        if: matrix.kind == 'musl'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies (musl)
+        if: matrix.kind == 'musl'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-musl-${{ matrix.target }}
+
+      - name: Set up Python for zigbuild (musl)
+        if: matrix.kind == 'musl'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ziglang and cargo-zigbuild (musl)
+        if: matrix.kind == 'musl'
+        run: |
+          python3 -m pip install --upgrade --quiet pip
+          python3 -m pip install --quiet "ziglang>=0.13.0,<0.14.0" cargo-zigbuild
+          python3 -m ziglang version
+          cargo zigbuild --version
+
+      - name: Build static musl binaries
+        if: matrix.kind == 'musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -n 8192 || true
+          target="${{ matrix.target }}"
+          cargo zigbuild --release --locked --target "${target}" -p sentinel-cli --bin vps-sentinel
+          cargo zigbuild --release --locked --target "${target}" -p sentinel-panel --bin vps-sentinel-panel
+
+          agent_bin="./target/${target}/release/vps-sentinel"
+          panel_bin="./target/${target}/release/vps-sentinel-panel"
+          file "${agent_bin}" "${panel_bin}"
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            "${agent_bin}" --version
+            "${panel_bin}" --version
+          fi
+
+      # --- Smoke test install.sh using the real x86_64 GNU release binary ---
+      - name: Run installer smoke test (x86_64 GNU)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          BINARY_PATH: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/release/vps-sentinel
+        run: bash tests/install_script_smoke.sh
+
+      # --- Package full tarball + standalone binaries ---
+      - name: Package release bundle and standalone binaries
         shell: bash
         run: |
           set -euo pipefail
           target="${{ matrix.target }}"
+          suffix="${{ matrix.standalone_suffix }}"
           package_dir="dist/package-${target}"
-          mkdir -p "${package_dir}/packaging/systemd" "${package_dir}/scripts"
-          cp "target/${target}/release/vps-sentinel" "${package_dir}/vps-sentinel"
-          cp "target/${target}/release/vps-sentinel-panel" "${package_dir}/vps-sentinel-panel"
+          out_dir="dist/out-${target}"
+
+          rm -rf "${package_dir}" "${out_dir}"
+          mkdir -p \
+            "${package_dir}/packaging/systemd" \
+            "${package_dir}/scripts" \
+            "${package_dir}/panel" \
+            "${out_dir}"
+
+          agent_bin="target/${target}/release/vps-sentinel"
+          panel_bin="target/${target}/release/vps-sentinel-panel"
+
+          cp "${agent_bin}" "${package_dir}/vps-sentinel"
+          cp "${panel_bin}" "${package_dir}/vps-sentinel-panel"
           ln -s vps-sentinel "${package_dir}/vs"
           cp config/config.example.toml "${package_dir}/config.example.toml"
-          cp -R panel "${package_dir}/panel"
+          cp -R panel/web "${package_dir}/panel/web"
+          cp -R panel/self-host "${package_dir}/panel/self-host"
+          cp -R panel/shared "${package_dir}/panel/shared"
           cp install.sh update.sh stop.sh "${package_dir}/"
           cp scripts/create-panel-env.sh "${package_dir}/scripts/"
           cp rust-toolchain.toml "${package_dir}/"
           cp README.md docs/README.zh-CN.md LICENSE docs/CHANGELOG.md SECURITY.md "${package_dir}/"
           cp packaging/systemd/vps-sentinel.service "${package_dir}/packaging/systemd/"
-          chmod 0755 "${package_dir}/vps-sentinel" "${package_dir}/vps-sentinel-panel" "${package_dir}"/*.sh "${package_dir}/scripts"/*.sh
-          tar -czf "dist/vps-sentinel-${target}.tar.gz" -C "${package_dir}" .
-          tar -tzf "dist/vps-sentinel-${target}.tar.gz" | sed 's#^\./##' > "dist/vps-sentinel-${target}.manifest"
-          grep -qx "vps-sentinel" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "vps-sentinel-panel" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "vs" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "config.example.toml" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "panel/web/index.html" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "panel/self-host/schema.sqlite.sql" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "install.sh" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "update.sh" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "stop.sh" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "scripts/create-panel-env.sh" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "rust-toolchain.toml" "dist/vps-sentinel-${target}.manifest"
-          grep -qx "packaging/systemd/vps-sentinel.service" "dist/vps-sentinel-${target}.manifest"
-          sha256sum "dist/vps-sentinel-${target}.tar.gz" > "dist/vps-sentinel-${target}.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+          cp packaging/systemd/liteguard-panel.service "${package_dir}/packaging/systemd/"
+          chmod 0755 \
+            "${package_dir}/vps-sentinel" \
+            "${package_dir}/vps-sentinel-panel" \
+            "${package_dir}"/*.sh \
+            "${package_dir}/scripts"/*.sh
+
+          tar -czf "${out_dir}/vps-sentinel-${target}.tar.gz" -C "${package_dir}" .
+
+          # Validate required bundle contents
+          manifest="${out_dir}/.manifest"
+          tar -tzf "${out_dir}/vps-sentinel-${target}.tar.gz" | sed 's#^\./##' > "${manifest}"
+          for required in \
+            "vps-sentinel" \
+            "vps-sentinel-panel" \
+            "vs" \
+            "config.example.toml" \
+            "panel/web/index.html" \
+            "panel/self-host/schema.sqlite.sql" \
+            "install.sh" \
+            "update.sh" \
+            "stop.sh" \
+            "scripts/create-panel-env.sh" \
+            "rust-toolchain.toml" \
+            "packaging/systemd/vps-sentinel.service" \
+            "packaging/systemd/liteguard-panel.service"; do
+            grep -qx "${required}" "${manifest}" || {
+              echo "ERROR: missing required file in tarball: ${required}" >&2
+              exit 1
+            }
+          done
+          rm -f "${manifest}"
+
+          (
+            cd "${out_dir}"
+            sha256sum "vps-sentinel-${target}.tar.gz" > "vps-sentinel-${target}.tar.gz.sha256"
+          )
+
+          # Direct standalone Agent binary (ready for Panel Agent Release upload or direct download)
+          install -m 0755 "${agent_bin}" "${out_dir}/vps-sentinel-${suffix}"
+
+          # Direct standalone Panel binary for GNU targets (compiled with ZeroGate SQLCipher 4)
+          if [ "${{ matrix.panel_sqlcipher }}" = "true" ]; then
+            install -m 0755 "${panel_bin}" "${out_dir}/vps-sentinel-panel-${suffix}"
+          fi
+
+          # Record binary version strings from native x86_64 GNU build for release notes
+          if [ "${target}" = "x86_64-unknown-linux-gnu" ]; then
+            printf 'AGENT_VERSION=%q\nPANEL_VERSION=%q\n' \
+              "$("${agent_bin}" --version)" \
+              "$("${panel_bin}" --version)" \
+              > "${out_dir}/build-meta.env"
+          fi
+
+          ls -lh "${out_dir}"
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: vps-sentinel-${{ matrix.target }}
-          path: |
-            dist/vps-sentinel-${{ matrix.target }}.tar.gz
-            dist/vps-sentinel-${{ matrix.target }}.tar.gz.sha256
+          name: release-build-${{ matrix.target }}
+          path: dist/out-${{ matrix.target }}/*
+          if-no-files-found: error
+          retention-days: 1
 
   linux-packages:
-    needs: tarballs
-    runs-on: ubuntu-latest
+    name: Build .deb and .rpm packages
+    needs: build
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: vps-sentinel-x86_64-unknown-linux-gnu
+          name: release-build-x86_64-unknown-linux-gnu
           path: dist
       - name: Install fpm
         run: |
@@ -108,14 +365,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          if [ -z "${version}" ] || [ "${version}" = "${GITHUB_REF_NAME}" ]; then
-            version="0.2.0-dev"
+          raw_version="${GITHUB_REF_NAME#v}"
+          if [ -z "${raw_version}" ] || [ "${raw_version}" = "${GITHUB_REF_NAME}" ]; then
+            raw_version="0.0.0"
           fi
+          deb_version="${raw_version//-/\~}"
+          if [[ "${raw_version}" == *-* ]]; then
+            rpm_version="${raw_version%%-*}"
+            rpm_iter="0.${raw_version#*-}"
+            rpm_iter="${rpm_iter//-/.}"
+          else
+            rpm_version="${raw_version}"
+            rpm_iter="1"
+          fi
+
           root="dist/pkgroot"
           work="dist/package-root"
-          rm -rf "${root}" "${work}"
-          mkdir -p "${work}" "${root}/usr/local/bin" "${root}/usr/local/share/vps-sentinel" "${root}/etc/vps-sentinel" "${root}/usr/lib/systemd/system"
+          pkg_out="dist/pkg-out"
+          rm -rf "${root}" "${work}" "${pkg_out}"
+          mkdir -p \
+            "${work}" \
+            "${pkg_out}" \
+            "${root}/usr/local/bin" \
+            "${root}/usr/local/share/vps-sentinel" \
+            "${root}/etc/vps-sentinel" \
+            "${root}/usr/lib/systemd/system"
+
           tar -xzf dist/vps-sentinel-x86_64-unknown-linux-gnu.tar.gz -C "${work}"
           install -m 0755 "${work}/vps-sentinel" "${root}/usr/local/bin/vps-sentinel"
           install -m 0755 "${work}/vps-sentinel-panel" "${root}/usr/local/bin/vps-sentinel-panel"
@@ -125,75 +400,164 @@ jobs:
           install -m 0755 "${work}/update.sh" "${root}/usr/local/bin/vps-sentinel-update"
           install -m 0755 "${work}/install.sh" "${root}/usr/local/bin/vps-sentinel-install"
           install -m 0755 "${work}/scripts/create-panel-env.sh" "${root}/usr/local/bin/vps-sentinel-panel-env"
-          install -m 0644 "${work}/config.example.toml" "${root}/etc/vps-sentinel/config.toml"
+          install -m 0600 "${work}/config.example.toml" "${root}/etc/vps-sentinel/config.toml"
+
           sed \
             -e "s|@BIN_PATH@|/usr/local/bin/vps-sentinel|g" \
             -e "s|@BIN_DIR@|/usr/local/bin|g" \
             -e "s|@CONFIG_PATH@|/etc/vps-sentinel/config.toml|g" \
+            -e "s|@CONFIG_DIR@|/etc/vps-sentinel|g" \
             -e "s|@DATA_DIR@|/var/lib/vps-sentinel|g" \
             -e "s|@LOG_DIR@|/var/log/vps-sentinel|g" \
             "${work}/packaging/systemd/vps-sentinel.service" > "${root}/usr/lib/systemd/system/vps-sentinel.service"
-          fpm -s dir -t deb -n vps-sentinel -v "${version}" \
+
+          if grep -Eq '@[A-Z_]+@' "${root}/usr/lib/systemd/system/vps-sentinel.service"; then
+            echo "ERROR: unreplaced placeholder found in rendered systemd unit" >&2
+            cat "${root}/usr/lib/systemd/system/vps-sentinel.service" >&2
+            exit 1
+          fi
+
+          fpm -s dir -t deb -n vps-sentinel -v "${deb_version}" \
             --architecture amd64 \
             --license MIT \
-            --description "Lightweight Linux VPS intrusion-signal monitor" \
+            --description "LiteGuard lightweight Linux VPS security monitor and fleet console" \
             --url "https://github.com/kaixin1995/LiteGuard" \
             --maintainer "kaixin1995" \
             --config-files /etc/vps-sentinel/config.toml \
             -C "${root}" \
-            -p "dist/vps-sentinel_${version}_amd64.deb" .
-          fpm -s dir -t rpm -n vps-sentinel -v "${version}" \
+            -p "${pkg_out}/vps-sentinel_${deb_version}_amd64.deb" .
+
+          fpm -s dir -t rpm -n vps-sentinel -v "${rpm_version}" \
+            --iteration "${rpm_iter}" \
             --architecture x86_64 \
             --license MIT \
-            --description "Lightweight Linux VPS intrusion-signal monitor" \
+            --description "LiteGuard lightweight Linux VPS security monitor and fleet console" \
             --url "https://github.com/kaixin1995/LiteGuard" \
             --maintainer "kaixin1995" \
             --config-files /etc/vps-sentinel/config.toml \
             -C "${root}" \
-            -p "dist/vps-sentinel-${version}-1.x86_64.rpm" .
-          sha256sum dist/vps-sentinel_*_amd64.deb dist/vps-sentinel-*-1.x86_64.rpm > dist/vps-sentinel-linux-packages.sha256
-      - uses: actions/upload-artifact@v4
+            -p "${pkg_out}/vps-sentinel-${rpm_version}-${rpm_iter}.x86_64.rpm" .
+
+          ls -lh "${pkg_out}"
+      - name: Upload deb and rpm packages
+        uses: actions/upload-artifact@v4
         with:
-          name: vps-sentinel-linux-packages
-          path: |
-            dist/*.deb
-            dist/*.rpm
-            dist/vps-sentinel-linux-packages.sha256
+          name: release-linux-packages
+          path: dist/pkg-out/*
+          if-no-files-found: error
+          retention-days: 1
 
   publish:
+    name: Publish GitHub Release
     needs:
-      - tarballs
+      - build
       - linux-packages
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
         with:
+          fetch-depth: 0
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
           path: dist
           merge-multiple: true
-      - name: Build release notes
+      - name: Generate unified SHA256SUMS.txt and release notes
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          awk -v version="${version}" '
-            $0 == "## " version { capture = 1; next }
-            capture && /^## / { exit }
-            capture { print }
-          ' docs/CHANGELOG.md > dist/release-notes.md
-          if ! grep -q '[^[:space:]]' dist/release-notes.md; then
-            {
-              echo "Release ${GITHUB_REF_NAME}"
-              echo
-              echo "See CHANGELOG.md for the full list of changes."
-            } > dist/release-notes.md
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+
+          AGENT_VERSION="vps-sentinel ${version}"
+          PANEL_VERSION="vps-sentinel-panel ${version}"
+          if [ -f dist/build-meta.env ]; then
+            # shellcheck disable=SC1091
+            source dist/build-meta.env
+            rm -f dist/build-meta.env
           fi
-      - uses: softprops/action-gh-release@v2
+
+          (
+            cd dist
+            LC_ALL=C sha256sum \
+              vps-sentinel-*.tar.gz \
+              liteguard-panel-web.tar.gz \
+              vps-sentinel-linux-* \
+              vps-sentinel-panel-linux-* \
+              *.deb \
+              *.rpm \
+              > SHA256SUMS.txt
+          )
+
+          # Extract matching CHANGELOG.md section if present
+          changelog_section=""
+          if [ -f docs/CHANGELOG.md ]; then
+            changelog_section="$(awk -v version="${version}" '
+              $0 ~ "^## " version "($| )" { capture = 1; next }
+              capture && /^## / { exit }
+              capture { print }
+            ' docs/CHANGELOG.md)"
+          fi
+
+          # Collect commit log since previous ancestor v* tag (up to 30 commits)
+          prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "${tag}^" 2>/dev/null || true)"
+          if [ -n "${prev_tag}" ]; then
+            commit_range="${prev_tag}..${tag}"
+            commit_heading="### 本次变更记录（\`${prev_tag}\` → \`${tag}\`）"
+          else
+            commit_range="${tag}"
+            commit_heading="### 近期提交记录"
+          fi
+          commits="$(git log --no-merges --max-count=30 --pretty=format:'- %s (`%h`)' "${commit_range}")"
+
+          {
+            echo "## LiteGuard ${tag}"
+            echo
+            echo "- **Agent 二进制版本**: \`${AGENT_VERSION}\`"
+            echo "- **Panel 二进制版本**: \`${PANEL_VERSION}\`（GNU 版已内置 **SQLCipher 4** 全库加密，兼容 Debian 12/13 与 Ubuntu 24.04）"
+            echo
+            if [ -n "${changelog_section}" ]; then
+              echo "### 更新说明"
+              echo
+              echo "${changelog_section}"
+              echo
+            fi
+            echo "${commit_heading}"
+            echo
+            echo "${commits}"
+            echo
+            echo "### 发布产物说明"
+            echo
+            echo "| 文件 | 适用场景 |"
+            echo "| :--- | :--- |"
+            echo "| \`vps-sentinel-linux-x86_64\` / \`vps-sentinel-linux-aarch64\` | **客户端单文件二进制**（Debian 12+/13 等 glibc ≥ 2.36 Linux，可直接上传至面板发布页或覆盖安装） |"
+            echo "| \`vps-sentinel-linux-x86_64-musl\` / \`vps-sentinel-linux-aarch64-musl\` | **客户端静态单文件**（Alpine / 旧 glibc Linux 通用，零动态库依赖） |"
+            echo "| \`vps-sentinel-panel-linux-x86_64\` / \`vps-sentinel-panel-linux-aarch64\` | **面板服务端单文件**（内置 ZeroGate SQLCipher 4 全库加密） |"
+            echo "| \`liteguard-panel-web.tar.gz\` | **面板前端静态资源包**（仅更新 Web UI 时解压覆盖即可） |"
+            echo "| \`vps-sentinel-<target>.tar.gz\` | **完整一键安装包**（供 \`install.sh\` / \`update.sh\` 自动拉取，含客户端、面板、前端与 systemd 模板） |"
+            echo "| \`*.deb\` / \`*.rpm\` | Debian/Ubuntu 与 RHEL/Rocky x86_64 系统安装包 |"
+            echo "| \`SHA256SUMS.txt\` | 全部产物的 SHA-256 校验清单（下载后可执行 \`sha256sum -c --ignore-missing SHA256SUMS.txt\`） |"
+          } > release-notes.md
+
+          echo "=== Release assets ready ==="
+          ls -lh dist/
+          echo "=== SHA256SUMS.txt ==="
+          cat dist/SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          body_path: dist/release-notes.md
+          name: LiteGuard ${{ github.ref_name }}
+          body_path: release-notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
-            dist/*.sha256
+            dist/*.tar.gz.sha256
+            dist/vps-sentinel-linux-*
+            dist/vps-sentinel-panel-linux-*
             dist/*.deb
             dist/*.rpm
+            dist/SHA256SUMS.txt
